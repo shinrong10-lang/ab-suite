@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.42 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.43 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -4398,10 +4398,20 @@ static uint64_t FindSGPCThermalViewComp(const byte_mem::Client& cli, CachedFName
     if (cli.Read<uint64_t>(pc + 0x0AB8ULL, cand) && IsValidPtr(cand)) {
         cand = byte_mem::Client::UntagUserPtr(cand);
         uint64_t ccls = 0; uint32_t cf = 0;
-        if (cli.Read<uint64_t>(cand + g_rt_layout.uobj_cls, ccls) && IsValidPtr(ccls) &&
-            cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + g_rt_layout.uobj_name, cf) &&
-            fn.Get(cli, cf) == "SGPCThermalViewComponent") {
-            return cand;
+        if (cli.Read<uint64_t>(cand + g_rt_layout.uobj_cls, ccls) && IsValidPtr(ccls)) {
+            if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + g_rt_layout.uobj_name, cf) &&
+                fn.Get(cli, cf) == "SGPCThermalViewComponent") {
+                return cand;
+            }
+            // FNamePool-independent structural check (survives ACE .bss FNamePool scrubs!)
+            uint64_t mpc_a = 0;
+            uint32_t fn_e = 0, fn_m = 0, fn_n = 0;
+            if (cli.Read<uint64_t>(cand + 0x0178ULL, mpc_a) && IsValidPtr(mpc_a) &&
+                cli.Read<uint32_t>(cand + 0x0180ULL, fn_e) && fn_e != 0U &&
+                cli.Read<uint32_t>(cand + 0x0190ULL, fn_m) && fn_m != 0U &&
+                cli.Read<uint32_t>(cand + 0x0198ULL, fn_n) && fn_n != 0U) {
+                return cand;
+            }
         }
     }
     uint64_t pcls = 0;
@@ -4432,6 +4442,7 @@ static uint64_t FindWorldMpcInstance(const byte_mem::Client& cli, CachedFNamePoo
     out_world_arr_off = 0U;
     if (!IsValidPtr(gworld)) return 0ULL;
     gworld = byte_mem::Client::UntagUserPtr(gworld);
+    target_mpc_asset = byte_mem::Client::UntagUserPtr(target_mpc_asset);
 
     auto check_arr_at = [&](uint32_t arr_off, uint64_t& out_match) -> bool {
         out_match = 0ULL;
@@ -4445,14 +4456,27 @@ static uint64_t FindWorldMpcInstance(const byte_mem::Client& cli, CachedFNamePoo
         for (int i = 0; i < ta.c; ++i) {
             const uint64_t inst = byte_mem::Client::UntagUserPtr(ptrs[i]);
             if (!IsValidPtr(inst)) continue;
+
+            // Pointer-direct match first (ZERO FNamePool dependency -> immune to ACE .bss scrubs!):
+            // UMaterialParameterCollectionInstance has Collection @ +0x30 and World @ +0x38.
+            uint64_t col = 0, wptr = 0;
+            cli.Read<uint64_t>(inst + 0x0030ULL, col);
+            cli.Read<uint64_t>(inst + 0x0038ULL, wptr);
+            col  = byte_mem::Client::UntagUserPtr(col);
+            wptr = byte_mem::Client::UntagUserPtr(wptr);
+
+            if (target_mpc_asset != 0ULL && col == target_mpc_asset && wptr == gworld) {
+                mpc_cnt++;
+                out_match = inst;
+                if (out_all) out_all->emplace_back(inst, "MPC_SceneParams");
+                continue;
+            }
+
             uint64_t icls = 0; uint32_t icf = 0;
             if (!cli.Read<uint64_t>(inst + g_rt_layout.uobj_cls, icls) || !IsValidPtr(icls)) continue;
             if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(icls) + g_rt_layout.uobj_name, icf)) continue;
             if (fn.Get(cli, icf) != "MaterialParameterCollectionInstance") continue;
             mpc_cnt++;
-            uint64_t col = 0;
-            cli.Read<uint64_t>(inst + 0x0030ULL, col);
-            col = byte_mem::Client::UntagUserPtr(col);
             std::string col_nm;
             if (IsValidPtr(col)) {
                 uint32_t cf = 0;
@@ -4463,7 +4487,7 @@ static uint64_t FindWorldMpcInstance(const byte_mem::Client& cli, CachedFNamePoo
                 out_match = inst;
             }
         }
-        return mpc_cnt >= 1;
+        return mpc_cnt >= 1 && out_match != 0ULL;
     };
 
     {
@@ -4696,16 +4720,15 @@ static void ResolveRhiUniformBuffers(const byte_mem::Client& cli, SceneMpcTherma
 static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool& fn,
                                    uint64_t gworld, uint64_t pc,
                                    SceneMpcThermalState& st) {
-    if (st.resolved && st.bound_gworld == gworld && IsValidFloatVa(st.asset_va_enabled)) {
-        if (IsValidPtr(st.resource_ptr)) {
-            uint64_t cur_ub = 0;
-            if (cli.Read<uint64_t>(st.resource_ptr + 0x18ULL, cur_ub)) {
-                cur_ub = byte_mem::Client::UntagUserPtr(cur_ub);
-                uint32_t cur_off = 0;
-                if (IsValidPtr(cur_ub)) cli.Read<uint32_t>(cur_ub + 0x48ULL, cur_off);
-                if (IsValidPtr(cur_ub) && (cur_ub != st.uniform_buf_ptr || cur_off != st.vk_alloc_off || st.ubo_cnt == 0)) {
-                    ResolveRhiUniformBuffers(cli, st);
-                }
+    if (st.resolved && st.bound_gworld == gworld && IsValidFloatVa(st.asset_va_enabled) &&
+        IsValidPtr(st.mpc_inst) && IsValidPtr(st.resource_ptr)) {
+        uint64_t cur_ub = 0;
+        if (cli.Read<uint64_t>(st.resource_ptr + 0x18ULL, cur_ub)) {
+            cur_ub = byte_mem::Client::UntagUserPtr(cur_ub);
+            uint32_t cur_off = 0;
+            if (IsValidPtr(cur_ub)) cli.Read<uint32_t>(cur_ub + 0x48ULL, cur_off);
+            if (IsValidPtr(cur_ub) && (cur_ub != st.uniform_buf_ptr || cur_off != st.vk_alloc_off || st.ubo_cnt == 0)) {
+                ResolveRhiUniformBuffers(cli, st);
             }
         }
         return true;
@@ -4732,17 +4755,19 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
     st.fn_newtype = fn_nt;
 
     const uint64_t inst = FindWorldMpcInstance(cli, fn, gworld, mpc_asset, st.world_mpc_arr_off, nullptr);
-    if (IsValidPtr(inst)) {
-        st.mpc_inst = inst;
-        for (uint32_t roff = 0x130U; roff <= 0x168U; roff += 8U) {
-            uint64_t rp = 0;
-            if (cli.Read<uint64_t>(inst + roff, rp) && IsValidPtr(rp)) {
-                st.resource_off = roff;
-                st.resource_ptr = byte_mem::Client::UntagUserPtr(rp);
-                break;
-            }
+    if (!IsValidPtr(inst)) { st.diag = "NO_INST"; return false; }
+    st.mpc_inst = inst;
+    st.resource_off = 0U;
+    st.resource_ptr = 0ULL;
+    for (uint32_t roff = 0x130U; roff <= 0x168U; roff += 8U) {
+        uint64_t rp = 0;
+        if (cli.Read<uint64_t>(inst + roff, rp) && IsValidPtr(rp)) {
+            st.resource_off = roff;
+            st.resource_ptr = byte_mem::Client::UntagUserPtr(rp);
+            break;
         }
     }
+    if (!IsValidPtr(st.resource_ptr)) { st.diag = "NO_RES"; return false; }
 
     uint32_t arr_off = 0;
     uint64_t acls = 0;
