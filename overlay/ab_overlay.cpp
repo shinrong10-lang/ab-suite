@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.38 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.39 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -4347,6 +4347,8 @@ struct SceneMpcThermalState {
 
     bool     resolved            = false;
     bool     applied_on          = false;
+    int      applied_mode        = -1;
+    int      applied_newtype     = -1;
     uint32_t writes_ok           = 0;
     std::string diag             = "IDLE";
 
@@ -4365,7 +4367,8 @@ struct SceneMpcThermalState {
         uniform_buf_ptr = 0; cb_size = 0;
         for (int i = 0; i < 4; ++i) { ubo_bases[i] = 0; ubo_paths[i].clear(); }
         ubo_cnt = 0;
-        resolved = false; applied_on = false; writes_ok = 0;
+        resolved = false; applied_on = false; applied_mode = -1; applied_newtype = -1;
+        writes_ok = 0;
         diag = "IDLE";
     }
 };
@@ -4763,44 +4766,111 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
     return false;
 }
 
-static void WriteNativeThermalFloats(const byte_mem::Client& cli, const SceneMpcThermalState& st,
-                                     float en_v, float md_v, float nt_v, bool& out_any_ok) {
+static bool ValidateMpcAssetAlive(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                  const SceneMpcThermalState& st) {
+    if (!IsValidPtr(st.mpc_asset) || st.asset_arr_off == 0U || !IsValidPtr(st.asset_arr_data) || st.scalar_cnt < 3) {
+        return false;
+    }
+    uint32_t af = 0;
+    if (!cli.Read<uint32_t>(st.mpc_asset + g_rt_layout.uobj_name, af) || fn.Get(cli, af) != "MPC_SceneParams") {
+        return false;
+    }
+    struct { uint64_t d; int32_t c; int32_t m; } ta{};
+    if (!cli.Read(st.mpc_asset + st.asset_arr_off, ta)) return false;
+    return byte_mem::Client::UntagUserPtr(ta.d) == st.asset_arr_data && ta.c == st.scalar_cnt;
+}
+
+static bool ValidateMpcInstAlive(const byte_mem::Client& cli, uint64_t gworld,
+                                 const SceneMpcThermalState& st) {
+    if (!IsValidPtr(gworld) || gworld != st.bound_gworld || !IsValidPtr(st.mpc_inst) || st.world_mpc_arr_off == 0U) {
+        return false;
+    }
+    struct { uint64_t d; int32_t c; int32_t m; } ta{};
+    if (!cli.Read(gworld + st.world_mpc_arr_off, ta)) return false;
+    const uint64_t ud = byte_mem::Client::UntagUserPtr(ta.d);
+    if (!IsValidPtr(ud) || ta.c < 1 || ta.c > 64 || ta.m < ta.c || ta.m > 256) return false;
+    uint64_t ptrs[64] = {};
+    if (!cli.ReadRaw(ud, ptrs, static_cast<uint32_t>(ta.c * 8))) return false;
+    bool found = false;
+    for (int i = 0; i < ta.c; ++i) {
+        if (byte_mem::Client::UntagUserPtr(ptrs[i]) == st.mpc_inst) { found = true; break; }
+    }
+    if (!found) return false;
+    uint64_t col = 0;
+    if (!cli.Read<uint64_t>(st.mpc_inst + 0x0030ULL, col)) return false;
+    return byte_mem::Client::UntagUserPtr(col) == st.mpc_asset;
+}
+
+static bool ValidateMpcUboAlive(const byte_mem::Client& cli, const SceneMpcThermalState& st, uint64_t ubo_va) {
+    if (!IsValidPtr(ubo_va) || !IsValidPtr(st.resource_ptr) || st.resource_off == 0U || !IsValidPtr(st.uniform_buf_ptr)) {
+        return false;
+    }
+    uint64_t rp = 0, ub = 0;
+    if (!cli.Read<uint64_t>(st.mpc_inst + st.resource_off, rp) ||
+        byte_mem::Client::UntagUserPtr(rp) != st.resource_ptr) return false;
+    if (!cli.Read<uint64_t>(st.resource_ptr + 0x18ULL, ub) ||
+        byte_mem::Client::UntagUserPtr(ub) != st.uniform_buf_ptr) return false;
+    return MatchesMpcFloatFingerprint(cli, ubo_va, st.scalar_cnt, st.fp_entries);
+}
+
+// Safe teardown restore: ONLY restores persistent MpcAsset defaults after full name+TArray verification.
+// NEVER touches MpcInst, MpcInst+0x148, or FRHIUniformBuffer during map unload / world destruction!
+static void RestoreMpcAssetOnlySafe(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                    SceneMpcThermalState& st) {
+    if (!st.applied_on || !st.resolved) return;
+    if (ValidateMpcAssetAlive(cli, fn, st)) {
+        if (IsValidPtr(st.asset_va_enabled)) cli.WriteRaw(st.asset_va_enabled, &st.orig_asset_enabled, sizeof(float));
+        if (IsValidPtr(st.asset_va_mode))    cli.WriteRaw(st.asset_va_mode, &st.orig_asset_mode, sizeof(float));
+        if (IsValidPtr(st.asset_va_newtype)) cli.WriteRaw(st.asset_va_newtype, &st.orig_asset_newtype, sizeof(float));
+    }
+    st.applied_on      = false;
+    st.applied_mode    = -1;
+    st.applied_newtype = -1;
+    st.diag            = "RESTORED";
+}
+
+// Validated one-shot write: NEVER writes MpcInst+0x148 dirty flag; validates every target before writing!
+static void WriteNativeThermalFloatsValidated(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                              uint64_t gworld, const SceneMpcThermalState& st,
+                                              float en_v, float md_v, float nt_v, bool& out_any_ok) {
     out_any_ok = false;
+    if (!ValidateMpcAssetAlive(cli, fn, st)) return;
     if (IsValidPtr(st.asset_va_enabled) && cli.WriteRaw(st.asset_va_enabled, &en_v, sizeof(float))) out_any_ok = true;
     if (IsValidPtr(st.asset_va_mode))    cli.WriteRaw(st.asset_va_mode, &md_v, sizeof(float));
     if (IsValidPtr(st.asset_va_newtype)) cli.WriteRaw(st.asset_va_newtype, &nt_v, sizeof(float));
+
+    if (!ValidateMpcInstAlive(cli, gworld, st)) return;
     if (IsValidPtr(st.inst_va_enabled))  cli.WriteRaw(st.inst_va_enabled, &en_v, sizeof(float));
     if (IsValidPtr(st.inst_va_mode))     cli.WriteRaw(st.inst_va_mode, &md_v, sizeof(float));
     if (IsValidPtr(st.inst_va_newtype))  cli.WriteRaw(st.inst_va_newtype, &nt_v, sizeof(float));
+
     for (int i = 0; i < st.ubo_cnt; ++i) {
         const uint64_t ub = st.ubo_bases[i];
-        if (!IsValidPtr(ub)) continue;
+        if (!ValidateMpcUboAlive(cli, st, ub)) continue;
         if (st.idx_enabled >= 0 && cli.WriteRaw(ub + static_cast<uint64_t>(st.idx_enabled) * 4ULL, &en_v, sizeof(float))) {
             out_any_ok = true;
         }
         if (st.idx_mode >= 0)    cli.WriteRaw(ub + static_cast<uint64_t>(st.idx_mode) * 4ULL, &md_v, sizeof(float));
         if (st.idx_newtype >= 0) cli.WriteRaw(ub + static_cast<uint64_t>(st.idx_newtype) * 4ULL, &nt_v, sizeof(float));
     }
-    if (IsValidPtr(st.va_dirty_flag)) {
-        const uint8_t one = 1U;
-        cli.WriteRaw(st.va_dirty_flag, &one, 1U);
-    }
 }
 
+// One-Shot Write-On-Change controller (ZERO periodic 100ms write loop -> eliminates Practice Mode unload hang/crash!)
 static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFNamePool& fn,
-                                        uint64_t gworld, uint64_t pc,
-                                        const std::string& map_name,
+                                        uint64_t gworld, uint64_t pc, uint64_t local_pawn,
+                                        bool gw_is_live, const std::string& map_name,
                                         bool want_on, int mode_i, int newtype_i,
                                         SceneMpcThermalState& st) {
-    const bool in_range = (map_name == "Range_Main");
-    if (want_on && !in_range) {
-        if (st.applied_on && st.resolved) {
-            RefreshMpcInstOverrides(cli, fn, st);
-            bool dummy_ok = false;
-            WriteNativeThermalFloats(cli, st, st.orig_asset_enabled, st.orig_asset_mode, st.orig_asset_newtype, dummy_ok);
-            st.applied_on = false;
+    const bool safe_live_range = gw_is_live && (map_name == "Range_Main") &&
+                                 IsValidPtr(gworld) && IsValidPtr(pc) && IsValidPtr(local_pawn);
+
+    if (!safe_live_range) {
+        if (st.applied_on) {
+            RestoreMpcAssetOnlySafe(cli, fn, st);
         }
-        st.diag = "RANGE_ONLY";
+        if (want_on && map_name != "WAIT" && map_name != "Range_Main") {
+            st.diag = "RANGE_ONLY";
+        }
         return;
     }
 
@@ -4808,26 +4878,41 @@ static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFName
         if (st.applied_on && st.resolved) {
             RefreshMpcInstOverrides(cli, fn, st);
             bool dummy_ok = false;
-            WriteNativeThermalFloats(cli, st, st.orig_asset_enabled, st.orig_asset_mode, st.orig_asset_newtype, dummy_ok);
-            st.applied_on = false;
-            st.diag = "RESTORED";
+            WriteNativeThermalFloatsValidated(cli, fn, gworld, st,
+                                              st.orig_asset_enabled, st.orig_asset_mode, st.orig_asset_newtype,
+                                              dummy_ok);
+            st.applied_on      = false;
+            st.applied_mode    = -1;
+            st.applied_newtype = -1;
+            st.diag            = "RESTORED";
         }
+        return;
+    }
+
+    const int cm = std::clamp(mode_i, 0, 4);
+    const int cn = std::clamp(newtype_i, 0, 4);
+
+    // One-shot gate: already applied on this live GWorld with the same Mode + NewType -> ZERO writes!
+    if (st.applied_on && st.resolved && st.bound_gworld == gworld &&
+        st.applied_mode == cm && st.applied_newtype == cn) {
         return;
     }
 
     if (!ResolveSceneMpcThermal(cli, fn, gworld, pc, st)) return;
     RefreshMpcInstOverrides(cli, fn, st);
     const float en_v = 1.0f;
-    const float md_v = static_cast<float>(std::clamp(mode_i, 0, 4));
-    const float nt_v = static_cast<float>(std::clamp(newtype_i, 0, 4));
+    const float md_v = static_cast<float>(cm);
+    const float nt_v = static_cast<float>(cn);
 
     bool ok = false;
-    WriteNativeThermalFloats(cli, st, en_v, md_v, nt_v, ok);
+    WriteNativeThermalFloatsValidated(cli, fn, gworld, st, en_v, md_v, nt_v, ok);
     if (ok) {
-        st.applied_on = true;
+        st.applied_on      = true;
+        st.applied_mode    = cm;
+        st.applied_newtype = cn;
         st.writes_ok++;
         char dbuf[64];
-        std::snprintf(dbuf, sizeof(dbuf), "LIVE(ubo=%d m=%.0f nt=%.0f)", st.ubo_cnt, md_v, nt_v);
+        std::snprintf(dbuf, sizeof(dbuf), "SET(ubo=%d m=%d nt=%d w=%u)", st.ubo_cnt, cm, cn, st.writes_ok);
         st.diag = dbuf;
     } else {
         st.diag = "WRITE_FAIL";
@@ -6189,7 +6274,6 @@ static void ReaderThreadMain() {
     GlobalReflectionCache gr{};
     SkeletonCalib skel{};
     SceneMpcThermalState scene_mpc_st{};
-    auto last_native_th_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
     DummyInvMgrCache dummy_mgr_cache{};
     GUObjDummyScanner guobj_dummy_scan{};
     GUObjWorldScanner guobj_world_scan{};
@@ -6394,6 +6478,11 @@ static void ReaderThreadMain() {
                     cached_local_ps = 0;
                     cached_dummy_mgr = 0;
                     skel = SkeletonCalib{};
+                    if (scene_mpc_st.applied_on) {
+                        RestoreMpcAssetOnlySafe(cli, fnames, scene_mpc_st);
+                        { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg.native_thermal_range = false; }
+                        cfg.native_thermal_range = false;
+                    }
                     scene_mpc_st.Reset();
                     dummy_mgr_cache = DummyInvMgrCache{};
                     guobj_dummy_scan.Reset();
@@ -6427,6 +6516,12 @@ static void ReaderThreadMain() {
                     gw_miss_ticks = 0;
                     ws.gw_diag = gw_rd_ok ? "CACHE(0x0)" : "CACHE(EFAULT)";
                 } else if (++gw_miss_ticks > 25) {
+                    if (scene_mpc_st.applied_on) {
+                        RestoreMpcAssetOnlySafe(cli, fnames, scene_mpc_st);
+                        { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg.native_thermal_range = false; }
+                        cfg.native_thermal_range = false;
+                    }
+                    scene_mpc_st.Reset();
                     cached_gworld = 0;
                     cached_cam_mgr = 0;
                     g_eng.live_cam_mgr.store(0ULL, std::memory_order_release);
@@ -6514,20 +6609,19 @@ static void ReaderThreadMain() {
                 };
                 refresh_cam();
 
-                // 1.5 Experimental Range_Main-Only Native UE4 MPC_SceneParams Thermal (Heap-only, zero .text hooks!)
+                // 1.5 Range_Main-Only One-Shot Native UE4 MPC_SceneParams Thermal (Zero 100ms write loop, zero .text hooks!)
                 if (cfg.native_thermal_range || scene_mpc_st.applied_on) {
+                    const bool gw_is_live = (ws.gw_diag == "LIVE");
                     if (cfg.native_thermal_range && ws.map_name != "WAIT" && ws.map_name != "Range_Main") {
+                        const bool was_active = scene_mpc_st.applied_on;
                         { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg.native_thermal_range = false; }
                         cfg.native_thermal_range = false;
-                        SetToast("Native Thermal locked to Range_Main", 2600);
+                        if (!was_active) SetToast("Range_Main only (enter Practice)", 2600);
                     }
-                    const auto nth_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_native_th_tp).count();
-                    if (!cfg.native_thermal_range || !scene_mpc_st.applied_on || nth_ms >= 100) {
-                        last_native_th_tp = loop_start;
-                        ApplyOrRestoreNativeThermal(cli, fnames, gworld, pc, ws.map_name,
-                                                    cfg.native_thermal_range, cfg.native_thermal_mode,
-                                                    cfg.native_thermal_newtype, scene_mpc_st);
-                    }
+                    ApplyOrRestoreNativeThermal(cli, fnames, gworld, pc, ws.local_pawn,
+                                                gw_is_live, ws.map_name,
+                                                cfg.native_thermal_range, cfg.native_thermal_mode,
+                                                cfg.native_thermal_newtype, scene_mpc_st);
                 }
                 ws.native_thermal_diag = scene_mpc_st.diag;
 
@@ -8072,9 +8166,7 @@ static void ReaderThreadMain() {
         }
     }
     if (scene_mpc_st.applied_on && scene_mpc_st.resolved) {
-        bool dummy_ok = false;
-        WriteNativeThermalFloats(cli, scene_mpc_st, scene_mpc_st.orig_asset_enabled,
-                                 scene_mpc_st.orig_asset_mode, scene_mpc_st.orig_asset_newtype, dummy_ok);
+        RestoreMpcAssetOnlySafe(cli, fnames, scene_mpc_st);
     }
 }
 
