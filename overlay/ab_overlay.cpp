@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.43 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.44 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -4360,6 +4360,7 @@ struct SceneMpcThermalState {
 
     bool     resolved            = false;
     bool     applied_on          = false;
+    bool     need_restore        = false;
     int      applied_mode        = -1;
     int      applied_newtype     = -1;
     uint32_t writes_ok           = 0;
@@ -4384,7 +4385,7 @@ struct SceneMpcThermalState {
         vk_base_rd_ok = false; vk_off_rd_ok = false;
         for (int i = 0; i < 4; ++i) { ubo_bases[i] = 0; ubo_strides[i] = 4U; ubo_paths[i].clear(); }
         ubo_cnt = 0;
-        resolved = false; applied_on = false; applied_mode = -1; applied_newtype = -1;
+        resolved = false; applied_on = false; need_restore = false; applied_mode = -1; applied_newtype = -1;
         writes_ok = 0;
         last_verify_tp = std::chrono::steady_clock::time_point{};
         diag = "IDLE";
@@ -4832,9 +4833,13 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
                 ResolveRhiUniformBuffers(cli, st);
                 if (st.ubo_cnt > 0 && IsValidFloatVa(st.ubo_bases[0])) {
                     const uint64_t us = st.ubo_strides[0];
-                    if (st.idx_enabled >= 0) cli.Read<float>(st.ubo_bases[0] + static_cast<uint64_t>(st.idx_enabled) * us, st.orig_ubo_enabled);
-                    if (st.idx_mode >= 0)    cli.Read<float>(st.ubo_bases[0] + static_cast<uint64_t>(st.idx_mode) * us, st.orig_ubo_mode);
-                    if (st.idx_newtype >= 0) cli.Read<float>(st.ubo_bases[0] + static_cast<uint64_t>(st.idx_newtype) * us, st.orig_ubo_newtype);
+                    float re = 0.0f, rm = 0.0f, rn = 0.0f;
+                    if (st.idx_enabled >= 0) cli.Read<float>(st.ubo_bases[0] + static_cast<uint64_t>(st.idx_enabled) * us, re);
+                    if (st.idx_mode >= 0)    cli.Read<float>(st.ubo_bases[0] + static_cast<uint64_t>(st.idx_mode) * us, rm);
+                    if (st.idx_newtype >= 0) cli.Read<float>(st.ubo_bases[0] + static_cast<uint64_t>(st.idx_newtype) * us, rn);
+                    st.orig_ubo_enabled = 0.0f;
+                    st.orig_ubo_mode    = (re < 0.5f && std::isfinite(rm)) ? rm : 0.0f;
+                    st.orig_ubo_newtype = (re < 0.5f && std::isfinite(rn)) ? rn : 0.0f;
                 }
                 st.resolved = true;
                 char dbuf[64];
@@ -4920,26 +4925,35 @@ static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFName
                                         bool want_on, int mode_i, int newtype_i,
                                         const std::chrono::steady_clock::time_point& now,
                                         SceneMpcThermalState& st) {
-    const bool safe_live_range = gw_is_live && (map_name == "Range_Main") &&
+    const bool in_range = (map_name == "Range_Main");
+    const bool safe_live_range = gw_is_live && in_range &&
                                  IsValidPtr(gworld) && IsValidPtr(pc) && IsValidPtr(local_pawn);
 
     if (!safe_live_range) {
-        st.applied_on      = false;
-        st.applied_mode    = -1;
-        st.applied_newtype = -1;
-        if (want_on && map_name != "WAIT" && map_name != "Range_Main") {
-            st.diag = "RANGE_ONLY";
+        // Only reset state when we actually left Range_Main; NEVER drop applied_on/need_restore
+        // on a transient 1-tick ACE .bss scrub while still inside Range_Main!
+        if (!in_range && map_name != "WAIT") {
+            st.applied_on      = false;
+            st.need_restore    = false;
+            st.applied_mode    = -1;
+            st.applied_newtype = -1;
+            if (want_on) st.diag = "RANGE_ONLY";
         }
         return;
     }
 
     if (!want_on) {
-        if (st.applied_on && st.resolved) {
-            WriteGpuUboOnlyValidated(cli, gworld, st, st.orig_ubo_enabled, st.orig_ubo_mode, st.orig_ubo_newtype);
+        if ((st.applied_on || st.need_restore) && st.resolved) {
+            if (!WriteGpuUboOnlyValidated(cli, gworld, st, 0.0f, st.orig_ubo_mode, st.orig_ubo_newtype)) {
+                // Rebind in case Vulkan moved the UBO offset, then write 0.0f cleanly
+                ResolveRhiUniformBuffers(cli, st);
+                WriteGpuUboOnlyValidated(cli, gworld, st, 0.0f, st.orig_ubo_mode, st.orig_ubo_newtype);
+            }
             st.applied_on      = false;
+            st.need_restore    = false;
             st.applied_mode    = -1;
             st.applied_newtype = -1;
-            st.diag            = "GPU_RESTORED";
+            st.diag            = "GPU_OFF";
         }
         return;
     }
@@ -4977,6 +4991,7 @@ static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFName
     st.last_verify_tp = now;
     if (WriteGpuUboOnlyValidated(cli, gworld, st, 1.0f, static_cast<float>(cm), static_cast<float>(cn))) {
         st.applied_on      = true;
+        st.need_restore    = true;
         st.applied_mode    = cm;
         st.applied_newtype = cn;
         st.writes_ok++;
@@ -6430,7 +6445,7 @@ static void ReaderThreadMain() {
         const bool want_ground     = cfg.loot_items || want_radar_loot || dump_req;
         const bool want_throwables = cfg.loot_throwables || dump_req;
         const bool want_any_loot   = want_containers || want_ground;
-        const bool want_any_read   = want_chars || want_any_loot || want_throwables || cfg.native_thermal_range || scene_mpc_st.applied_on;
+        const bool want_any_read   = want_chars || want_any_loot || want_throwables || cfg.native_thermal_range || scene_mpc_st.applied_on || scene_mpc_st.need_restore;
         const bool want_telemetry  = cfg.menu_open && (cfg.active_page == 0);
 
         // TRUE ZERO-BACKGROUND IDLE: When ALL features are OFF & not viewing Home telemetry -> 0 ioctls, 0 /proc scans!
@@ -6677,8 +6692,9 @@ static void ReaderThreadMain() {
                 refresh_cam();
 
                 // 1.5 Range_Main-Only One-Shot Native UE4 MPC_SceneParams Thermal (Zero 100ms write loop, zero .text hooks!)
-                if (cfg.native_thermal_range || scene_mpc_st.applied_on) {
-                    const bool gw_is_live = (ws.gw_diag == "LIVE");
+                if (cfg.native_thermal_range || scene_mpc_st.applied_on || scene_mpc_st.need_restore) {
+                    const bool gw_is_live = (ws.gw_diag == "LIVE" || ws.gw_diag == "CACHE(0x0)" ||
+                                             ws.gw_diag == "CACHE(EFAULT)" || ws.gw_diag == "GUOBJ");
                     if (cfg.native_thermal_range && ws.map_name != "WAIT" && ws.map_name != "Range_Main") {
                         const bool was_active = scene_mpc_st.applied_on;
                         { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg.native_thermal_range = false; }
@@ -8232,9 +8248,9 @@ static void ReaderThreadMain() {
             std::this_thread::sleep_until(wake_tp);
         }
     }
-    if (scene_mpc_st.applied_on && scene_mpc_st.resolved && IsValidPtr(cached_gworld)) {
+    if ((scene_mpc_st.applied_on || scene_mpc_st.need_restore) && scene_mpc_st.resolved && IsValidPtr(cached_gworld)) {
         WriteGpuUboOnlyValidated(cli, cached_gworld, scene_mpc_st,
-                                 scene_mpc_st.orig_ubo_enabled,
+                                 0.0f,
                                  scene_mpc_st.orig_ubo_mode,
                                  scene_mpc_st.orig_ubo_newtype);
     }
