@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory + Safe COW Text-Patch Kernel Driver v4.2
+ * BYTE Engineering — GKI android14-6.1 (6.1.138+) Physical Memory + Safe COW Text-Patch Kernel Driver v4.3
  *
  * Layer 3 + Layer 4 (v4.2): deviceless nf_register_sockopt() + one-shot seal.
  *   - No miscdevice registered: no /dev/<name> node, no /proc/misc row, no
@@ -183,6 +183,31 @@ static phys_addr_t byte_va_to_pa_locked(struct mm_struct *mm, unsigned long va)
  * Read or write target memory page-by-page using a caller-supplied or temporary
  * PAGE_SIZE scratch buffer so copy_to/from_user never executes under mmap_lock.
  */
+/*
+ * Architectural ARM64 D-cache clean & invalidate to PoC (Point of Coherency).
+ * Keeps linear-map reads/writes coherent with GPU / KGSL / DMA-BUF VMAs
+ * (VM_PFNMAP | VM_IO | VM_MIXEDMAP). Pure EL1 inline asm (zero KMI symbols).
+ */
+static void byte_clean_inval_dcache_range(unsigned long start, unsigned long end)
+{
+#if defined(CONFIG_ARM64)
+    unsigned long ctr, dline, addr;
+
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    dline = 4UL << ((ctr >> 16) & 0xfUL);
+    if (dline < 16UL || dline > 256UL)
+        dline = 64UL;
+
+    asm volatile("dsb sy" : : : "memory");
+    for (addr = start & ~(dline - 1UL); addr < end; addr += dline)
+        asm volatile("dc civac, %0" : : "r"(addr) : "memory");
+    asm volatile("dsb sy" : : : "memory");
+#else
+    (void)start;
+    (void)end;
+#endif
+}
+
 static int byte_rw_target_mm(struct mm_struct *mm, u64 target_va,
                              void __user *user_buf, u32 total_len,
                              bool is_write, u32 *out_done, u8 *scratch_kbuf)
@@ -217,6 +242,8 @@ static int byte_rw_target_mm(struct mm_struct *mm, u64 target_va,
         unsigned long pfn;
         struct page *pg;
         void *kaddr;
+        bool pinned;
+        bool is_pfnmap = false;
 
         if (is_write) {
             if (copy_from_user(kbuf, (const u8 __user *)user_buf + done, chunk)) {
@@ -235,19 +262,50 @@ static int byte_rw_target_mm(struct mm_struct *mm, u64 target_va,
 
         pfn = __phys_to_pfn(pa);
         pg = pfn_to_page(pfn);
-        if (!get_page_unless_zero(pg)) {
-            mmap_read_unlock(mm);
-            ret = -EFAULT;
-            break;
+        pinned = get_page_unless_zero(pg);
+        if (!pinned) {
+            /*
+             * Support driver-mapped GPU/DMA RAM (e.g. Adreno KGSL 64KB
+             * non-compound order-4 tail pages where _refcount == 0) ONLY
+             * when cur_va belongs to a live VM_PFNMAP|VM_IO|VM_MIXEDMAP
+             * VMA pinned under mmap_read_lock(mm) and pfn_valid(pfn) holds.
+             */
+            struct vm_area_struct *vma = find_vma(mm, cur_va);
+
+            if (!vma || vma->vm_start > cur_va ||
+                !(vma->vm_flags & (VM_PFNMAP | VM_IO | VM_MIXEDMAP)) ||
+                (is_write && !(vma->vm_flags & VM_WRITE))) {
+                mmap_read_unlock(mm);
+                ret = -EFAULT;
+                break;
+            }
+            is_pfnmap = true;
+        } else if (is_write) {
+            struct vm_area_struct *vma = find_vma(mm, cur_va);
+
+            if (vma && vma->vm_start <= cur_va &&
+                (vma->vm_flags & (VM_PFNMAP | VM_IO | VM_MIXEDMAP))) {
+                is_pfnmap = true;
+            }
         }
 
         kaddr = kmap_local_page(pg);
-        if (is_write)
-            memcpy((u8 *)kaddr + page_off, kbuf, chunk);
-        else
-            memcpy(kbuf, (const u8 *)kaddr + page_off, chunk);
+        {
+            unsigned long kv = (unsigned long)((u8 *)kaddr + page_off);
+
+            if (is_write) {
+                memcpy((void *)kv, kbuf, chunk);
+                if (is_pfnmap)
+                    byte_clean_inval_dcache_range(kv, kv + chunk);
+            } else {
+                if (is_pfnmap)
+                    byte_clean_inval_dcache_range(kv, kv + chunk);
+                memcpy(kbuf, (const void *)kv, chunk);
+            }
+        }
         kunmap_local(kaddr);
-        put_page(pg);
+        if (pinned)
+            put_page(pg);
         mmap_read_unlock(mm);
 
         if (!is_write) {
@@ -912,4 +970,4 @@ module_init(byte_mem_init);
 module_exit(byte_mem_exit);
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("4.2");
+MODULE_VERSION("4.3");
