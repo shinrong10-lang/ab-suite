@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.46 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.47 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -3081,7 +3081,53 @@ struct DecoyZoneTracker {
         const float dx = p.x - pos.x, dy = p.y - pos.y, dz = p.z - pos.z;
         return (dx*dx + dy*dy + dz*dz) <= (rad_cm * rad_cm);
     }
+    // ACE parks scrubbed/unreplicated remote PMCs inside a fixed decoy volume (~(2400..2600, 3050..3300, -800..-550))
+    // across Farm (underground), Northridge (floating in sky), etc. Guarded by >45m distance from LocalPos.
+    static bool IsKnownAceDecoyBox(const byte_mem::Vec3& p, const byte_mem::Vec3& local_pos) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return true;
+        if (p.x >= 1800.0f && p.x <= 3200.0f &&
+            p.y >= 2500.0f && p.y <= 3900.0f &&
+            p.z >= -1100.0f && p.z <= -200.0f) {
+            const float dx = p.x - local_pos.x, dy = p.y - local_pos.y, dz = p.z - local_pos.z;
+            if ((dx*dx + dy*dy + dz*dz) > (4500.0f * 4500.0f)) return true;
+        }
+        return false;
+    }
 };
+
+// Detects ACE's active client-side coordinate scrub on a remote human pawn:
+// Verified in dc_a_diag_12.txt (Farm) & dc_a_diag_13.txt (Northridge):
+//   - Mesh->ComponentToWorld.Translation (+0x320) is overwritten with FLT_MAX (~3.40e+38), AND/OR
+//   - Root->ComponentToWorld (+0x310) has invalid/zeroed quaternion (|q|^2 < 0.5) or non-finite/huge translation.
+// Any remote human pawn with this signature has a FAKE decoy Root+0x154 and must NEVER be drawn at R154!
+static bool IsPawnC2WScrubbedByAce(const byte_mem::Client& cli, uint64_t pawn, uint64_t root,
+                                   uint32_t mesh_off, const RuntimeOffsets& ro) {
+    if (ro.mesh_comp_to_world < 0x80ULL || ro.mesh_comp_to_world > 0x6F0ULL) return false;
+    if (IsValidPtr(root)) {
+        FTransform48 rt{};
+        if (cli.Read(byte_mem::Client::UntagUserPtr(root) + ro.mesh_comp_to_world, rt)) {
+            const float qn = rt.qx*rt.qx + rt.qy*rt.qy + rt.qz*rt.qz + rt.qw*rt.qw;
+            if (!std::isfinite(qn) || std::fabs(qn - 1.0f) > 0.30f ||
+                !std::isfinite(rt.tx) || !std::isfinite(rt.ty) || !std::isfinite(rt.tz) ||
+                std::fabs(rt.tx) > 1000000.0f || std::fabs(rt.ty) > 1000000.0f || std::fabs(rt.tz) > 1000000.0f) {
+                return true;
+            }
+        }
+    }
+    if (mesh_off != 0U && IsValidPtr(pawn)) {
+        uint64_t mesh = 0;
+        if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(pawn) + mesh_off, mesh) && IsValidPtr(mesh)) {
+            byte_mem::Vec3 m320{};
+            if (cli.Read(byte_mem::Client::UntagUserPtr(mesh) + ro.mesh_comp_to_world + 0x10ULL, m320)) {
+                if (!std::isfinite(m320.x) || !std::isfinite(m320.y) || !std::isfinite(m320.z) ||
+                    std::fabs(m320.x) > 1e8f || std::fabs(m320.y) > 1e8f || std::fabs(m320.z) > 1e8f) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
 
 
 // PRIORITY #1: RootComponent->ComponentToWorld.Translation (Root + 0x310 + 0x10 = Root + 0x320)!
@@ -3155,7 +3201,7 @@ static bool TryReadLiveMeshWorldPos(const byte_mem::Client& cli, uint64_t pawn, 
         if (std::fabs(cand.x) > 1000000.0f || std::fabs(cand.y) > 1000000.0f || std::fabs(cand.z) > 1000000.0f) return false;
         const float mag = std::fabs(cand.x) + std::fabs(cand.y) + std::fabs(cand.z);
         if (mag < 50.0f || mag > 2000000.0f) return false;
-        if (decoy && decoy->IsNear(cand)) return false;
+        if ((decoy && decoy->IsNear(cand)) || DecoyZoneTracker::IsKnownAceDecoyBox(cand, local_pos)) return false;
         const float dl = std::sqrt((cand.x - local_pos.x)*(cand.x - local_pos.x) +
                                    (cand.y - local_pos.y)*(cand.y - local_pos.y) +
                                    (cand.z - local_pos.z)*(cand.z - local_pos.z));
@@ -3586,7 +3632,7 @@ static int FastCatchRemoteR320Batch(const byte_mem::Client& cli,
                 std::fabs(rt.tx) <= 1000000.0f && std::fabs(rt.ty) <= 1000000.0f && std::fabs(rt.tz) <= 1000000.0f) {
                 const float mag = std::fabs(rt.tx) + std::fabs(rt.ty) + std::fabs(rt.tz);
                 const byte_mem::Vec3 cp{ rt.tx, rt.ty, rt.tz };
-                if (mag >= 50.0f && mag <= 2000000.0f && !decoy.IsNear(cp)) {
+                if (mag >= 50.0f && mag <= 2000000.0f && !decoy.IsNear(cp) && !DecoyZoneTracker::IsKnownAceDecoyBox(cp, local_pos)) {
                     const float qn = rt.qx*rt.qx + rt.qy*rt.qy + rt.qz*rt.qz + rt.qw*rt.qw;
                     const bool q_ok = std::isfinite(qn) && std::fabs(qn - 1.0f) < 0.20f;
                     const float dr = std::sqrt((cp.x - targets[i].raw_r154.x)*(cp.x - targets[i].raw_r154.x) +
@@ -7622,7 +7668,8 @@ static void ReaderThreadMain() {
                                             }
                                         }
                                         if (!accepted_live && owner_live_pos_map.count(ap) != 0 &&
-                                            !decoy_zone.IsNear(owner_live_pos_map[ap].pos)) {
+                                            !decoy_zone.IsNear(owner_live_pos_map[ap].pos) &&
+                                            !DecoyZoneTracker::IsKnownAceDecoyBox(owner_live_pos_map[ap].pos, ws.local_pos)) {
                                             const byte_mem::Vec3& gp = owner_live_pos_map[ap].pos;
                                             UpdateRemoteHoldOnLive(remote_hold_cache, ap, gp, live_q, has_lq, &live_v, has_lv, tick_now, true);
                                             pos = gp;
@@ -7815,10 +7862,21 @@ static void ReaderThreadMain() {
                                         }
                                     }
 
-                                    // Suppress unverified remote player sitting on the learned decoy staging spot!
+                                    // Suppress unverified remote player when ACE is actively scrubbing C2W or parking R154 in the decoy box!
+                                    // (FastCatch already queued this pawn above -> snaps on-screen the instant real R320 wakes up!)
                                     if (!cm.is_ai_char && !got_live_r320 && !used_hold) {
+                                        const bool is_range_dummy = (cm.name.find("Range") != std::string::npos ||
+                                                                     cm.name.find("TargetDummy") != std::string::npos);
+                                        const uint32_t m_off_chk = (cm.mesh_off != 0) ? cm.mesh_off : gr.char_mesh_off;
+                                        const bool c2w_scrubbed = !is_range_dummy && IsPawnC2WScrubbedByAce(cli, ap, root, m_off_chk, ro);
+                                        const bool in_known_decoy = !is_range_dummy && ws.has_local_pos &&
+                                                                    DecoyZoneTracker::IsKnownAceDecoyBox(raw_r154, ws.local_pos);
+                                        if (c2w_scrubbed && has_r154 && dist_m > 30.0f) {
+                                            decoy_zone.Learn(raw_r154);
+                                        }
                                         const bool ever_r = (remote_hold_cache.count(ap) != 0);
-                                        if (!has_r154 || decoy_zone.IsNear(raw_r154) || (ever_r && dist_m > 180.0f)) {
+                                        if (!has_r154 || c2w_scrubbed || in_known_decoy || decoy_zone.IsNear(raw_r154) ||
+                                            (ever_r && dist_m > 180.0f)) {
                                             continue;
                                         }
                                     }
@@ -7998,7 +8056,8 @@ static void ReaderThreadMain() {
                                         }
                                     }
                                     if (!accepted_live && owner_live_pos_map.count(ap) != 0 &&
-                                        !decoy_zone.IsNear(owner_live_pos_map[ap].pos)) {
+                                        !decoy_zone.IsNear(owner_live_pos_map[ap].pos) &&
+                                        !DecoyZoneTracker::IsKnownAceDecoyBox(owner_live_pos_map[ap].pos, ws.local_pos)) {
                                         const byte_mem::Vec3& gp = owner_live_pos_map[ap].pos;
                                         UpdateRemoteHoldOnLive(remote_hold_cache, ap, gp, live_q, has_lq, &live_v, has_lv, tick_now, true);
                                         pos = gp;
@@ -8015,8 +8074,14 @@ static void ReaderThreadMain() {
                                         } else {
                                             const float rdx = raw_r154.x - ws.local_pos.x, rdy = raw_r154.y - ws.local_pos.y, rdz = raw_r154.z - ws.local_pos.z;
                                             const float r_dm = std::sqrt(rdx*rdx + rdy*rdy + rdz*rdz) * 0.01f;
+                                            const bool c2w_scrubbed = IsPawnC2WScrubbedByAce(cli, ap, rt, m_off, ro);
+                                            const bool in_known_decoy = DecoyZoneTracker::IsKnownAceDecoyBox(raw_r154, ws.local_pos);
+                                            if (c2w_scrubbed && has_r154 && r_dm > 30.0f) {
+                                                decoy_zone.Learn(raw_r154);
+                                            }
                                             const bool ever_r = (remote_hold_cache.count(ap) != 0);
-                                            if (pa_is_hidden || !has_r154 || decoy_zone.IsNear(raw_r154) || (ever_r && r_dm > 180.0f)) {
+                                            if (pa_is_hidden || !has_r154 || c2w_scrubbed || in_known_decoy ||
+                                                decoy_zone.IsNear(raw_r154) || (ever_r && r_dm > 180.0f)) {
                                                 continue;
                                             }
                                         }
