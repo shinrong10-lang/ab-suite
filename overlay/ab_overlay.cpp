@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.44 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.45 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -309,7 +309,7 @@ struct OverlayConfig {
     int thermal_style = 0;           // 0=White-Hot, 1=Black-Hot, 2=Ironbow, 3=Role Heat
     float thermal_alpha = 0.88f;     // Thermal body silhouette opacity (0.40..1.00)
     bool thermal_vignette = false;   // Optional subtle T7 goggle edge tint
-    bool native_thermal_range = false; // Experimental Range_Main-Only UE4 MPC_SceneParams Thermal (Heap-Only, 0 .text hooks)
+    bool native_thermal_range = false; // Native UE4 MPC_SceneParams Thermal (Vulkan GPU-UBO Only, 0 CPU writes, 0 .text hooks)
     int native_thermal_mode = 0;       // 0=Mode 0, 1=Mode 1, 2=Mode 2 (ThermalView-Mode float)
     int native_thermal_newtype = 0;    // 0=Off, 1=Type 1, 2=Type 2 (ThermalView-NewType float)
     bool esp_filled_box = false;
@@ -4300,7 +4300,7 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
 //   -> MappedPointer (+0x18) + MemoryOffset (+0x50) + FVulkanAllocation::Offset (UB+0x48).
 // - Scans the ENTIRE cb_size (0x590) for both 4B-packed and 16B-strided MPC_SceneParams scalars
 //   (handles VectorParameters-first, headers, or FVector4-padded scalars automatically).
-// - Strictly Range_Main-only, fails closed (0 writes) if ubo_cnt == 0.
+// - Active in live matches & Range_Main (blocked in Lobby/Login/Loading); fails closed (0 writes) if ubo_cnt == 0.
 // =========================================================================
 struct MpcFpEntry {
     int32_t idx = -1;
@@ -4919,25 +4919,41 @@ static bool WriteGpuUboOnlyValidated(const byte_mem::Client& cli, uint64_t gworl
     return any_ok;
 }
 
+static bool IsNonPlayableLobbyMap(const std::string& map_name) {
+    if (map_name.empty() || map_name == "WAIT") return false; // transient FNamePool scrub, handled separately
+    const std::string m = ToLowerStr(map_name);
+    return m.find("lobby") != std::string::npos ||
+           m.find("login") != std::string::npos ||
+           m.find("mainmenu") != std::string::npos ||
+           m.find("startup") != std::string::npos ||
+           m.find("transition") != std::string::npos ||
+           m.find("loading") != std::string::npos ||
+           m.find("splash") != std::string::npos ||
+           m.find("entry") != std::string::npos ||
+           m.find("warehouse") != std::string::npos ||
+           m.find("characterselect") != std::string::npos ||
+           m == "none" || m == "empty";
+}
+
 static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFNamePool& fn,
                                         uint64_t gworld, uint64_t pc, uint64_t local_pawn,
                                         bool gw_is_live, const std::string& map_name,
                                         bool want_on, int mode_i, int newtype_i,
                                         const std::chrono::steady_clock::time_point& now,
                                         SceneMpcThermalState& st) {
-    const bool in_range = (map_name == "Range_Main");
-    const bool safe_live_range = gw_is_live && in_range &&
+    const bool is_lobby = IsNonPlayableLobbyMap(map_name);
+    const bool map_ready = (!map_name.empty() && map_name != "WAIT" && !is_lobby) ||
+                           (st.resolved && st.bound_gworld == gworld && !is_lobby);
+    const bool safe_live_match = gw_is_live && map_ready &&
                                  IsValidPtr(gworld) && IsValidPtr(pc) && IsValidPtr(local_pawn);
 
-    if (!safe_live_range) {
-        // Only reset state when we actually left Range_Main; NEVER drop applied_on/need_restore
-        // on a transient 1-tick ACE .bss scrub while still inside Range_Main!
-        if (!in_range && map_name != "WAIT") {
+    if (!safe_live_match) {
+        if (is_lobby) {
             st.applied_on      = false;
             st.need_restore    = false;
             st.applied_mode    = -1;
             st.applied_newtype = -1;
-            if (want_on) st.diag = "RANGE_ONLY";
+            if (want_on) st.diag = "IN_LOBBY";
         }
         return;
     }
@@ -4960,6 +4976,7 @@ static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFName
 
     const int cm = std::clamp(mode_i, 0, 4);
     const int cn = std::clamp(newtype_i, 0, 4);
+    const uint64_t prev_ubo = (st.ubo_cnt > 0) ? st.ubo_bases[0] : 0ULL;
 
     if (!ResolveSceneMpcThermal(cli, fn, gworld, pc, st)) return;
     if (st.ubo_cnt <= 0) {
@@ -4973,8 +4990,16 @@ static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFName
         return;
     }
 
+    const bool ubo_moved = (prev_ubo != 0ULL && st.ubo_bases[0] != prev_ubo);
+    const int64_t since_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_verify_tp).count();
+
     if (st.applied_on && st.bound_gworld == gworld && st.applied_mode == cm && st.applied_newtype == cn) {
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_verify_tp).count() < 250) {
+        // If Vulkan ring-buffered MPC_SceneParams to a new UBO offset, re-verify after 33ms floor;
+        // otherwise stay ultra-quiet (250ms verify interval, 0 writes while En==1.0f).
+        if (!ubo_moved && since_ms < 250) {
+            return;
+        }
+        if (ubo_moved && since_ms < 33) {
             return;
         }
         st.last_verify_tp = now;
@@ -6691,15 +6716,15 @@ static void ReaderThreadMain() {
                 };
                 refresh_cam();
 
-                // 1.5 Range_Main-Only One-Shot Native UE4 MPC_SceneParams Thermal (Zero 100ms write loop, zero .text hooks!)
+                // 1.5 Live-Match & Range Native UE4 MPC_SceneParams Thermal (Vulkan GPU-UBO Only, 0 CPU writes, 0 .text hooks)
                 if (cfg.native_thermal_range || scene_mpc_st.applied_on || scene_mpc_st.need_restore) {
                     const bool gw_is_live = (ws.gw_diag == "LIVE" || ws.gw_diag == "CACHE(0x0)" ||
                                              ws.gw_diag == "CACHE(EFAULT)" || ws.gw_diag == "GUOBJ");
-                    if (cfg.native_thermal_range && ws.map_name != "WAIT" && ws.map_name != "Range_Main") {
+                    if (cfg.native_thermal_range && IsNonPlayableLobbyMap(ws.map_name)) {
                         const bool was_active = scene_mpc_st.applied_on;
                         { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg.native_thermal_range = false; }
                         cfg.native_thermal_range = false;
-                        if (!was_active) SetToast("Range_Main only (enter Practice)", 2600);
+                        if (!was_active) SetToast("Enter match or Range first", 2200);
                     }
                     ApplyOrRestoreNativeThermal(cli, fnames, gworld, pc, ws.local_pawn,
                                                 gw_is_live, ws.map_name,
@@ -9525,7 +9550,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##v_bx", "Player Box", "Corner / Full / 3D", &cfg.esp_box, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_sk", "3D Skeleton", "UE4 Bone ESP", &cfg.esp_skeleton, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_th", "Thermal Vision", "T7 Heat Silhouette (RO)", &cfg.esp_thermal, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##v_nth", "Native Thermal (Range)", "Vulkan GPU-UBO Only · Range", &cfg.native_thermal_range, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_nth", "Native Thermal (GPU)", "Vulkan GPU-UBO Only · Live", &cfg.native_thermal_range, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_ln", "Snaplines", "Target guide lines", &cfg.esp_line, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_nm", "Player Info", "Top Role & Name", &cfg.esp_name, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_ds", "Distance", "Meters (m)", &cfg.esp_distance, lw, S, cfg, g_eng.scroll_l);
