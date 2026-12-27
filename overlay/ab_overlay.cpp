@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.35 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.36 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -309,6 +309,9 @@ struct OverlayConfig {
     int thermal_style = 0;           // 0=White-Hot, 1=Black-Hot, 2=Ironbow, 3=Role Heat
     float thermal_alpha = 0.88f;     // Thermal body silhouette opacity (0.40..1.00)
     bool thermal_vignette = false;   // Optional subtle T7 goggle edge tint
+    bool native_thermal_range = false; // Experimental Range_Main-Only UE4 MPC_SceneParams Thermal (Heap-Only, 0 .text hooks)
+    int native_thermal_mode = 0;       // 0=Mode 0, 1=Mode 1, 2=Mode 2 (ThermalView-Mode float)
+    int native_thermal_newtype = 0;    // 0=Off, 1=Type 1, 2=Type 2 (ThermalView-NewType float)
     bool esp_filled_box = false;
     bool esp_line = false;
     int esp_line_target = 0; // 0=Top, 1=Center, 2=Bottom
@@ -412,6 +415,7 @@ struct WorldSnapshot {
     std::string map_name = "WAIT";
     std::string gw_diag = "WAIT";
     std::string skel_diag = "SCAN";
+    std::string native_thermal_diag = "OFF";
     Ue4Camera cam{};
     bool has_local_pos = false;
     byte_mem::Vec3 local_pos{};
@@ -4284,37 +4288,295 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
 
 
 // =========================================================================
-// 100% Read-Only UE4 Thermal / PostProcess / CustomDepth Reflection Probe (v2)
-// Run Dump Diag once with T7 OFF and once with T7 ON in Shooting Range!
+// UE4 MPC_SceneParams Native Thermal Resolver + v3 Reflection Probe
+// - Probe is 100% Read-Only.
+// - Native Thermal writes are strictly Range_Main-only heap MPC updates
+//   (zero .text hooks, zero SGCharacter/ThermalImagerInvs writes).
 // =========================================================================
+struct SceneMpcThermalState {
+    uint64_t bound_gworld       = 0;
+    uint64_t thermal_comp       = 0;
+    uint64_t mpc_asset          = 0;
+    uint64_t mpc_inst           = 0;
+    uint32_t world_mpc_arr_off  = 0;
+    uint32_t fn_enabled         = 0;
+    uint32_t fn_mode            = 0;
+    uint32_t fn_newtype         = 0;
+    uint32_t scalar_tmap_off    = 0;
+    uint32_t elem_stride        = 0;
+    uint64_t va_enabled         = 0;
+    uint64_t va_mode            = 0;
+    uint64_t va_newtype         = 0;
+    uint64_t va_dirty_flag      = 0; // UMaterialParameterCollectionInstance::bNeedsRenderStateUpdate
+    uint64_t resource_ptr       = 0;
+    bool     resolved           = false;
+    bool     applied_on         = false;
+    uint32_t writes_ok          = 0;
+    std::string diag            = "IDLE";
+
+    void Reset() {
+        bound_gworld = 0; thermal_comp = 0; mpc_asset = 0; mpc_inst = 0;
+        world_mpc_arr_off = 0; fn_enabled = 0; fn_mode = 0; fn_newtype = 0;
+        scalar_tmap_off = 0; elem_stride = 0;
+        va_enabled = 0; va_mode = 0; va_newtype = 0;
+        va_dirty_flag = 0; resource_ptr = 0;
+        resolved = false; applied_on = false; writes_ok = 0;
+        diag = "IDLE";
+    }
+};
+
+static uint64_t FindSGPCThermalViewComp(const byte_mem::Client& cli, CachedFNamePool& fn, uint64_t pc) {
+    if (!IsValidPtr(pc)) return 0ULL;
+    pc = byte_mem::Client::UntagUserPtr(pc);
+    // Fast path: verified BP_PlayerControllerBase_C::SGPCThermalView (+0x0AB8)
+    uint64_t cand = 0;
+    if (cli.Read<uint64_t>(pc + 0x0AB8ULL, cand) && IsValidPtr(cand)) {
+        cand = byte_mem::Client::UntagUserPtr(cand);
+        uint64_t ccls = 0; uint32_t cf = 0;
+        if (cli.Read<uint64_t>(cand + g_rt_layout.uobj_cls, ccls) && IsValidPtr(ccls) &&
+            cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + g_rt_layout.uobj_name, cf) &&
+            fn.Get(cli, cf) == "SGPCThermalViewComponent") {
+            return cand;
+        }
+    }
+    // Dynamic reflection fallback on PlayerController
+    uint64_t pcls = 0;
+    if (!cli.Read<uint64_t>(pc + g_rt_layout.uobj_cls, pcls) || !IsValidPtr(pcls)) return 0ULL;
+    uint64_t found = 0ULL;
+    ScanClassFFields(cli, fn, byte_mem::Client::UntagUserPtr(pcls), 10,
+        [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
+            if (found != 0ULL || ptp != "ObjectProperty") return;
+            const std::string low = ToLowerStr(pnm);
+            if (low.find("thermal") == std::string::npos) return;
+            uint64_t sp = 0;
+            if (cli.Read<uint64_t>(pc + off, sp) && IsValidPtr(sp)) {
+                sp = byte_mem::Client::UntagUserPtr(sp);
+                uint64_t sc = 0; uint32_t sf = 0;
+                if (cli.Read<uint64_t>(sp + g_rt_layout.uobj_cls, sc) && IsValidPtr(sc) &&
+                    cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(sc) + g_rt_layout.uobj_name, sf) &&
+                    fn.Get(cli, sf) == "SGPCThermalViewComponent") {
+                    found = sp;
+                }
+            }
+        });
+    return found;
+}
+
+static uint64_t FindWorldMpcInstance(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                     uint64_t gworld, uint64_t target_mpc_asset,
+                                     uint32_t& out_world_arr_off,
+                                     std::vector<std::pair<uint64_t, std::string>>* out_all = nullptr) {
+    out_world_arr_off = 0U;
+    if (!IsValidPtr(gworld)) return 0ULL;
+    gworld = byte_mem::Client::UntagUserPtr(gworld);
+
+    auto check_arr_at = [&](uint32_t arr_off, uint64_t& out_match) -> bool {
+        out_match = 0ULL;
+        struct { uint64_t d; int32_t c; int32_t m; } ta{};
+        if (!cli.Read(gworld + arr_off, ta)) return false;
+        const uint64_t ud = byte_mem::Client::UntagUserPtr(ta.d);
+        if (!IsValidPtr(ud) || ta.c < 1 || ta.c > 64 || ta.m < ta.c || ta.m > 256) return false;
+        uint64_t ptrs[64] = {};
+        if (!cli.ReadRaw(ud, ptrs, static_cast<uint32_t>(ta.c * 8))) return false;
+        int mpc_cnt = 0;
+        for (int i = 0; i < ta.c; ++i) {
+            const uint64_t inst = byte_mem::Client::UntagUserPtr(ptrs[i]);
+            if (!IsValidPtr(inst)) continue;
+            uint64_t icls = 0; uint32_t icf = 0;
+            if (!cli.Read<uint64_t>(inst + g_rt_layout.uobj_cls, icls) || !IsValidPtr(icls)) continue;
+            if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(icls) + g_rt_layout.uobj_name, icf)) continue;
+            if (fn.Get(cli, icf) != "MaterialParameterCollectionInstance") continue;
+            mpc_cnt++;
+            uint64_t col = 0;
+            cli.Read<uint64_t>(inst + 0x0030ULL, col);
+            col = byte_mem::Client::UntagUserPtr(col);
+            std::string col_nm;
+            if (IsValidPtr(col)) {
+                uint32_t cf = 0;
+                if (cli.Read<uint32_t>(col + g_rt_layout.uobj_name, cf)) col_nm = fn.Get(cli, cf);
+            }
+            if (out_all) out_all->emplace_back(inst, col_nm);
+            if ((target_mpc_asset != 0ULL && col == target_mpc_asset) || col_nm == "MPC_SceneParams") {
+                out_match = inst;
+            }
+        }
+        return mpc_cnt >= 1;
+    };
+
+    // 1. Try reflected UWorld::ParameterCollectionInstances first
+    uint64_t wcls = 0;
+    uint32_t refl_off = 0;
+    if (cli.Read<uint64_t>(gworld + g_rt_layout.uobj_cls, wcls) && IsValidPtr(wcls)) {
+        ScanClassFFields(cli, fn, byte_mem::Client::UntagUserPtr(wcls), 4,
+            [&](const std::string&, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t) {
+                if (refl_off == 0 && ptp == "ArrayProperty" && pnm == "ParameterCollectionInstances") refl_off = off;
+            });
+    }
+    if (refl_off != 0) {
+        uint64_t m = 0ULL;
+        if (check_arr_at(refl_off, m)) {
+            out_world_arr_off = refl_off;
+            return m;
+        }
+        if (out_all) out_all->clear();
+    }
+
+    // 2. Fallback: scan UWorld +0x0A0..+0x900 for TArray<UMaterialParameterCollectionInstance*>
+    for (uint32_t off = 0x0A0U; off <= 0x900U; off += 8U) {
+        uint64_t m = 0ULL;
+        if (out_all) out_all->clear();
+        if (check_arr_at(off, m)) {
+            out_world_arr_off = off;
+            return m;
+        }
+    }
+    return 0ULL;
+}
+
+static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                   uint64_t gworld, uint64_t pc,
+                                   SceneMpcThermalState& st) {
+    if (st.resolved && st.bound_gworld == gworld && IsValidPtr(st.va_enabled)) return true;
+    if (st.bound_gworld != gworld) st.Reset();
+    st.bound_gworld = gworld;
+
+    if (!IsValidPtr(gworld) || !IsValidPtr(pc)) { st.diag = "NO_PC"; return false; }
+    const uint64_t tc = FindSGPCThermalViewComp(cli, fn, pc);
+    if (!IsValidPtr(tc)) { st.diag = "NO_COMP"; return false; }
+    st.thermal_comp = tc;
+
+    uint64_t mpc_asset = 0;
+    uint32_t fn_en = 0, fn_md = 0, fn_nt = 0;
+    cli.Read<uint64_t>(tc + 0x0178ULL, mpc_asset);
+    cli.Read<uint32_t>(tc + 0x0180ULL, fn_en);
+    cli.Read<uint32_t>(tc + 0x0190ULL, fn_md);
+    cli.Read<uint32_t>(tc + 0x0198ULL, fn_nt);
+    mpc_asset = byte_mem::Client::UntagUserPtr(mpc_asset);
+    if (!IsValidPtr(mpc_asset) || fn_en == 0U) { st.diag = "NO_ASSET"; return false; }
+    st.mpc_asset  = mpc_asset;
+    st.fn_enabled = fn_en;
+    st.fn_mode    = fn_md;
+    st.fn_newtype = fn_nt;
+
+    const uint64_t inst = FindWorldMpcInstance(cli, fn, gworld, mpc_asset, st.world_mpc_arr_off, nullptr);
+    if (!IsValidPtr(inst)) { st.diag = "NO_MPC_INST"; return false; }
+    st.mpc_inst = inst;
+
+    // Locate ScalarParameterValues TMap<FName, float> inside UMaterialParameterCollectionInstance (+0x38..+0x98)
+    for (uint32_t off = 0x38U; off <= 0x98U; off += 8U) {
+        Ue4TMapHeader hdr{};
+        if (!cli.Read(inst + off, hdr)) continue;
+        const uint64_t ud = byte_mem::Client::UntagUserPtr(hdr.data);
+        if (!IsValidPtr(ud) || hdr.num < 2 || hdr.num > 512 || hdr.max_cap < hdr.num || hdr.max_cap > 1024) continue;
+
+        for (uint32_t stride : {20U, 24U, 16U}) {
+            const size_t total_b = static_cast<size_t>(hdr.num) * stride;
+            if (total_b > 16384U) continue;
+            std::vector<uint8_t> raw(total_b, 0U);
+            if (!cli.ReadRaw(ud, raw.data(), static_cast<uint32_t>(total_b))) continue;
+
+            uint64_t va_e = 0, va_m = 0, va_n = 0;
+            for (int32_t i = 0; i < hdr.num; ++i) {
+                const size_t eo = static_cast<size_t>(i) * stride;
+                uint32_t fidx = 0; float val = 0.0f;
+                std::memcpy(&fidx, raw.data() + eo + 0, 4);
+                std::memcpy(&val,  raw.data() + eo + 8, 4);
+                if (!std::isfinite(val) || std::fabs(val) > 100000.0f) continue;
+                if (fidx == fn_en) va_e = ud + eo + 8ULL;
+                else if (fn_md != 0U && fidx == fn_md) va_m = ud + eo + 8ULL;
+                else if (fn_nt != 0U && fidx == fn_nt) va_n = ud + eo + 8ULL;
+            }
+            if (va_e != 0ULL && (va_m != 0ULL || va_n != 0ULL)) {
+                st.scalar_tmap_off = off;
+                st.elem_stride     = stride;
+                st.va_enabled      = va_e;
+                st.va_mode         = va_m;
+                st.va_newtype      = va_n;
+                // Check UE4 Resource* (+0xA0 after ScalarParameterValues) & bNeedsRenderStateUpdate (+0xA8)
+                uint64_t res_p = 0;
+                if (cli.Read<uint64_t>(inst + off + 0xA0ULL, res_p) && IsValidPtr(res_p)) {
+                    st.resource_ptr = byte_mem::Client::UntagUserPtr(res_p);
+                    uint8_t db = 0xFFU;
+                    if (cli.Read<uint8_t>(inst + off + 0xA8ULL, db) && db <= 1U) {
+                        st.va_dirty_flag = inst + off + 0xA8ULL;
+                    }
+                }
+                st.resolved = true;
+                char dbuf[64];
+                std::snprintf(dbuf, sizeof(dbuf), "OK(+0x%X s=%u d=%d)", off, stride, st.va_dirty_flag ? 1 : 0);
+                st.diag = dbuf;
+                return true;
+            }
+        }
+    }
+    st.diag = "NO_TMAP";
+    return false;
+}
+
+static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFNamePool& fn,
+                                        uint64_t gworld, uint64_t pc,
+                                        const std::string& map_name,
+                                        bool want_on, int mode_i, int newtype_i,
+                                        SceneMpcThermalState& st) {
+    const bool in_range = (map_name == "Range_Main");
+    if (want_on && !in_range) {
+        if (st.applied_on && st.resolved && IsValidPtr(st.va_enabled)) {
+            const float z = 0.0f;
+            cli.WriteRaw(st.va_enabled, &z, sizeof(z));
+            if (st.va_dirty_flag) { const uint8_t one = 1U; cli.WriteRaw(st.va_dirty_flag, &one, 1U); }
+            st.applied_on = false;
+        }
+        st.diag = "RANGE_ONLY";
+        return;
+    }
+
+    if (!want_on) {
+        if (st.applied_on && st.resolved && IsValidPtr(st.va_enabled)) {
+            const float z = 0.0f;
+            cli.WriteRaw(st.va_enabled, &z, sizeof(z));
+            if (IsValidPtr(st.va_mode))    cli.WriteRaw(st.va_mode, &z, sizeof(z));
+            if (IsValidPtr(st.va_newtype)) cli.WriteRaw(st.va_newtype, &z, sizeof(z));
+            if (IsValidPtr(st.va_dirty_flag)) { const uint8_t one = 1U; cli.WriteRaw(st.va_dirty_flag, &one, 1U); }
+            st.applied_on = false;
+            st.diag = "RESTORED";
+        }
+        return;
+    }
+
+    if (!ResolveSceneMpcThermal(cli, fn, gworld, pc, st)) return;
+    const float en_v = 1.0f;
+    const float md_v = static_cast<float>(std::clamp(mode_i, 0, 4));
+    const float nt_v = static_cast<float>(std::clamp(newtype_i, 0, 4));
+    bool ok = cli.WriteRaw(st.va_enabled, &en_v, sizeof(en_v));
+    if (IsValidPtr(st.va_mode))    cli.WriteRaw(st.va_mode, &md_v, sizeof(md_v));
+    if (IsValidPtr(st.va_newtype)) cli.WriteRaw(st.va_newtype, &nt_v, sizeof(nt_v));
+    if (IsValidPtr(st.va_dirty_flag)) {
+        const uint8_t one = 1U;
+        cli.WriteRaw(st.va_dirty_flag, &one, 1U);
+    }
+    if (ok) {
+        st.applied_on = true;
+        st.writes_ok++;
+        char dbuf[64];
+        std::snprintf(dbuf, sizeof(dbuf), "LIVE(m=%.0f nt=%.0f w=%u)", md_v, nt_v, st.writes_ok);
+        st.diag = dbuf;
+    } else {
+        st.diag = "WRITE_FAIL";
+    }
+}
+
 static bool IsThermalKeyword(const std::string& low) {
     return low.find("thermal") != std::string::npos ||
            low.find("nightvision") != std::string::npos ||
            low.find("nvg") != std::string::npos ||
            low.find("infrared") != std::string::npos ||
-           low.find("heatvision") != std::string::npos ||
            low.find("postprocess") != std::string::npos ||
            low.find("customdepth") != std::string::npos ||
            low.find("stencil") != std::string::npos ||
            low.find("blendweight") != std::string::npos ||
            low.find("blendable") != std::string::npos ||
-           low.find("cameramodifier") != std::string::npos ||
-           low.find("modifierlist") != std::string::npos ||
-           low.find("visionmode") != std::string::npos ||
            low.find("optical") != std::string::npos ||
-           low.find("headwear") != std::string::npos ||
-           low.find("helmet") != std::string::npos ||
-           low.find("goggle") != std::string::npos ||
-           low.find("optic") != std::string::npos ||
-           low.find("sight") != std::string::npos;
-}
-
-static bool IsUe4MetaClassName(const std::string& clow) {
-    return clow == "class" || clow == "function" || clow == "delegatefunction" ||
-           clow == "sparsedelegatefunction" || clow == "enum" || clow == "scriptstruct" ||
-           clow == "package" || clow == "blueprintgeneratedclass" || clow == "widgetblueprintgeneratedclass" ||
-           clow == "animblueprintgeneratedclass" || clow == "texture2d" || clow == "material" ||
-           clow == "staticmesh" || clow == "skeletalmesh" || clow == "soundwave" || clow == "soundcue";
+           low.find("headwear") != std::string::npos;
 }
 
 static void DumpThermalPropertyValue(const byte_mem::Client& cli, CachedFNamePool& fn,
@@ -4369,84 +4631,32 @@ static void DumpThermalPropertyValue(const byte_mem::Client& cli, CachedFNamePoo
         const uint64_t ud = byte_mem::Client::UntagUserPtr(ta.d);
         std::fprintf(f, "    %s::%s (+0x%04X TArray) Data=0x%llx Cnt=%d Max=%d\n",
                      cls_nm.c_str(), pnm.c_str(), off, static_cast<unsigned long long>(ud), ta.c, ta.m);
-        if (IsValidPtr(ud) && ta.c > 0 && ta.c <= 64) {
-            const std::string plow = ToLowerStr(pnm);
-            if (plow.find("weight") != std::string::npos || plow.find("scalar") != std::string::npos) {
-                const int nf = std::min<int>(ta.c, 24);
-                float fv[24] = {};
-                if (cli.ReadRaw(ud, fv, static_cast<uint32_t>(nf * 4))) {
-                    std::fprintf(f, "      floats:");
-                    for (int i = 0; i < nf; ++i) std::fprintf(f, " [%d]=%.3f", i, std::isfinite(fv[i]) ? fv[i] : -1.0f);
-                    std::fprintf(f, "\n");
-                }
-            } else {
-                const int n = std::min<int>(ta.c, 8);
-                uint64_t ptrs[8] = {};
-                if (cli.ReadRaw(ud, ptrs, static_cast<uint32_t>(n * 8))) {
-                    for (int i = 0; i < n; ++i) {
-                        const uint64_t el = byte_mem::Client::UntagUserPtr(ptrs[i]);
-                        if (!IsValidPtr(el)) continue;
-                        uint64_t ec = 0; uint32_t ecf = 0, enf = 0;
-                        std::string ecn, enm;
-                        if (cli.Read<uint64_t>(el + g_rt_layout.uobj_cls, ec) && IsValidPtr(ec) &&
-                            cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ec) + g_rt_layout.uobj_name, ecf)) ecn = fn.Get(cli, ecf);
-                        if (cli.Read<uint32_t>(el + g_rt_layout.uobj_name, enf)) enm = fn.Get(cli, enf);
-                        if (!ecn.empty()) {
-                            std::fprintf(f, "      [%d] 0x%llx Class='%s' Name='%s'\n", i, static_cast<unsigned long long>(el), ecn.c_str(), enm.c_str());
-                        }
-                    }
-                }
-            }
-        }
     } else if (ptp == "StructProperty") {
-        uint32_t raw4[4] = {};
-        float fl4[4] = {};
+        uint32_t raw4[4] = {}; float fl4[4] = {};
         if (cli.ReadRaw(obj + off, raw4, sizeof(raw4))) {
             std::memcpy(fl4, raw4, sizeof(fl4));
             std::fprintf(f, "    %s::%s (+0x%04X Struct) u32=(%08x,%08x,%08x,%08x) f=(%.2f,%.2f,%.2f,%.2f)\n",
                          cls_nm.c_str(), pnm.c_str(), off, raw4[0], raw4[1], raw4[2], raw4[3],
                          std::isfinite(fl4[0]) ? fl4[0] : 0.0f, std::isfinite(fl4[1]) ? fl4[1] : 0.0f,
                          std::isfinite(fl4[2]) ? fl4[2] : 0.0f, std::isfinite(fl4[3]) ? fl4[3] : 0.0f);
-        } else {
-            std::fprintf(f, "    %s::%s (+0x%04X Struct)\n", cls_nm.c_str(), pnm.c_str(), off);
         }
     } else {
         std::fprintf(f, "    %s::%s (+0x%04X %s)\n", cls_nm.c_str(), pnm.c_str(), off, ptp.c_str());
     }
 }
 
-static void DumpAllOwnFFields(const byte_mem::Client& cli, CachedFNamePool& fn,
-                              const char* tag, uint64_t obj, int max_depth, int max_props, FILE* f) {
-    if (!IsValidPtr(obj)) { std::fprintf(f, "  [%s] null\n", tag); return; }
-    obj = byte_mem::Client::UntagUserPtr(obj);
-    uint64_t cls = 0; uint32_t cf = 0, nf = 0; std::string cnm, onm;
-    if (cli.Read<uint64_t>(obj + g_rt_layout.uobj_cls, cls) && IsValidPtr(cls)) {
-        cls = byte_mem::Client::UntagUserPtr(cls);
-        if (cli.Read<uint32_t>(cls + g_rt_layout.uobj_name, cf)) cnm = fn.Get(cli, cf);
-    }
-    if (cli.Read<uint32_t>(obj + g_rt_layout.uobj_name, nf)) onm = fn.Get(cli, nf);
-    std::fprintf(f, "  [%s] obj=0x%llx Class='%s' Name='%s'\n",
-                 tag, static_cast<unsigned long long>(obj), cnm.c_str(), onm.c_str());
-    if (!IsValidPtr(cls)) return;
-    int printed = 0;
-    ScanClassFFields(cli, fn, cls, max_depth,
-        [&](const std::string& c_nm, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t bmask) {
-            if (c_nm == "ActorComponent" || c_nm == "Object" || ptp == "MulticastInlineDelegateProperty") return;
-            if (printed++ < max_props) DumpThermalPropertyValue(cli, fn, obj, c_nm, pnm, ptp, off, bmask, f);
-        });
-}
-
 static void DumpThermalSdkProbe(const byte_mem::Client& cli, CachedFNamePool& fn,
                                 const WorldSnapshot& ws, const RuntimeOffsets& ro,
                                 const GlobalReflectionCache& gr,
                                 const std::unordered_map<uint64_t, CachedClassMeta>& cm_cache,
-                                const std::vector<uint64_t>& aptrs, FILE* f) {
+                                const std::vector<uint64_t>& aptrs,
+                                const SceneMpcThermalState& mpc_st, FILE* f) {
+    (void)gr; (void)cm_cache; (void)aptrs;
     if (!f) return;
-    std::fprintf(f, "\n=== Thermal / PostProcess / CustomDepth UE4 Reflection Probe v2 (Read-Only) ===\n");
+    std::fprintf(f, "\n=== Thermal / MPC_SceneParams / PostProcess Probe v3 (Read-Only) ===\n");
 
-    // 1. Resolve live PlayerController AND PlayerCameraManager
+    // 1. Resolve live PlayerController -> SGPCThermalViewComponent
     uint64_t pc = 0;
-    uint64_t cam_mgr = byte_mem::Client::UntagUserPtr(g_eng.live_cam_mgr.load(std::memory_order_acquire));
     if (IsValidPtr(ws.gworld)) {
         uint64_t gi = 0, lp_arr = 0, lp0 = 0;
         if (cli.Read<uint64_t>(ws.gworld + ro.world_owning_gi, gi) && IsValidPtr(gi) &&
@@ -4454,191 +4664,117 @@ static void DumpThermalSdkProbe(const byte_mem::Client& cli, CachedFNamePool& fn
             cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lp_arr), lp0) && IsValidPtr(lp0) &&
             cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(lp0) + ro.lp_player_controller, pc) && IsValidPtr(pc)) {
             pc = byte_mem::Client::UntagUserPtr(pc);
-            if (!IsValidPtr(cam_mgr)) {
-                uint64_t cm = 0;
-                if (cli.Read<uint64_t>(pc + ro.pc_cam_mgr, cm) && IsValidPtr(cm)) {
-                    cam_mgr = byte_mem::Client::UntagUserPtr(cm);
+        }
+    }
+
+    SceneMpcThermalState probe_st = mpc_st;
+    if (!probe_st.resolved) ResolveSceneMpcThermal(cli, fn, ws.gworld, pc, probe_st);
+
+    float cur_en = -999.0f, cur_md = -999.0f, cur_nt = -999.0f;
+    uint8_t cur_dirty = 0xFFU;
+    if (IsValidPtr(probe_st.va_enabled)) cli.Read<float>(probe_st.va_enabled, cur_en);
+    if (IsValidPtr(probe_st.va_mode))    cli.Read<float>(probe_st.va_mode, cur_md);
+    if (IsValidPtr(probe_st.va_newtype)) cli.Read<float>(probe_st.va_newtype, cur_nt);
+    if (IsValidPtr(probe_st.va_dirty_flag)) cli.Read<uint8_t>(probe_st.va_dirty_flag, cur_dirty);
+
+    std::fprintf(f, "  [NativeThermal Solver] resolved=%d diag='%s' applied=%d writes=%u\n",
+                 probe_st.resolved ? 1 : 0, probe_st.diag.c_str(),
+                 mpc_st.applied_on ? 1 : 0, mpc_st.writes_ok);
+    std::fprintf(f, "    PC=0x%llx Comp=0x%llx WorldMpcArr=+0x%X MpcAsset=0x%llx MpcInst=0x%llx\n",
+                 static_cast<unsigned long long>(pc), static_cast<unsigned long long>(probe_st.thermal_comp),
+                 probe_st.world_mpc_arr_off,
+                 static_cast<unsigned long long>(probe_st.mpc_asset),
+                 static_cast<unsigned long long>(probe_st.mpc_inst));
+    std::fprintf(f, "    ScalarTMap=+0x%X Stride=%u Res=0x%llx DirtyVA=0x%llx(val=%u)\n",
+                 probe_st.scalar_tmap_off, probe_st.elem_stride,
+                 static_cast<unsigned long long>(probe_st.resource_ptr),
+                 static_cast<unsigned long long>(probe_st.va_dirty_flag), cur_dirty);
+    std::fprintf(f, "    LiveScalars: ThermalView-Enabled@0x%llx=%.3f | Mode@0x%llx=%.3f | NewType@0x%llx=%.3f\n",
+                 static_cast<unsigned long long>(probe_st.va_enabled), cur_en,
+                 static_cast<unsigned long long>(probe_st.va_mode), cur_md,
+                 static_cast<unsigned long long>(probe_st.va_newtype), cur_nt);
+
+    // 2. List ALL UWorld::ParameterCollectionInstances
+    std::vector<std::pair<uint64_t, std::string>> all_mpcs;
+    uint32_t w_off = 0;
+    uint64_t scene_inst = FindWorldMpcInstance(cli, fn, ws.gworld, probe_st.mpc_asset, w_off, &all_mpcs);
+    std::fprintf(f, "  [UWorld::ParameterCollectionInstances (+0x%X, cnt=%zu)]:\n", w_off, all_mpcs.size());
+    for (size_t i = 0; i < all_mpcs.size(); ++i) {
+        std::fprintf(f, "    [%2zu] inst=0x%llx Collection='%s'%s\n", i,
+                     static_cast<unsigned long long>(all_mpcs[i].first),
+                     all_mpcs[i].second.c_str(),
+                     (all_mpcs[i].first == scene_inst) ? " <-- MPC_SceneParams" : "");
+    }
+
+    // 3. Dump MPC_SceneParams UMaterialParameterCollectionInstance raw hex (+0x28..+0x120) & ALL ScalarParameterValues!
+    if (IsValidPtr(scene_inst)) {
+        uint64_t raw_q[32] = {};
+        if (cli.ReadRaw(scene_inst + 0x28ULL, raw_q, sizeof(raw_q))) {
+            std::fprintf(f, "  [MPC_SceneParams Instance @0x%llx raw (+0x28..+0x120)]:\n",
+                         static_cast<unsigned long long>(scene_inst));
+            for (int i = 0; i < 30; i += 2) {
+                std::fprintf(f, "    +0x%03X: %016llx %016llx\n", 0x28 + i * 8,
+                             static_cast<unsigned long long>(raw_q[i]),
+                             static_cast<unsigned long long>(raw_q[i + 1]));
+            }
+        }
+        if (probe_st.resolved && probe_st.scalar_tmap_off != 0U && probe_st.elem_stride != 0U) {
+            Ue4TMapHeader hdr{};
+            if (cli.Read(scene_inst + probe_st.scalar_tmap_off, hdr) &&
+                IsValidPtr(hdr.data) && hdr.num > 0 && hdr.num <= 256) {
+                const uint64_t ud = byte_mem::Client::UntagUserPtr(hdr.data);
+                const size_t tb = static_cast<size_t>(hdr.num) * probe_st.elem_stride;
+                std::vector<uint8_t> raw(tb, 0U);
+                if (cli.ReadRaw(ud, raw.data(), static_cast<uint32_t>(tb))) {
+                    std::fprintf(f, "  [MPC_SceneParams ScalarParameterValues (cnt=%d, stride=%u)]:\n",
+                                 hdr.num, probe_st.elem_stride);
+                    for (int32_t i = 0; i < hdr.num; ++i) {
+                        const size_t eo = static_cast<size_t>(i) * probe_st.elem_stride;
+                        uint32_t fi = 0; float val = 0.0f;
+                        std::memcpy(&fi, raw.data() + eo + 0, 4);
+                        std::memcpy(&val, raw.data() + eo + 8, 4);
+                        const std::string nm = fn.Get(cli, fi);
+                        if (!nm.empty() && nm != "None") {
+                            std::fprintf(f, "    [%2d] %-34s = %.4f  (@0x%llx)\n",
+                                         i, nm.c_str(), std::isfinite(val) ? val : -999.0f,
+                                         static_cast<unsigned long long>(ud + eo + 8ULL));
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Inspect PlayerController for SGPCThermalViewComponent & any thermal/vision/postprocess/component pointers!
-    std::vector<std::pair<std::string, uint64_t>> thermal_comps;
-    if (IsValidPtr(pc)) {
-        uint64_t pcls = 0; uint32_t pf = 0; std::string pcn;
-        if (cli.Read<uint64_t>(pc + g_rt_layout.uobj_cls, pcls) && IsValidPtr(pcls)) {
-            pcls = byte_mem::Client::UntagUserPtr(pcls);
-            if (cli.Read<uint32_t>(pcls + g_rt_layout.uobj_name, pf)) pcn = fn.Get(cli, pf);
-            std::fprintf(f, "  [PlayerController] obj=0x%llx Class='%s'\n", static_cast<unsigned long long>(pc), pcn.c_str());
-            int printed = 0;
-            ScanClassFFields(cli, fn, pcls, 10,
-                [&](const std::string& c_nm, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t bmask) {
-                    const std::string low = ToLowerStr(pnm);
-                    const bool match = IsThermalKeyword(low) || low.find("vision") != std::string::npos ||
-                                       low.find("component") != std::string::npos;
-                    if (!match) return;
-                    if (ptp == "ObjectProperty") {
-                        uint64_t sp = 0;
-                        if (cli.Read<uint64_t>(pc + off, sp) && IsValidPtr(sp)) {
-                            sp = byte_mem::Client::UntagUserPtr(sp);
-                            uint64_t sc = 0; uint32_t sf = 0; std::string scn;
-                            if (cli.Read<uint64_t>(sp + g_rt_layout.uobj_cls, sc) && IsValidPtr(sc) &&
-                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(sc) + g_rt_layout.uobj_name, sf)) scn = fn.Get(cli, sf);
-                            const std::string scl = ToLowerStr(scn);
-                            if (IsThermalKeyword(low) || IsThermalKeyword(scl) || scl.find("thermal") != std::string::npos || scl.find("vision") != std::string::npos) {
-                                DumpThermalPropertyValue(cli, fn, pc, c_nm, pnm, ptp, off, bmask, f);
-                                thermal_comps.emplace_back(c_nm + "::" + pnm, sp);
-                            }
+    // 4. Dump SGPCThermalViewComponent::PostProcessVolume (+0x0130) & DefaultThermalImagerParams (+0x0108)
+    if (IsValidPtr(probe_st.thermal_comp)) {
+        uint64_t ppv = 0;
+        cli.Read<uint64_t>(probe_st.thermal_comp + 0x0130ULL, ppv);
+        ppv = byte_mem::Client::UntagUserPtr(ppv);
+        std::fprintf(f, "  [SGPCThermalViewComponent::PostProcessVolume (+0x0130)] = 0x%llx\n",
+                     static_cast<unsigned long long>(ppv));
+        if (IsValidPtr(ppv)) {
+            uint64_t pcls = 0;
+            if (cli.Read<uint64_t>(ppv + g_rt_layout.uobj_cls, pcls) && IsValidPtr(pcls)) {
+                int ph = 0;
+                ScanClassFFields(cli, fn, byte_mem::Client::UntagUserPtr(pcls), 3,
+                    [&](const std::string& c_nm, const std::string& pnm, const std::string& ptp, uint32_t off, uint8_t bmask) {
+                        const std::string low = ToLowerStr(pnm);
+                        if (low == "benabled" || low == "bunbound" || low == "blendweight" || low == "priority" ||
+                            low == "settings" || IsThermalKeyword(low)) {
+                            if (ph++ < 16) DumpThermalPropertyValue(cli, fn, ppv, c_nm, pnm, ptp, off, bmask, f);
                         }
-                    } else if (IsThermalKeyword(low) && printed++ < 32) {
-                        DumpThermalPropertyValue(cli, fn, pc, c_nm, pnm, ptp, off, bmask, f);
-                    }
-                });
-        }
-    }
-
-    // Dump ALL FFields + live values of every discovered Thermal component on PlayerController!
-    std::unordered_set<uint64_t> dumped_objs;
-    for (const auto& tc_p : thermal_comps) {
-        if (!dumped_objs.insert(tc_p.second).second) continue;
-        DumpAllOwnFFields(cli, fn, tc_p.first.c_str(), tc_p.second, 4, 60, f);
-    }
-
-    // 2. Dump LocalPawn ThermalImagerInvs (+0x1FA0) raw bytes + PlayerCameraManager PostProcessBlendCacheWeights (+0x2D08)
-    if (IsValidPtr(ws.local_pawn)) {
-        uint64_t raw_inv[8] = {};
-        if (cli.ReadRaw(ws.local_pawn + 0x1FA0ULL, raw_inv, sizeof(raw_inv))) {
-            std::fprintf(f, "  [LocalPawn+0x1FA0 ThermalImagerInvs raw 64B]:\n");
-            for (int i = 0; i < 8; i += 2) {
-                std::fprintf(f, "    +0x%04X: %016llx %016llx\n", 0x1FA0 + i * 8,
-                             static_cast<unsigned long long>(raw_inv[i]),
-                             static_cast<unsigned long long>(raw_inv[i + 1]));
+                    });
             }
         }
-    }
-    if (IsValidPtr(cam_mgr)) {
-        struct { uint64_t d; int32_t c; int32_t m; } ppc{}, ppw{};
-        cli.Read(cam_mgr + 0x2CF8ULL, ppc);
-        cli.Read(cam_mgr + 0x2D08ULL, ppw);
-        std::fprintf(f, "  [PlayerCameraManager PostProcessBlendCache] Cnt=%d Data=0x%llx | Weights(+0x2D08) Cnt=%d Data=0x%llx\n",
-                     ppc.c, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(ppc.d)),
-                     ppw.c, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(ppw.d)));
-        if (IsValidPtr(ppw.d) && ppw.c > 0 && ppw.c <= 32) {
-            float wv[32] = {};
-            const int nw = std::min<int>(ppw.c, 24);
-            if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(ppw.d), wv, static_cast<uint32_t>(nw * 4))) {
-                std::fprintf(f, "    PPWeights:");
-                for (int i = 0; i < nw; ++i) std::fprintf(f, " [%d]=%.3f", i, std::isfinite(wv[i]) ? wv[i] : -1.0f);
-                std::fprintf(f, "\n");
-            }
-        }
-    }
-
-    // 3. Check CustomDepth/Stencil on LocalPawn->Mesh and first RangeBot/Enemy Mesh
-    auto inspect_mesh_stencil = [&](const char* tag, uint64_t pawn, uint32_t mesh_off) {
-        if (!IsValidPtr(pawn) || mesh_off == 0U) return;
-        uint64_t mesh = 0;
-        if (!cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(pawn) + mesh_off, mesh) || !IsValidPtr(mesh)) return;
-        mesh = byte_mem::Client::UntagUserPtr(mesh);
-        uint8_t b37a = 0; int32_t st388 = 0;
-        cli.Read<uint8_t>(mesh + 0x37AULL, b37a);
-        cli.Read<int32_t>(mesh + 0x388ULL, st388);
-        std::fprintf(f, "  [%s Mesh @0x%llx] bRenderCustomDepth(+0x37A m=0x04)=%d(raw=0x%02X) Stencil(+0x388)=%d\n",
-                     tag, static_cast<unsigned long long>(mesh), (b37a & 0x04U) ? 1 : 0, b37a, st388);
-    };
-    const uint32_t loc_moff = (gr.char_mesh_off != 0U) ? gr.char_mesh_off : static_cast<uint32_t>(ro.char_mesh);
-    inspect_mesh_stencil("LocalPawn", ws.local_pawn, loc_moff);
-    for (uint64_t ap : aptrs) {
-        if (!IsValidPtr(ap)) continue;
-        ap = byte_mem::Client::UntagUserPtr(ap);
-        if (ap == ws.local_pawn) continue;
-        uint64_t cls = 0;
-        if (!cli.Read<uint64_t>(ap + g_rt_layout.uobj_cls, cls) || !IsValidPtr(cls)) continue;
-        auto it = cm_cache.find(byte_mem::Client::UntagUserPtr(cls));
-        if (it == cm_cache.end() || !it->second.is_character) continue;
-        inspect_mesh_stencil(it->second.name.c_str(), ap, it->second.mesh_off ? it->second.mesh_off : loc_moff);
-        break;
-    }
-
-    // 4. GUObjectArray LIVE INSTANCE Sweep (skips Class/Function/Delegate/Enum/ScriptStruct metadata!)
-    if (ws.ue4_base != 0ULL && ro.rva_guobject_objs != 0ULL) {
-        uint8_t gh[32] = {};
-        if (cli.ReadRaw(ws.ue4_base + ro.rva_guobject_objs, gh, sizeof(gh))) {
-            uint64_t gop = 0; int32_t g1 = 0, g3 = 0;
-            std::memcpy(&gop, gh + 0, 8);
-            std::memcpy(&g1,  gh + 20, 4);
-            std::memcpy(&g3,  gh + 28, 4);
-            const uint64_t uop = byte_mem::Client::UntagUserPtr(gop);
-            if (IsValidPtr(uop) && g1 > 0 && g1 <= 4000000 && g3 > 0 && g3 <= 256) {
-                std::fprintf(f, "  [GUObjectArray LIVE INSTANCES ONLY (objs=%d, metadata skipped)]:\n", g1);
-                const uint32_t csz  = g_rt_layout.uobj_chunk_size;
-                const uint32_t strd = g_rt_layout.uobj_item_stride;
-                uint8_t dbuf[4096];
-                int hits = 0;
-                int struct_hits = 0;
-                for (int32_t ci = 0; ci < g3 && hits < 44; ++ci) {
-                    uint64_t cp_ch = 0;
-                    if (!cli.Read<uint64_t>(uop + static_cast<uint64_t>(ci) * 8ULL, cp_ch) || !IsValidPtr(cp_ch)) continue;
-                    cp_ch = byte_mem::Client::UntagUserPtr(cp_ch);
-                    const int32_t lim = std::min<int32_t>(static_cast<int32_t>(csz), g1 - ci * static_cast<int32_t>(csz));
-                    for (int32_t off_i = 0; off_i < lim && hits < 44; ) {
-                        const uint64_t va = cp_ch + static_cast<uint64_t>(off_i) * strd;
-                        const uint32_t prem = static_cast<uint32_t>(0x1000ULL - (va & 0xFFFULL));
-                        const int32_t bn = std::min<int32_t>({ 128, lim - off_i, std::max<int32_t>(1, static_cast<int32_t>(prem / strd)) });
-                        const uint32_t rb = static_cast<uint32_t>(bn) * strd;
-                        if (rb <= sizeof(dbuf) && cli.ReadRaw(va, dbuf, rb)) {
-                            for (int32_t k = 0; k < bn && hits < 44; ++k) {
-                                uint64_t ob = 0; std::memcpy(&ob, dbuf + static_cast<size_t>(k) * strd, 8);
-                                ob = byte_mem::Client::UntagUserPtr(ob);
-                                if (!IsValidPtr(ob)) continue;
-                                uint64_t cl = 0; uint32_t cfi = 0, ofi = 0;
-                                if (!cli.Read<uint64_t>(ob + g_rt_layout.uobj_cls, cl) || !IsValidPtr(cl)) continue;
-                                cl = byte_mem::Client::UntagUserPtr(cl);
-                                std::string cn, onm;
-                                if (cli.Read<uint32_t>(cl + g_rt_layout.uobj_name, cfi)) cn = fn.Get(cli, cfi);
-                                if (cli.Read<uint32_t>(ob + g_rt_layout.uobj_name, ofi)) onm = fn.Get(cli, ofi);
-                                const std::string clow = ToLowerStr(cn);
-                                const std::string olow = ToLowerStr(onm);
-                                // Capture ScriptStruct layout of SGThermal*Params (separate 4-slot budget!)
-                                if (clow == "scriptstruct" && struct_hits < 4 &&
-                                    (onm == "SGThermalImagerInvs" || onm == "SGThermalImagerParams" ||
-                                     onm == "SGThermalOpticalVisionParams" || onm == "SGNightVisionGoggleParams")) {
-                                    struct_hits++;
-                                    std::fprintf(f, "    [StructLayout] %s @0x%llx:\n", onm.c_str(), static_cast<unsigned long long>(ob));
-                                    int spc = 0;
-                                    ScanClassFFields(cli, fn, ob, 2,
-                                        [&](const std::string&, const std::string& p2, const std::string& t2, uint32_t o2, uint8_t m2) {
-                                            if (spc++ < 16) std::fprintf(f, "      +0x%03X %-18s %s (m=0x%02X)\n", o2, t2.c_str(), p2.c_str(), m2);
-                                        });
-                                    continue;
-                                }
-                                if (IsUe4MetaClassName(clow)) continue;
-                                if (olow.find("default__") == 0U) continue;
-                                const bool is_mpc = (clow == "materialparametercollectioninstance");
-                                const bool is_mod = (clow.find("cameramodifier") != std::string::npos || clow.find("postprocesscomp") != std::string::npos);
-                                const bool is_thm = (clow.find("thermal") != std::string::npos || olow.find("thermal") != std::string::npos ||
-                                                     clow.find("nightvision") != std::string::npos || olow.find("nightvision") != std::string::npos ||
-                                                     clow.find("infrared") != std::string::npos);
-                                if (!is_mpc && !is_mod && !is_thm) continue;
-                                std::fprintf(f, "    LIVE[%2d] 0x%llx Class='%s' Name='%s'\n",
-                                             hits++, static_cast<unsigned long long>(ob), cn.c_str(), onm.c_str());
-                                if (is_mpc) {
-                                    ScanClassFFields(cli, fn, cl, 3,
-                                        [&](const std::string& c2, const std::string& p2, const std::string& t2, uint32_t o2, uint8_t m2) {
-                                            if (p2 == "Collection" || p2 == "ScalarParameterValues" || p2 == "VectorParameterValues") {
-                                                DumpThermalPropertyValue(cli, fn, ob, c2, p2, t2, o2, m2, f);
-                                            }
-                                        });
-                                } else if (is_thm && dumped_objs.insert(ob).second) {
-                                    DumpAllOwnFFields(cli, fn, cn.c_str(), ob, 4, 48, f);
-                                } else if (is_mod && dumped_objs.insert(ob).second) {
-                                    DumpAllOwnFFields(cli, fn, cn.c_str(), ob, 3, 18, f);
-                                }
-                            }
-                        }
-                        off_i += bn;
-                    }
+        struct { uint64_t d; int32_t c; int32_t m; } dp{};
+        if (cli.Read(probe_st.thermal_comp + 0x0108ULL, dp) && IsValidPtr(dp.d) && dp.c > 0 && dp.c <= 8) {
+            std::fprintf(f, "  [DefaultThermalImagerParams (+0x0108 Cnt=%d)]:\n", dp.c);
+            for (int i = 0; i < dp.c; ++i) {
+                uint32_t r[6] = {}; float fl[6] = {};
+                if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(dp.d) + static_cast<uint64_t>(i) * 24ULL, r, sizeof(r))) {
+                    std::memcpy(fl, r, sizeof(fl));
+                    std::fprintf(f, "    [%d] Type=%u Mode=%.2f BloomInt=%.2f BloomThr=%.2f ChromAb=%.2f NewType=%.2f\n",
+                                 i, r[0] & 0xFFU, fl[1], fl[2], fl[3], fl[4], fl[5]);
                 }
             }
         }
@@ -4658,7 +4794,8 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
                               uint64_t gu_dm_cls,
                               uint32_t gu_passes,
                               uint32_t gu_objs_seen,
-                              size_t   gu_non_cnt) {
+                              size_t   gu_non_cnt,
+                              const SceneMpcThermalState& mpc_st) {
     const std::string p_dbg = PathDebugDump();
     FILE* f = std::fopen(p_dbg.c_str(), "wb");
     if (!f) { SetToast("Debug write failed"); return; }
@@ -5384,7 +5521,7 @@ static void DumpLiveRaidDebug(const byte_mem::Client& cli, CachedFNamePool& fn,
         sub_n++;
     }
 
-    DumpThermalSdkProbe(cli, fn, ws, ro, gr, cm_cache, aptrs, f);
+    DumpThermalSdkProbe(cli, fn, ws, ro, gr, cm_cache, aptrs, mpc_st, f);
 
     std::fclose(f);
     SetToast("Saved diag log");
@@ -5913,6 +6050,8 @@ static void ReaderThreadMain() {
     CachedFNamePool fnames;
     GlobalReflectionCache gr{};
     SkeletonCalib skel{};
+    SceneMpcThermalState scene_mpc_st{};
+    auto last_native_th_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
     DummyInvMgrCache dummy_mgr_cache{};
     GUObjDummyScanner guobj_dummy_scan{};
     GUObjWorldScanner guobj_world_scan{};
@@ -6000,7 +6139,7 @@ static void ReaderThreadMain() {
         const bool want_ground     = cfg.loot_items || want_radar_loot || dump_req;
         const bool want_throwables = cfg.loot_throwables || dump_req;
         const bool want_any_loot   = want_containers || want_ground;
-        const bool want_any_read   = want_chars || want_any_loot || want_throwables;
+        const bool want_any_read   = want_chars || want_any_loot || want_throwables || cfg.native_thermal_range || scene_mpc_st.applied_on;
         const bool want_telemetry  = cfg.menu_open && (cfg.active_page == 0);
 
         // TRUE ZERO-BACKGROUND IDLE: When ALL features are OFF & not viewing Home telemetry -> 0 ioctls, 0 /proc scans!
@@ -6063,6 +6202,7 @@ static void ReaderThreadMain() {
                 verified_levels_off = 0;
                 gr = GlobalReflectionCache{};
                 skel = SkeletonCalib{};
+                scene_mpc_st.Reset();
                 dummy_mgr_cache = DummyInvMgrCache{};
                 guobj_dummy_scan.Reset();
                 guobj_world_scan.Reset();
@@ -6116,6 +6256,7 @@ static void ReaderThreadMain() {
                     cached_local_ps = 0;
                     cached_dummy_mgr = 0;
                     skel = SkeletonCalib{};
+                    scene_mpc_st.Reset();
                     dummy_mgr_cache = DummyInvMgrCache{};
                     guobj_dummy_scan.Reset();
                     gr.char_move_comp_off = 0;
@@ -6234,6 +6375,23 @@ static void ReaderThreadMain() {
                     }
                 };
                 refresh_cam();
+
+                // 1.5 Experimental Range_Main-Only Native UE4 MPC_SceneParams Thermal (Heap-only, zero .text hooks!)
+                if (cfg.native_thermal_range || scene_mpc_st.applied_on) {
+                    if (cfg.native_thermal_range && ws.map_name != "WAIT" && ws.map_name != "Range_Main") {
+                        { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg.native_thermal_range = false; }
+                        cfg.native_thermal_range = false;
+                        SetToast("Native Thermal locked to Range_Main", 2600);
+                    }
+                    const auto nth_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_native_th_tp).count();
+                    if (!cfg.native_thermal_range || !scene_mpc_st.applied_on || nth_ms >= 100) {
+                        last_native_th_tp = loop_start;
+                        ApplyOrRestoreNativeThermal(cli, fnames, gworld, pc, ws.map_name,
+                                                    cfg.native_thermal_range, cfg.native_thermal_mode,
+                                                    cfg.native_thermal_newtype, scene_mpc_st);
+                    }
+                }
+                ws.native_thermal_diag = scene_mpc_st.diag;
 
                 // 2. LocalPawn RootComponent + Global Reflection Calibration
                 if (ws.local_pawn != 0 && ws.cam.valid) {
@@ -7715,7 +7873,7 @@ static void ReaderThreadMain() {
                                 ws.fast_catch_hits = fast_catch_total_hits;
                                 ws.fast_catch_targets = static_cast<int>(fast_catch_targets.size());
                                 DumpLiveRaidDebug(cli, fnames, ws, ro, gr, skel, class_meta_cache, active_net_ps, live_dummy_mgr, verified_levels_off, aptrs, static_loot_cache,
-                                                  cfg.loot_items, guobj_dummy_scan.dummy_cls_ptr, guobj_dummy_scan.passes_done, guobj_dummy_scan.last_objs_seen, guobj_dummy_scan.non_dummy_cls.size());
+                                                  cfg.loot_items, guobj_dummy_scan.dummy_cls_ptr, guobj_dummy_scan.passes_done, guobj_dummy_scan.last_objs_seen, guobj_dummy_scan.non_dummy_cls.size(), scene_mpc_st);
                             }
                         }
                     }
@@ -7774,6 +7932,11 @@ static void ReaderThreadMain() {
         if (!fast_wake_new && std::chrono::steady_clock::now() < wake_tp) {
             std::this_thread::sleep_until(wake_tp);
         }
+    }
+    if (scene_mpc_st.applied_on && scene_mpc_st.resolved && IsValidPtr(scene_mpc_st.va_enabled)) {
+        const float z = 0.0f;
+        cli.WriteRaw(scene_mpc_st.va_enabled, &z, sizeof(z));
+        if (IsValidPtr(scene_mpc_st.va_dirty_flag)) { const uint8_t one = 1U; cli.WriteRaw(scene_mpc_st.va_dirty_flag, &one, 1U); }
     }
 }
 
@@ -9032,7 +9195,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     cfg.esp_enabled = false; cfg.radar_enabled = false;
                     cfg.loot_containers = false; cfg.loot_items = false; cfg.radar_show_loot = false;
                     cfg.loot_corpses = false; cfg.loot_throwables = false;
-                    cfg.esp_thermal = false;
+                    cfg.esp_thermal = false; cfg.native_thermal_range = false;
                     cfg.esp_threat_warn = false; cfg.esp_count = false;
                     cfg.crosshair_fov = false; cfg.loot_show_spawn_spots = false;
                     SetToast("All OFF (0% BG)");
@@ -9046,6 +9209,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##v_bx", "Player Box", "Corner / Full / 3D", &cfg.esp_box, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_sk", "3D Skeleton", "UE4 Bone ESP", &cfg.esp_skeleton, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_th", "Thermal Vision", "T7 Heat Silhouette (RO)", &cfg.esp_thermal, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##v_nth", "Native Thermal (Range)", "UE4 MPC Shader · Range Only", &cfg.native_thermal_range, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_ln", "Snaplines", "Target guide lines", &cfg.esp_line, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_nm", "Player Info", "Top Role & Name", &cfg.esp_name, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##v_ds", "Distance", "Meters (m)", &cfg.esp_distance, lw, S, cfg, g_eng.scroll_l);
@@ -9201,6 +9365,19 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     DrawPillSegmentedBar("##v_tpal", &cfg.thermal_style, kThPal, 4, rw, S, cfg, g_eng.scroll_r);
                     DrawGlassSlider("##v_ta", "Thermal Opacity", &cfg.thermal_alpha, 0.40f, 1.00f, "%.2f", rw, S, cfg, g_eng.scroll_r);
                     DrawFlatToggleRow("##v_tv", "T7 Edge Vignette", "Subtle optic frame", &cfg.thermal_vignette, rw, S, cfg, g_eng.scroll_r, false);
+                }
+                if (cfg.native_thermal_range) {
+                    {
+                        const ImVec2 sp = ImGui::GetCursorScreenPos();
+                        char nlbl[64];
+                        std::snprintf(nlbl, sizeof(nlbl), "Native MPC Thermal · %s", ws.native_thermal_diag.c_str());
+                        DrawUiText(rd, ImVec2(sp.x + 2.0f * S, sp.y), 12.2f * S, WithAlphaU32(acc, op), nlbl, true);
+                        ImGui::SetCursorScreenPos(ImVec2(sp.x, sp.y + 18.0f * S));
+                    }
+                    static const char* kNMode[3] = { "Mode 0", "Mode 1", "Mode 2" };
+                    DrawPillSegmentedBar("##v_nmd", &cfg.native_thermal_mode, kNMode, 3, rw, S, cfg, g_eng.scroll_r);
+                    static const char* kNType[3] = { "NewType 0", "NewType 1", "NewType 2" };
+                    DrawPillSegmentedBar("##v_nnt", &cfg.native_thermal_newtype, kNType, 3, rw, S, cfg, g_eng.scroll_r);
                 }
 
                 DrawGlassSlider("##v_md", "Max Player Distance", &cfg.player_max_dist, 40.0f, 450.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
