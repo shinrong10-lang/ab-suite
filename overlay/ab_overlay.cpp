@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.37 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.38 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -958,6 +958,20 @@ public:
         names_.clear();
     }
 
+    // Bulk-snapshot FNamePool::Blocks[0..511] into RAM so ACE's transient .bss sweeps cannot drop FName lookups!
+    void WarmBlocks(const byte_mem::Client& cli) {
+        if (!blocks_va_) return;
+        uint64_t chunk[256] = {};
+        for (uint32_t base_blk = 0; base_blk < 512U; base_blk += 256U) {
+            if (!cli.ReadRaw(blocks_va_ + static_cast<uint64_t>(base_blk) * 8ULL, chunk, sizeof(chunk))) continue;
+            for (uint32_t i = 0; i < 256U; ++i) {
+                if (IsValidPtr(chunk[i])) {
+                    blocks_[base_blk + i] = byte_mem::Client::UntagUserPtr(chunk[i]);
+                }
+            }
+        }
+    }
+
     std::string Get(const byte_mem::Client& cli, uint32_t idx) {
         if (!blocks_va_) return "";
         if (idx == 0) return "None";
@@ -968,18 +982,20 @@ public:
         const uint32_t off = (idx & 0xFFFFU) * stride_;
         if (blk >= 4096U) return "";
 
+        if (blocks_.size() < 8U) WarmBlocks(cli);
+
         uint64_t bptr = 0;
         auto bit = blocks_.find(blk);
         if (bit != blocks_.end()) {
             bptr = bit->second;
         } else {
-            for (int tries = 0; tries < 4; ++tries) {
+            for (int tries = 0; tries < 8; ++tries) {
                 uint64_t raw_b = 0;
                 if (cli.Read<uint64_t>(blocks_va_ + static_cast<uint64_t>(blk) * 8ULL, raw_b) && IsValidPtr(raw_b)) {
                     bptr = byte_mem::Client::UntagUserPtr(raw_b);
                     break;
                 }
-                usleep(800);
+                usleep(1500);
             }
             if (!IsValidPtr(bptr)) return "";
             blocks_[blk] = bptr;
@@ -4346,6 +4362,24 @@ struct SceneMpcThermalState {
     }
 };
 
+static bool LooksLikeSGPCThermalViewComp(const byte_mem::Client& cli, uint64_t cand) {
+    if (!IsValidPtr(cand)) return false;
+    uint64_t mpc_a = 0;
+    uint32_t fn_en = 0, fn_md = 0;
+    float lerp_t = 0.0f, rep_iv = 0.0f;
+    struct { uint64_t d; int32_t c; int32_t m; } dp{};
+    if (!cli.Read<uint64_t>(cand + 0x0178ULL, mpc_a) || !IsValidPtr(mpc_a)) return false;
+    if (!cli.Read<uint32_t>(cand + 0x0180ULL, fn_en) || fn_en == 0U || fn_en > 0x0FFFFFFFU) return false;
+    if (!cli.Read<uint32_t>(cand + 0x0190ULL, fn_md) || fn_md == 0U || fn_md > 0x0FFFFFFFU) return false;
+    if (!cli.Read(cand + 0x0108ULL, dp)) return false;
+    const bool dp_ok = (dp.c >= 0 && dp.c <= 16 && dp.m >= dp.c && dp.m <= 32 && (dp.c == 0 || IsValidPtr(dp.d)));
+    cli.Read<float>(cand + 0x018CULL, lerp_t);
+    cli.Read<float>(cand + 0x0248ULL, rep_iv);
+    const bool fl_ok = std::isfinite(lerp_t) && lerp_t >= 0.0f && lerp_t <= 120.0f &&
+                       std::isfinite(rep_iv) && rep_iv >= 0.0f && rep_iv <= 60.0f;
+    return dp_ok && fl_ok;
+}
+
 static uint64_t FindSGPCThermalViewComp(const byte_mem::Client& cli, CachedFNamePool& fn, uint64_t pc) {
     if (!IsValidPtr(pc)) return 0ULL;
     pc = byte_mem::Client::UntagUserPtr(pc);
@@ -4356,6 +4390,10 @@ static uint64_t FindSGPCThermalViewComp(const byte_mem::Client& cli, CachedFName
         if (cli.Read<uint64_t>(cand + g_rt_layout.uobj_cls, ccls) && IsValidPtr(ccls) &&
             cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(ccls) + g_rt_layout.uobj_name, cf) &&
             fn.Get(cli, cf) == "SGPCThermalViewComponent") {
+            return cand;
+        }
+        // FNamePool-independent structural fallback (immune to ACE .bss sweeps!)
+        if (LooksLikeSGPCThermalViewComp(cli, cand)) {
             return cand;
         }
     }
@@ -4400,21 +4438,24 @@ static uint64_t FindWorldMpcInstance(const byte_mem::Client& cli, CachedFNamePoo
         for (int i = 0; i < ta.c; ++i) {
             const uint64_t inst = byte_mem::Client::UntagUserPtr(ptrs[i]);
             if (!IsValidPtr(inst)) continue;
-            uint64_t icls = 0; uint32_t icf = 0;
-            if (!cli.Read<uint64_t>(inst + g_rt_layout.uobj_cls, icls) || !IsValidPtr(icls)) continue;
-            if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(icls) + g_rt_layout.uobj_name, icf)) continue;
-            if (fn.Get(cli, icf) != "MaterialParameterCollectionInstance") continue;
-            mpc_cnt++;
             uint64_t col = 0;
             cli.Read<uint64_t>(inst + 0x0030ULL, col);
             col = byte_mem::Client::UntagUserPtr(col);
+            const bool ptr_match = (target_mpc_asset != 0ULL && col == target_mpc_asset);
+            if (!ptr_match) {
+                uint64_t icls = 0; uint32_t icf = 0;
+                if (!cli.Read<uint64_t>(inst + g_rt_layout.uobj_cls, icls) || !IsValidPtr(icls)) continue;
+                if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(icls) + g_rt_layout.uobj_name, icf)) continue;
+                if (fn.Get(cli, icf) != "MaterialParameterCollectionInstance") continue;
+            }
+            mpc_cnt++;
             std::string col_nm;
             if (IsValidPtr(col)) {
                 uint32_t cf = 0;
                 if (cli.Read<uint32_t>(col + g_rt_layout.uobj_name, cf)) col_nm = fn.Get(cli, cf);
             }
             if (out_all) out_all->emplace_back(inst, col_nm);
-            if ((target_mpc_asset != 0ULL && col == target_mpc_asset) || col_nm == "MPC_SceneParams") {
+            if (ptr_match || col_nm == "MPC_SceneParams") {
                 out_match = inst;
             }
         }
@@ -4543,20 +4584,22 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
             std::vector<uint8_t> raw(tb, 0U);
             if (!cli.ReadRaw(ud, raw.data(), static_cast<uint32_t>(tb))) continue;
 
-            int idx_en = -1, idx_md = -1, idx_nt = -1;
-            for (int32_t i = 0; i < ta.c; ++i) {
-                uint32_t fi = 0;
-                std::memcpy(&fi, raw.data() + static_cast<size_t>(i) * stride, 4);
-                if (fi == fn_en) idx_en = i;
-                else if (fn_md != 0U && fi == fn_md) idx_md = i;
-                else if (fn_nt != 0U && fi == fn_nt) idx_nt = i;
-            }
-            if (idx_en >= 0 && (idx_md >= 0 || idx_nt >= 0)) {
-                // FCollectionScalarParameter: +0x00 FName(8B) +0x08 FGuid(16B) +0x18 float DefaultValue
-                const uint32_t voff = (stride >= 28U) ? 0x18U : ((stride >= 20U) ? (stride - 4U) : 0x08U);
-                st.asset_arr_off = off;
-                st.asset_stride  = stride;
-                st.asset_val_off = voff;
+            for (uint32_t nm_sub : {0U, 0x10U}) {
+                if (nm_sub + 8U > stride) continue;
+                int idx_en = -1, idx_md = -1, idx_nt = -1;
+                for (int32_t i = 0; i < ta.c; ++i) {
+                    uint32_t fi = 0;
+                    std::memcpy(&fi, raw.data() + static_cast<size_t>(i) * stride + nm_sub, 4);
+                    if (fi == fn_en) idx_en = i;
+                    else if (fn_md != 0U && fi == fn_md) idx_md = i;
+                    else if (fn_nt != 0U && fi == fn_nt) idx_nt = i;
+                }
+                if (idx_en >= 0 && (idx_md >= 0 || idx_nt >= 0)) {
+                    // FCollectionScalarParameter: +0x00 FName(8B) +0x08 FGuid(16B) +0x18 float DefaultValue
+                    const uint32_t voff = (stride >= 28U) ? 0x18U : ((stride >= 20U) ? (stride - 4U) : 0x08U);
+                    st.asset_arr_off = off;
+                    st.asset_stride  = stride;
+                    st.asset_val_off = voff;
                 st.asset_va_enabled = ud + static_cast<uint64_t>(idx_en) * stride + voff;
                 cli.Read<float>(st.asset_va_enabled, st.orig_asset_enabled);
                 if (idx_md >= 0) {
@@ -4570,9 +4613,10 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
                 RefreshMpcInstOverrides(cli, st);
                 st.resolved = true;
                 char dbuf[64];
-                std::snprintf(dbuf, sizeof(dbuf), "OK(A+0x%X s=%u n=%d d=%d)", off, stride, ta.c, st.va_dirty_flag ? 1 : 0);
-                st.diag = dbuf;
-                return true;
+                    std::snprintf(dbuf, sizeof(dbuf), "OK(A+0x%X s=%u n=%d d=%d)", off, stride, ta.c, st.va_dirty_flag ? 1 : 0);
+                    st.diag = dbuf;
+                    return true;
+                }
             }
         }
         return false;
@@ -6229,6 +6273,7 @@ static void ReaderThreadMain() {
                     if (ResolveRealLibUE4Base(cached_pid, base)) {
                         cached_ue4 = base;
                         fnames.Reset(cached_ue4, ro);
+                        fnames.WarmBlocks(cli);
                     }
                 }
             }
