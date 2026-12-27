@@ -1,4 +1,4 @@
-// Arena Breakout Global (UE4) Stage 3.40 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
+// Arena Breakout Global (UE4) Stage 3.41 External Display Host Module (Layer 1 + Layer 2 + Layer 4 Cloaked)
 // 100% STRICTLY READ-ONLY (Zero memory writes, zero .text patches, zero touch injection)
 // Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
 
@@ -4293,12 +4293,13 @@ static void ReadClientDummyInventoryLoot(const byte_mem::Client& cli, CachedFNam
 
 
 // =========================================================================
-// UE4 MPC_SceneParams GPU-UBO-Only Native Thermal Resolver + Probe v6
+// UE4 MPC_SceneParams GPU-UBO-Only Native Thermal Resolver (FMemoryManager Walker) + Probe v7
 // - ZERO CPU MpcAsset writes, ZERO CPU MpcInst writes, ZERO .text hooks!
 // - Leaves GetScalarParameterValue("ThermalView-Enabled") returning 0.0f.
-// - Resolves Vulkan FVulkanUniformBuffer (+0x48 Offset, +0x58 AllocObj -> MappedPointer)
-//   and GLES3 emulated UBOs by propagating root UB offsets across all BFS hops (depth 0..3)
-//   plus TArray[AllocatorIndex] indirection, verified by exact non-thermal float fingerprint.
+// - Resolves UE4 Vulkan FMemoryManager (UB+0x38) -> AllBufferAllocations[AllocatorIndex]
+//   -> FVulkanSubresourceAllocator (matched by VkBuffer == UB+0x58)
+//   -> FDeviceMemoryAllocation -> MappedPointer + FVulkanAllocation::Offset (UB+0x48),
+//   verified by exact 11-float MPC_SceneParams non-thermal fingerprint.
 // - Strictly Range_Main-only, fails closed (0 writes) if ubo_cnt == 0.
 // =========================================================================
 struct MpcFpEntry {
@@ -4338,10 +4339,15 @@ struct SceneMpcThermalState {
     uint64_t resource_ptr        = 0;
     uint64_t uniform_buf_ptr     = 0;
     uint32_t cb_size             = 0;
+    uint64_t vk_mem_mgr          = 0;
     uint32_t vk_alloc_size       = 0;
     uint32_t vk_alloc_off        = 0;
     uint16_t vk_alloc_idx        = 0;
-    uint64_t vk_alloc_obj        = 0;
+    uint32_t vk_handle_id        = 0;
+    uint64_t vk_buffer_handle    = 0;
+    uint64_t vk_suballoc_ptr     = 0;
+    uint32_t vk_tarray_off       = 0;
+    int      vk_tarrays_checked  = 0;
     uint64_t ubo_bases[4]        = {0, 0, 0, 0};
     std::string ubo_paths[4];
     int      ubo_cnt             = 0;
@@ -4365,7 +4371,9 @@ struct SceneMpcThermalState {
         fp_entries.clear();
         resource_off = 0; resource_ptr = 0;
         uniform_buf_ptr = 0; cb_size = 0;
-        vk_alloc_size = 0; vk_alloc_off = 0; vk_alloc_idx = 0; vk_alloc_obj = 0;
+        vk_mem_mgr = 0; vk_alloc_size = 0; vk_alloc_off = 0;
+        vk_alloc_idx = 0; vk_handle_id = 0; vk_buffer_handle = 0;
+        vk_suballoc_ptr = 0; vk_tarray_off = 0; vk_tarrays_checked = 0;
         for (int i = 0; i < 4; ++i) { ubo_bases[i] = 0; ubo_paths[i].clear(); }
         ubo_cnt = 0;
         resolved = false; applied_on = false; applied_mode = -1; applied_newtype = -1;
@@ -4489,12 +4497,15 @@ static bool MatchesMpcFloatFingerprint(const byte_mem::Client& cli, uint64_t va,
     return matched >= need && strong >= 3;
 }
 
-// Walks Resource -> FRHIUniformBuffer* (+0x18) propagating root Vulkan FVulkanAllocation::Offset (+0x48)
-// across ALL BFS hops (depth 0..3) AND TArray[AllocatorIndex] (+0x4C) tables!
+// Walks UE4 Vulkan FMemoryManager (UB+0x38) -> AllBufferAllocations[AllocatorIndex]
+// -> FVulkanSubresourceAllocator -> FDeviceMemoryAllocation -> MappedPointer + Offset!
+// Falls back to GLES3 inline/BFS scan if not Vulkan.
 static void ResolveRhiUniformBuffers(const byte_mem::Client& cli, SceneMpcThermalState& st) {
     st.ubo_cnt = 0;
     for (int i = 0; i < 4; ++i) { st.ubo_bases[i] = 0; st.ubo_paths[i].clear(); }
-    st.vk_alloc_size = 0; st.vk_alloc_off = 0; st.vk_alloc_idx = 0; st.vk_alloc_obj = 0;
+    st.vk_mem_mgr = 0; st.vk_alloc_size = 0; st.vk_alloc_off = 0;
+    st.vk_alloc_idx = 0; st.vk_handle_id = 0; st.vk_buffer_handle = 0;
+    st.vk_suballoc_ptr = 0; st.vk_tarray_off = 0; st.vk_tarrays_checked = 0;
     if (!IsValidPtr(st.resource_ptr) || st.fp_entries.size() < 5U) return;
 
     uint64_t ub = 0;
@@ -4517,168 +4528,172 @@ static void ResolveRhiUniformBuffers(const byte_mem::Client& cli, SceneMpcTherma
         }
     };
 
-    // Read FVulkanUniformBuffer (0x70 bytes) and extract root Vulkan suballocation metadata!
     uint8_t ub_raw[0x70] = {};
     if (!cli.ReadRaw(ub, ub_raw, sizeof(ub_raw))) return;
 
-    uint32_t vk_sz = 0, vk_off = 0;
+    uint64_t mem_mgr = 0, vk_buf = 0;
+    uint32_t vk_sz = 0, vk_off = 0, vk_hid = 0;
     uint16_t vk_idx = 0;
-    uint64_t vk_obj = 0;
-    std::memcpy(&vk_sz,  ub_raw + 0x44, 4);
-    std::memcpy(&vk_off, ub_raw + 0x48, 4);
-    std::memcpy(&vk_idx, ub_raw + 0x4C, 2);
-    std::memcpy(&vk_obj, ub_raw + 0x58, 8);
-    vk_obj = byte_mem::Client::UntagUserPtr(vk_obj);
-    st.vk_alloc_size = vk_sz;
-    st.vk_alloc_off  = vk_off;
-    st.vk_alloc_idx  = vk_idx;
-    st.vk_alloc_obj  = vk_obj;
+    std::memcpy(&mem_mgr, ub_raw + 0x38, 8);
+    std::memcpy(&vk_sz,   ub_raw + 0x44, 4);
+    std::memcpy(&vk_off,  ub_raw + 0x48, 4);
+    std::memcpy(&vk_idx,  ub_raw + 0x4C, 2);
+    std::memcpy(&vk_hid,  ub_raw + 0x50, 4);
+    std::memcpy(&vk_buf,  ub_raw + 0x58, 8);
+    mem_mgr = byte_mem::Client::UntagUserPtr(mem_mgr);
+    vk_buf  = byte_mem::Client::UntagUserPtr(vk_buf);
 
-    // Persist ALL 16-byte-aligned root offsets from UB (+0x48 FIRST!) across every BFS hop!
-    std::vector<uint32_t> root_offs;
-    root_offs.reserve(8);
-    auto push_root_off = [&](uint32_t off_v) {
-        if (off_v >= 0x10U && off_v <= 0x08000000U && (off_v & 0xFU) == 0U && off_v != cbs && off_v != vk_sz) {
-            if (root_offs.size() < 8U && std::find(root_offs.begin(), root_offs.end(), off_v) == root_offs.end()) {
-                root_offs.push_back(off_v);
+    st.vk_mem_mgr       = mem_mgr;
+    st.vk_alloc_size    = vk_sz;
+    st.vk_alloc_off     = vk_off;
+    st.vk_alloc_idx     = vk_idx;
+    st.vk_handle_id     = vk_hid;
+    st.vk_buffer_handle = vk_buf;
+
+    // 1. Direct Vulkan FMemoryManager::AllBufferAllocations[AllocatorIndex] Resolver
+    auto probe_suballocator = [&](uint64_t sa_ptr, const std::string& prefix, uint32_t arr_off) {
+        sa_ptr = byte_mem::Client::UntagUserPtr(sa_ptr);
+        if (!IsValidPtr(sa_ptr)) return;
+        uint8_t sb[0x180] = {};
+        if (!cli.ReadRaw(sa_ptr, sb, sizeof(sb))) return;
+
+        // Check if this FVulkanSubresourceAllocator owns our exact VkBuffer handle (UB+0x58)!
+        if (IsValidPtr(vk_buf)) {
+            for (uint32_t o = 0; o + 8U <= sizeof(sb); o += 8U) {
+                uint64_t q = 0; std::memcpy(&q, sb + o, 8);
+                if (byte_mem::Client::UntagUserPtr(q) == vk_buf) {
+                    st.vk_suballoc_ptr = sa_ptr;
+                    st.vk_tarray_off   = arr_off;
+                    break;
+                }
+            }
+        }
+
+        // Collect 0 plus any 256B-aligned base sub-offsets stored inside FVulkanSubresourceAllocator
+        std::vector<uint32_t> base_offs;
+        base_offs.push_back(0U);
+        for (uint32_t o = 0x08U; o + 4U <= sizeof(sb) && base_offs.size() < 6U; o += 4U) {
+            uint32_t u32 = 0; std::memcpy(&u32, sb + o, 4);
+            if (u32 >= 0x100U && u32 <= 0x08000000U && (u32 & 0xFFU) == 0U &&
+                u32 != vk_sz && u32 != vk_off && u32 != cbs) {
+                if (std::find(base_offs.begin(), base_offs.end(), u32) == base_offs.end()) {
+                    base_offs.push_back(u32);
+                }
+            }
+        }
+
+        // Scan every pointer inside FVulkanSubresourceAllocator:
+        //   (a) direct MappedPointer + base_off + vk_off
+        //   (b) 1-hop FDeviceMemoryAllocation* -> MappedPointer + base_off + vk_off
+        for (uint32_t o = 0x08U; o + 8U <= sizeof(sb) && st.ubo_cnt < 4; o += 8U) {
+            uint64_t p = 0; std::memcpy(&p, sb + o, 8);
+            p = byte_mem::Client::UntagUserPtr(p);
+            if (!IsValidPtr(p) || p == mem_mgr || p == ub || p == st.resource_ptr || p == vk_buf) continue;
+
+            for (uint32_t bo : base_offs) {
+                const uint64_t cand = p + static_cast<uint64_t>(bo) + static_cast<uint64_t>(vk_off);
+                if (MatchesMpcFloatFingerprint(cli, cand, st.scalar_cnt, st.fp_entries)) {
+                    char pbuf[64];
+                    std::snprintf(pbuf, sizeof(pbuf), "%s->+0x%X[+0x%X]", prefix.c_str(), o, bo + vk_off);
+                    add_ubo(cand, pbuf);
+                    return;
+                }
+            }
+
+            // 1-hop into FDeviceMemoryAllocation* (0x00..0x80) to find MappedPointer
+            uint64_t dq[16] = {};
+            if (!cli.ReadRaw(p, dq, sizeof(dq))) continue;
+            for (int j = 0; j < 16 && st.ubo_cnt < 4; ++j) {
+                const uint64_t mp = byte_mem::Client::UntagUserPtr(dq[j]);
+                if (!IsValidPtr(mp) || mp == mem_mgr || mp == sa_ptr || mp == vk_buf) continue;
+                for (uint32_t bo : base_offs) {
+                    const uint64_t cand = mp + static_cast<uint64_t>(bo) + static_cast<uint64_t>(vk_off);
+                    if (MatchesMpcFloatFingerprint(cli, cand, st.scalar_cnt, st.fp_entries)) {
+                        char pbuf[80];
+                        std::snprintf(pbuf, sizeof(pbuf), "%s->+0x%X->+0x%X[+0x%X]",
+                                      prefix.c_str(), o, j * 8, bo + vk_off);
+                        add_ubo(cand, pbuf);
+                        return;
+                    }
+                }
             }
         }
     };
-    push_root_off(vk_off);
-    for (uint32_t o = 0x08U; o + 4U <= sizeof(ub_raw); o += 4U) {
-        uint32_t u32 = 0;
-        std::memcpy(&u32, ub_raw + o, 4);
-        push_root_off(u32);
-    }
 
-    // Fast path: direct FVulkanAllocation (+0x58) -> (+0x00) + vk_off (depth 1) & depth 2 mapped pointer
-    if (IsValidPtr(vk_obj) && vk_off >= 0x10U && vk_off <= 0x08000000U) {
-        uint64_t p1 = 0;
-        if (cli.Read<uint64_t>(vk_obj, p1)) {
-            p1 = byte_mem::Client::UntagUserPtr(p1);
-            if (IsValidPtr(p1)) {
-                if (MatchesMpcFloatFingerprint(cli, p1 + vk_off, st.scalar_cnt, st.fp_entries)) {
-                    char pbuf[48];
-                    std::snprintf(pbuf, sizeof(pbuf), "VK(+0x58->+0x0[+0x%X])", vk_off);
-                    add_ubo(p1 + vk_off, pbuf);
-                    return;
-                }
-                uint64_t p2s[24] = {};
-                if (cli.ReadRaw(p1, p2s, sizeof(p2s))) {
-                    for (int j = 0; j < 24 && st.ubo_cnt < 4; ++j) {
-                        const uint64_t mp = byte_mem::Client::UntagUserPtr(p2s[j]);
-                        if (!IsValidPtr(mp)) continue;
-                        if (MatchesMpcFloatFingerprint(cli, mp + vk_off, st.scalar_cnt, st.fp_entries)) {
-                            char pbuf[64];
-                            std::snprintf(pbuf, sizeof(pbuf), "VK(+0x58->+0x0->+0x%X[+0x%X])", j * 8, vk_off);
-                            add_ubo(mp + vk_off, pbuf);
-                        }
-                    }
-                    if (st.ubo_cnt > 0) return;
+    auto scan_mgr_for_tarrays = [&](uint64_t mgr_base, uint32_t scan_bytes, const char* tag) {
+        if (!IsValidPtr(mgr_base) || st.ubo_cnt >= 4) return;
+        std::vector<uint8_t> mb(scan_bytes, 0U);
+        for (uint32_t off = 0; off < scan_bytes; off += 0x400U) {
+            const uint32_t sz = std::min<uint32_t>(0x400U, scan_bytes - off);
+            if (!cli.ReadRaw(mgr_base + off, mb.data() + off, sz)) break;
+        }
+        uint32_t idxs[2] = { static_cast<uint32_t>(vk_idx), vk_hid };
+        int idx_n = (vk_hid != static_cast<uint32_t>(vk_idx) && vk_hid > 0U && vk_hid < 4096U) ? 2 : 1;
+
+        for (uint32_t o = 0x08U; o + 16U <= scan_bytes && st.ubo_cnt < 4; o += 8U) {
+            uint64_t data = 0; int32_t num = 0, mx = 0;
+            std::memcpy(&data, mb.data() + o, 8);
+            std::memcpy(&num,  mb.data() + o + 8, 4);
+            std::memcpy(&mx,   mb.data() + o + 12, 4);
+            data = byte_mem::Client::UntagUserPtr(data);
+            if (!IsValidPtr(data) || num <= static_cast<int32_t>(vk_idx) || num > 16384 || mx < num || mx > 32768) continue;
+
+            st.vk_tarrays_checked++;
+            for (int k = 0; k < idx_n && st.ubo_cnt < 4; ++k) {
+                const uint32_t ix = idxs[k];
+                if (static_cast<int32_t>(ix) >= num) continue;
+                uint64_t elem = 0;
+                if (!cli.Read<uint64_t>(data + static_cast<uint64_t>(ix) * 8ULL, elem)) continue;
+                elem = byte_mem::Client::UntagUserPtr(elem);
+                if (!IsValidPtr(elem)) continue;
+                char pfx[48];
+                std::snprintf(pfx, sizeof(pfx), "%s+0x%X[%u]", tag, o, ix);
+                probe_suballocator(elem, pfx, o);
+            }
+        }
+    };
+
+    if (IsValidPtr(mem_mgr) && vk_idx > 0U && vk_off >= 0x10U && vk_off <= 0x08000000U) {
+        // Scan FMemoryManager itself (+0x000..+0x2000)
+        scan_mgr_for_tarrays(mem_mgr, 0x2000U, "MM");
+
+        // If still not found, also scan 1-hop manager/device objects referenced in FMemoryManager (+0x000..+0x300)
+        if (st.ubo_cnt == 0) {
+            uint64_t mq[96] = {};
+            if (cli.ReadRaw(mem_mgr, mq, sizeof(mq))) {
+                std::unordered_set<uint64_t> seen_m;
+                seen_m.insert(mem_mgr); seen_m.insert(ub); seen_m.insert(st.resource_ptr);
+                for (int i = 0; i < 96 && st.ubo_cnt == 0; ++i) {
+                    const uint64_t cp = byte_mem::Client::UntagUserPtr(mq[i]);
+                    if (!IsValidPtr(cp) || !seen_m.insert(cp).second) continue;
+                    char tbuf[24];
+                    std::snprintf(tbuf, sizeof(tbuf), "MM+0x%X", i * 8);
+                    scan_mgr_for_tarrays(cp, 0x1400U, tbuf);
                 }
             }
         }
     }
+    if (st.ubo_cnt > 0) return;
 
-    // General BFS (depth 0..3): tests inline floats, root_offs at EVERY depth, AND TArray[vk_idx] indirection!
-    struct Node { uint64_t ptr; int depth; std::string path; };
-    std::vector<Node> q;
-    q.reserve(96);
-    std::unordered_set<uint64_t> vis;
-    vis.reserve(192);
-    vis.insert(st.mpc_asset);
-    vis.insert(st.mpc_inst);
-    vis.insert(st.resource_ptr);
-    if (st.asset_arr_data != 0ULL) vis.insert(st.asset_arr_data);
-
-    q.push_back(Node{ ub, 0, "UB" });
-    vis.insert(ub);
-
-    for (size_t qi = 0; qi < q.size() && qi < 96U && st.ubo_cnt < 4; ++qi) {
-        const Node cur = q[qi];
-
-        // 1. Check direct inline floats (GLES3 emulated UBO) + root_offs (Vulkan MappedPointer + Offset)
-        bool cur_is_ubo = false;
-        const uint32_t max_in = (cur.depth == 0) ? 0x60U : 0x30U;
-        for (uint32_t in_off = 0U; in_off <= max_in; in_off += 0x10U) {
-            if (MatchesMpcFloatFingerprint(cli, cur.ptr + in_off, st.scalar_cnt, st.fp_entries)) {
-                char pbuf[16];
-                std::snprintf(pbuf, sizeof(pbuf), "+0x%X", in_off);
-                add_ubo(cur.ptr + in_off, in_off == 0U ? cur.path : (cur.path + pbuf));
-                cur_is_ubo = true;
+    // 2. Fallback: GLES3 emulated UBO (inline floats inside UB or 1-hop Data pointer)
+    for (uint32_t in_off = 0U; in_off <= 0x60U; in_off += 0x10U) {
+        if (MatchesMpcFloatFingerprint(cli, ub + in_off, st.scalar_cnt, st.fp_entries)) {
+            char pbuf[24];
+            std::snprintf(pbuf, sizeof(pbuf), "GL(UB+0x%X)", in_off);
+            add_ubo(ub + in_off, pbuf);
+            return;
+        }
+    }
+    for (uint32_t o = 0x08U; o + 8U <= 0x70U && st.ubo_cnt < 4; o += 8U) {
+        uint64_t p = 0; std::memcpy(&p, ub_raw + o, 8);
+        p = byte_mem::Client::UntagUserPtr(p);
+        if (!IsValidPtr(p) || p == mem_mgr || p == vk_buf || p == st.resource_ptr) continue;
+        for (uint32_t in_off = 0U; in_off <= 0x30U; in_off += 0x10U) {
+            if (MatchesMpcFloatFingerprint(cli, p + in_off, st.scalar_cnt, st.fp_entries)) {
+                char pbuf[32];
+                std::snprintf(pbuf, sizeof(pbuf), "GL(UB+0x%X+0x%X)", o, in_off);
+                add_ubo(p + in_off, pbuf);
                 break;
-            }
-        }
-        if (!cur_is_ubo && cur.depth >= 1) {
-            for (uint32_t roff : root_offs) {
-                if (MatchesMpcFloatFingerprint(cli, cur.ptr + roff, st.scalar_cnt, st.fp_entries)) {
-                    char pbuf[24];
-                    std::snprintf(pbuf, sizeof(pbuf), "[+0x%X]", roff);
-                    add_ubo(cur.ptr + roff, cur.path + pbuf);
-                    cur_is_ubo = true;
-                    break;
-                }
-            }
-        }
-        if (cur_is_ubo || cur.depth >= 3) continue;
-
-        // 2. Read struct body (capped to 0x70 on UB itself so we don't bleed into the neighboring pooled UBO at +0x70!)
-        uint8_t raw[0x100] = {};
-        const uint32_t rsz = (cur.depth == 0) ? 0x70U : static_cast<uint32_t>(sizeof(raw));
-        if (!cli.ReadRaw(cur.ptr, raw, rsz)) continue;
-
-        // Collect local offsets + root_offs for testing child pointers immediately
-        std::vector<uint32_t> try_offs = root_offs;
-        for (uint32_t o = 0x08U; o + 4U <= rsz; o += 4U) {
-            uint32_t u32 = 0;
-            std::memcpy(&u32, raw + o, 4);
-            if (u32 >= 0x10U && u32 <= 0x08000000U && (u32 & 0xFU) == 0U && u32 != cbs && u32 != vk_sz) {
-                if (try_offs.size() < 10U && std::find(try_offs.begin(), try_offs.end(), u32) == try_offs.end()) {
-                    try_offs.push_back(u32);
-                }
-            }
-        }
-
-        const uint32_t start_off = (cur.depth == 0) ? 0x08U : 0x00U;
-        for (uint32_t o = start_off; o + 8U <= rsz && st.ubo_cnt < 4; o += 8U) {
-            uint64_t p = 0;
-            std::memcpy(&p, raw + o, 8);
-            p = byte_mem::Client::UntagUserPtr(p);
-            if (!IsValidPtr(p)) continue;
-
-            // Check TArray<T*> indexed by vk_alloc_idx (e.g. FMemoryManager::Allocators[AllocatorIndex])!
-            if (vk_idx > 0 && vk_idx < 4096 && o + 16U <= rsz) {
-                int32_t ac = 0, am = 0;
-                std::memcpy(&ac, raw + o + 8, 4);
-                std::memcpy(&am, raw + o + 12, 4);
-                if (ac > static_cast<int32_t>(vk_idx) && ac <= 4096 && am >= ac && am <= 8192) {
-                    uint64_t elem = 0;
-                    if (cli.Read<uint64_t>(p + static_cast<uint64_t>(vk_idx) * 8ULL, elem)) {
-                        elem = byte_mem::Client::UntagUserPtr(elem);
-                        if (IsValidPtr(elem) && vis.insert(elem).second && q.size() < 96U) {
-                            char pbuf[36];
-                            std::snprintf(pbuf, sizeof(pbuf), "->+0x%X[%u]", o, static_cast<unsigned>(vk_idx));
-                            q.push_back(Node{ elem, cur.depth + 1, cur.path + pbuf });
-                        }
-                    }
-                }
-            }
-
-            // Test child pointer + every candidate suballocation offset immediately
-            bool hit = false;
-            for (uint32_t sub_o : try_offs) {
-                if (MatchesMpcFloatFingerprint(cli, p + sub_o, st.scalar_cnt, st.fp_entries)) {
-                    char pbuf[48];
-                    std::snprintf(pbuf, sizeof(pbuf), "->+0x%X[+0x%X]", o, sub_o);
-                    add_ubo(p + sub_o, cur.path + pbuf);
-                    hit = true;
-                    break;
-                }
-            }
-            if (!hit && vis.insert(p).second && q.size() < 96U) {
-                char pbuf[24];
-                std::snprintf(pbuf, sizeof(pbuf), "->+0x%X", o);
-                q.push_back(Node{ p, cur.depth + 1, cur.path + pbuf });
             }
         }
     }
@@ -4692,7 +4707,9 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
             uint64_t cur_ub = 0;
             if (cli.Read<uint64_t>(st.resource_ptr + 0x18ULL, cur_ub)) {
                 cur_ub = byte_mem::Client::UntagUserPtr(cur_ub);
-                if (IsValidPtr(cur_ub) && (cur_ub != st.uniform_buf_ptr || st.ubo_cnt == 0)) {
+                uint32_t cur_off = 0;
+                if (IsValidPtr(cur_ub)) cli.Read<uint32_t>(cur_ub + 0x48ULL, cur_off);
+                if (IsValidPtr(cur_ub) && (cur_ub != st.uniform_buf_ptr || cur_off != st.vk_alloc_off || st.ubo_cnt == 0)) {
                     ResolveRhiUniformBuffers(cli, st);
                 }
             }
@@ -4848,6 +4865,10 @@ static bool ValidateMpcUboAlive(const byte_mem::Client& cli, const SceneMpcTherm
         byte_mem::Client::UntagUserPtr(rp) != st.resource_ptr) return false;
     if (!cli.Read<uint64_t>(st.resource_ptr + 0x18ULL, ub) ||
         byte_mem::Client::UntagUserPtr(ub) != st.uniform_buf_ptr) return false;
+    if (st.vk_alloc_off != 0U) {
+        uint32_t cur_off = 0;
+        if (!cli.Read<uint32_t>(st.uniform_buf_ptr + 0x48ULL, cur_off) || cur_off != st.vk_alloc_off) return false;
+    }
     return MatchesMpcFloatFingerprint(cli, ubo_va, st.scalar_cnt, st.fp_entries);
 }
 
@@ -4883,7 +4904,6 @@ static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFName
                                  IsValidPtr(gworld) && IsValidPtr(pc) && IsValidPtr(local_pawn);
 
     if (!safe_live_range) {
-        // Never touch dying RHI memory during map unload — MpcAsset was never modified!
         st.applied_on      = false;
         st.applied_mode    = -1;
         st.applied_newtype = -1;
@@ -4913,8 +4933,6 @@ static void ApplyOrRestoreNativeThermal(const byte_mem::Client& cli, CachedFName
         return;
     }
 
-    // Event-driven gate: if already applied with same Mode/NewType, read-only verify every 250ms;
-    // only write again if Backpack/Map UI flushed the GPU UBO back to 0.0f!
     if (st.applied_on && st.bound_gworld == gworld && st.applied_mode == cm && st.applied_newtype == cn) {
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now - st.last_verify_tp).count() < 250) {
             return;
@@ -4952,7 +4970,7 @@ static void DumpThermalSdkProbe(const byte_mem::Client& cli, CachedFNamePool& fn
                                 const SceneMpcThermalState& mpc_st, FILE* f) {
     (void)gr; (void)cm_cache; (void)aptrs;
     if (!f) return;
-    std::fprintf(f, "\n=== Thermal / MPC_SceneParams / Vulkan GPU-UBO Probe v6 (Read-Only) ===\n");
+    std::fprintf(f, "\n=== Thermal / MPC_SceneParams / Vulkan GPU-UBO Probe v7 (Read-Only) ===\n");
 
     uint64_t pc = 0;
     if (IsValidPtr(ws.gworld)) {
@@ -4982,9 +5000,11 @@ static void DumpThermalSdkProbe(const byte_mem::Client& cli, CachedFNamePool& fn
                  static_cast<unsigned long long>(ps.mpc_inst),
                  static_cast<unsigned long long>(ps.resource_ptr),
                  static_cast<unsigned long long>(ps.uniform_buf_ptr), ps.cb_size);
-    std::fprintf(f, "    VkAlloc : Size=0x%X Off=0x%X Idx=%u Obj=0x%llx\n",
-                 ps.vk_alloc_size, ps.vk_alloc_off, static_cast<unsigned>(ps.vk_alloc_idx),
-                 static_cast<unsigned long long>(ps.vk_alloc_obj));
+    std::fprintf(f, "    VkAlloc : MemMgr=0x%llx Size=0x%X Off=0x%X Idx=%u HId=%u VkBuf=0x%llx TArrs=%d SubAlloc=0x%llx(@+0x%X)\n",
+                 static_cast<unsigned long long>(ps.vk_mem_mgr),
+                 ps.vk_alloc_size, ps.vk_alloc_off, static_cast<unsigned>(ps.vk_alloc_idx), ps.vk_handle_id,
+                 static_cast<unsigned long long>(ps.vk_buffer_handle),
+                 ps.vk_tarrays_checked, static_cast<unsigned long long>(ps.vk_suballoc_ptr), ps.vk_tarray_off);
     std::fprintf(f, "    CPU AssetDefaults (Untouched): Enabled=%.3f | Mode=%.3f | NewType=%.3f\n", ae, am, an);
 
     for (int i = 0; i < ps.ubo_cnt; ++i) {
@@ -4999,8 +5019,8 @@ static void DumpThermalSdkProbe(const byte_mem::Client& cli, CachedFNamePool& fn
                      i, static_cast<unsigned long long>(b), ps.ubo_paths[i].c_str(), ue, um, un, uw, ud);
     }
 
-    // If ubo_cnt == 0, dump depth-2 Vulkan allocator/mapped-memory children so we see the exact final hop!
-    if (ps.ubo_cnt == 0 && IsValidPtr(ps.uniform_buf_ptr)) {
+    // If ubo_cnt == 0, dump the matched FVulkanSubresourceAllocator (or FMemoryManager TArrays) so we see the final hop!
+    if (ps.ubo_cnt == 0) {
         auto dump_hex = [&](const char* label, uint64_t addr, int n_qwords) {
             if (!IsValidPtr(addr) || n_qwords > 24) return;
             uint64_t q[24] = {};
@@ -5012,31 +5032,36 @@ static void DumpThermalSdkProbe(const byte_mem::Client& cli, CachedFNamePool& fn
                              static_cast<unsigned long long>(q[i + 1]));
             }
         };
-        dump_hex("UB", ps.uniform_buf_ptr, 14);
-        if (IsValidPtr(ps.vk_alloc_obj)) {
-            dump_hex("VkAllocObj(UB+0x58)", ps.vk_alloc_obj, 12);
-            uint64_t p1 = 0;
-            if (cli.Read<uint64_t>(ps.vk_alloc_obj, p1)) {
-                p1 = byte_mem::Client::UntagUserPtr(p1);
-                dump_hex("VkAllocObj->+0x00", p1, 20);
-                if (IsValidPtr(p1) && ps.vk_alloc_off >= 0x10U) {
-                    float f8[8] = {};
-                    if (cli.ReadRaw(p1 + ps.vk_alloc_off, f8, sizeof(f8))) {
-                        std::fprintf(f, "      Probe(p1+0x%X): %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f\n",
-                                     ps.vk_alloc_off, f8[0], f8[1], f8[2], f8[3], f8[4], f8[5], f8[6], f8[7]);
-                    }
+        if (IsValidPtr(ps.vk_suballoc_ptr)) {
+            dump_hex("MatchedSubAlloc", ps.vk_suballoc_ptr, 24);
+            uint64_t sq[24] = {};
+            if (cli.ReadRaw(ps.vk_suballoc_ptr, sq, sizeof(sq))) {
+                int dumped = 0;
+                for (int i = 1; i < 24 && dumped < 4; ++i) {
+                    const uint64_t cp = byte_mem::Client::UntagUserPtr(sq[i]);
+                    if (!IsValidPtr(cp) || cp == ps.vk_mem_mgr || cp == ps.vk_buffer_handle) continue;
+                    char lb[48];
+                    std::snprintf(lb, sizeof(lb), "SubAlloc+0x%02X", i * 8);
+                    dump_hex(lb, cp, 12);
+                    dumped++;
                 }
             }
-        }
-        uint64_t dev_p = 0;
-        if (cli.Read<uint64_t>(ps.uniform_buf_ptr + 0x38ULL, dev_p)) {
-            dev_p = byte_mem::Client::UntagUserPtr(dev_p);
-            if (IsValidPtr(dev_p)) {
-                uint64_t d0 = 0, d1 = 0;
-                cli.Read<uint64_t>(dev_p + 0x08ULL, d0); d0 = byte_mem::Client::UntagUserPtr(d0);
-                cli.Read<uint64_t>(dev_p + 0x10ULL, d1); d1 = byte_mem::Client::UntagUserPtr(d1);
-                dump_hex("Dev+0x08", d0, 12);
-                dump_hex("Dev+0x10", d1, 12);
+        } else if (IsValidPtr(ps.vk_mem_mgr)) {
+            std::vector<uint8_t> mb(0x1800, 0U);
+            for (uint32_t off = 0; off < 0x1800U; off += 0x400U) {
+                cli.ReadRaw(ps.vk_mem_mgr + off, mb.data() + off, 0x400U);
+            }
+            int listed = 0;
+            for (uint32_t o = 0x08U; o + 16U <= 0x1800U && listed < 12; o += 8U) {
+                uint64_t d = 0; int32_t n = 0, mx = 0;
+                std::memcpy(&d, mb.data() + o, 8);
+                std::memcpy(&n, mb.data() + o + 8, 4);
+                std::memcpy(&mx, mb.data() + o + 12, 4);
+                if (IsValidPtr(d) && n >= 4 && n <= 16384 && mx >= n && mx <= 32768) {
+                    std::fprintf(f, "    MemMgr TArray @+0x%03X: data=0x%llx num=%d max=%d\n",
+                                 o, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(d)), n, mx);
+                    listed++;
+                }
             }
         }
     }
