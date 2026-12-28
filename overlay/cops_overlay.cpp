@@ -335,6 +335,7 @@ struct WorldSnapshot {
     float aa_lost_t = 99.0f;
     bool aa_has_vis_target = false;
     std::string diag_aa_ctrl;
+    std::string diag_rig_tree;
     std::chrono::steady_clock::time_point snap_tp{};
     std::vector<EnemySnap> enemies;
 };
@@ -1584,7 +1585,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                                          byte_mem::Vec3& out_live_head, bool& out_has_live_head,
                                          float& out_live_feet_y, bool& out_has_live_feet,
                                          int& out_rig_bones, int& out_my_idx, int& out_sub_cnt,
-                                         RigPoseSummary* out_pose = nullptr) {
+                                         RigPoseSummary* out_pose = nullptr,
+                                         std::string* out_diag = nullptr) {
     out_seg_cnt = 0;
     out_has_live_head = false;
     out_has_live_feet = false;
@@ -1776,15 +1778,15 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             if (!changed) break;
         }
 
-        // Anchor body box to rig's own root wpos[0] (prevents sprint/slope offset from dropping rig=0!)
-        if (Vec3Dist(wpos[0], root_ref) > 2.2f) continue;
+        // Anchor body box to rig's own root wpos[0] (rejects detached scene transforms)
+        if (Vec3Dist(wpos[0], root_ref) > 2.6f) continue;
         const byte_mem::Vec3 rig_org = wpos[0];
 
         auto in_body_box = [&](const byte_mem::Vec3& p) -> bool {
             const float dy = p.y - rig_org.y;
-            if (dy < -0.35f || dy > 2.15f) return false;
+            if (dy < -0.40f || dy > 2.25f) return false;
             const float dh = std::hypot(p.x - rig_org.x, p.z - rig_org.z);
-            return dh <= 1.05f;
+            return dh <= 1.15f;
         };
 
         // Pass 1: build per-node adjacency & bottom-up subtree stats inside body box
@@ -1810,14 +1812,13 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             }
             const float dy = wpos[j].y - rig_org.y;
             const float dh = std::hypot(wpos[j].x - rig_org.x, wpos[j].z - rig_org.z);
-            if (dy >= -0.25f && dy <= 0.40f && dh <= 0.60f && wpos[j].y < min_feet_y) {
+            if (dy >= -0.30f && dy <= 0.45f && dh <= 0.65f && wpos[j].y < min_feet_y) {
                 min_feet_y = wpos[j].y;
                 got_feet = true;
             }
         }
 
         const float feet_base_y = got_feet ? min_feet_y : rig_org.y;
-        // Accumulate descendant counts first so we can identify Head accurately (low desc_cnt, highest central bone)
         for (int d = max_depth; d >= 1; --d) {
             for (int j = 1; j < win_n; ++j) {
                 if (!in_box[j] || depth[j] != d) continue;
@@ -1830,16 +1831,17 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             }
         }
 
-        // Find Head: prefer tight centerline (dh <= 0.34m), fallback to leaning/sprinting band (dh <= 0.55m)
+        // Find Head: tight centerline first (dh <= 0.28m, desc <= 10), then leaning/sprinting fallback (dh <= 0.55m)
         int head_idx = -1;
         float top_head_y = -1e9f;
-        for (int pass_h = 0; pass_h < 2 && head_idx < 0; ++pass_h) {
-            const float max_dh = (pass_h == 0) ? 0.34f : 0.55f;
+        for (int pass_h = 0; pass_h < 3 && head_idx < 0; ++pass_h) {
+            const float max_dh = (pass_h == 0) ? 0.28f : ((pass_h == 1) ? 0.42f : 0.60f);
+            const int max_desc = (pass_h < 2) ? 10 : 120;
             for (int j = 1; j < win_n; ++j) {
-                if (!in_box[j] || depth[j] > 10 || desc_cnt[j] > 6) continue;
+                if (!in_box[j] || depth[j] > 12 || desc_cnt[j] > max_desc) continue;
                 const float dy = wpos[j].y - feet_base_y;
                 const float dh = std::hypot(wpos[j].x - rig_org.x, wpos[j].z - rig_org.z);
-                if (dy >= 0.60f && dy <= 1.95f && dh <= max_dh && wpos[j].y > top_head_y) {
+                if (dy >= 0.58f && dy <= 1.95f && dh <= max_dh && wpos[j].y > top_head_y) {
                     top_head_y = wpos[j].y;
                     head_idx = j;
                 }
@@ -1856,39 +1858,60 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             c = pj;
         }
 
-        // Locate Hips/Pelvis fork: highest descendant count in pelvis band [0.28m..1.35m] that contains head
+        // Topological Hips Fork finder:
+        //   Find the DEEPEST ancestor of head_idx that has >= 2 distinct non-head child branches reaching near the ground!
+        //   Works identically whether Pelvis is at y=0.92m OR legs branch off a y=0.00m RootMotion bone!
         int hips_idx = -1;
-        int best_hips_desc = -1;
+        int best_hips_depth = -1;
         for (int j = 0; j < win_n; ++j) {
-            if (!in_box[j] || desc_cnt[j] < 8 || !sub_has_head[j]) continue;
-            const float dy = wpos[j].y - feet_base_y;
-            const float dh = std::hypot(wpos[j].x - rig_org.x, wpos[j].z - rig_org.z);
-            if (dy >= 0.28f && dy <= 1.35f && dh <= 0.45f) {
-                if (desc_cnt[j] > best_hips_desc ||
-                    (desc_cnt[j] == best_hips_desc && hips_idx >= 0 && depth[j] < depth[hips_idx])) {
-                    best_hips_desc = desc_cnt[j];
+            if (!in_box[j] || !sub_has_head[j] || desc_cnt[j] < 10) continue;
+            int leg_kids = 0;
+            for (int k = 1; k < win_n; ++k) {
+                if (!in_box[k] || (win_p[k] - my_idx) != j || sub_has_head[k]) continue;
+                if (desc_cnt[k] >= 1 && sub_min_y[k] <= feet_base_y + 0.42f) ++leg_kids;
+            }
+            if (leg_kids >= 2 && depth[j] > best_hips_depth) {
+                best_hips_depth = depth[j];
+                hips_idx = j;
+            }
+        }
+        // Fallback if legs are nested 1 hop under a Pelvis wrapper: allow deepest node with >=1 ground-reaching child
+        if (hips_idx < 0) {
+            for (int j = 0; j < win_n; ++j) {
+                if (!in_box[j] || !sub_has_head[j] || desc_cnt[j] < 10) continue;
+                int leg_kids = 0;
+                for (int k = 1; k < win_n; ++k) {
+                    if (!in_box[k] || (win_p[k] - my_idx) != j || sub_has_head[k]) continue;
+                    if (desc_cnt[k] >= 2 && sub_min_y[k] <= feet_base_y + 0.42f) ++leg_kids;
+                }
+                if (leg_kids >= 1 && depth[j] > best_hips_depth) {
+                    best_hips_depth = depth[j];
                     hips_idx = j;
                 }
             }
         }
-        if (hips_idx < 0) continue;
 
-        // Unwrap single-child pivot wrappers (e.g., Armature -> Hips -> Pelvis) until hips actually forks!
-        for (int unwrap = 0; unwrap < 3; ++unwrap) {
-            int real_kids = 0, sole_kid = -1;
-            for (int j = 1; j < win_n; ++j) {
-                if (!in_box[j] || (win_p[j] - my_idx) != hips_idx) continue;
-                if (desc_cnt[j] >= 2) { ++real_kids; sole_kid = j; }
-            }
-            if (real_kids == 1 && sole_kid >= 0 && sub_has_head[sole_kid] &&
-                Vec3Dist(wpos[hips_idx], wpos[sole_kid]) < 0.16f) {
-                hips_idx = sole_kid;
-            } else {
-                break;
+        if (out_diag && out_diag->empty() && sub_cnt >= 40) {
+            char hdr[160];
+            std::snprintf(hdr, sizeof(hdr), "idx=%d sub=%d orgY=%.2f fY=%.2f hd=%d(y%.2f) hp=%d(d%d,y%.2f) ",
+                          my_idx, sub_cnt, rig_org.y, feet_base_y, head_idx, wpos[head_idx].y,
+                          hips_idx, hips_idx >= 0 ? depth[hips_idx] : -1,
+                          hips_idx >= 0 ? wpos[hips_idx].y : -9.0f);
+            *out_diag = hdr;
+            int shown = 0;
+            for (int j = 0; j < win_n && shown < 14; ++j) {
+                if (!in_box[j] || (desc_cnt[j] < 2 && j != head_idx)) continue;
+                char nb[48];
+                std::snprintf(nb, sizeof(nb), "[%d:p%d:y%.2f:c%d:d%d]",
+                              j, (j == 0 ? -1 : win_p[j] - my_idx), wpos[j].y - feet_base_y,
+                              child_cnt[j], desc_cnt[j]);
+                *out_diag += nb;
+                ++shown;
             }
         }
+        if (hips_idx < 0) continue;
 
-        // Collect direct children of hips_idx (unwrapping 1-level zero-offset pivot if a leg/spine wrapper exists)
+        // Collect spine child and leg candidates off hips_idx (unwrapping a single LowerBody wrapper if legs share one)
         int spine_child = -1;
         struct LegCand { int idx; float min_y; int desc; };
         LegCand leg_cands[12]{};
@@ -1898,17 +1921,43 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             if (!in_box[j] || (win_p[j] - my_idx) != hips_idx) continue;
             if (sub_has_head[j]) {
                 if (spine_child < 0 || desc_cnt[j] > desc_cnt[spine_child]) spine_child = j;
-            } else if (sub_min_y[j] <= wpos[hips_idx].y - 0.28f && desc_cnt[j] >= 1) {
+            } else if (sub_min_y[j] <= feet_base_y + 0.42f && desc_cnt[j] >= 1) {
                 if (leg_cand_n < 12) leg_cands[leg_cand_n++] = LegCand{ j, sub_min_y[j], desc_cnt[j] };
             }
         }
-        if (spine_child < 0) continue;
+        // If only 1 non-head branch reaches the ground, check if THAT node splits into Left & Right legs!
+        if (leg_cand_n == 1) {
+            const int wrap = leg_cands[0].idx;
+            LegCand sub_legs[8]{};
+            int sub_leg_n = 0;
+            for (int j = 1; j < win_n; ++j) {
+                if (!in_box[j] || (win_p[j] - my_idx) != wrap) continue;
+                if (sub_min_y[j] <= feet_base_y + 0.42f && desc_cnt[j] >= 1) {
+                    if (sub_leg_n < 8) sub_legs[sub_leg_n++] = LegCand{ j, sub_min_y[j], desc_cnt[j] };
+                }
+            }
+            if (sub_leg_n >= 2) {
+                leg_cand_n = sub_leg_n;
+                for (int k = 0; k < sub_leg_n; ++k) leg_cands[k] = sub_legs[k];
+            }
+        }
+        if (spine_child < 0 || leg_cand_n < 2) continue;
 
-        // Sort leg candidates: prefer lowest reach to ground + richest bone chain (rejects short holsters/hitboxes)
         std::sort(leg_cands, leg_cands + leg_cand_n, [](const LegCand& a, const LegCand& b) {
             if (std::fabs(a.min_y - b.min_y) > 0.08f) return a.min_y < b.min_y;
             return a.desc > b.desc;
         });
+
+        // Synthesize visual pelvis anchor: if hips_idx itself sits on the ground (y < feet+0.35m),
+        // place pelvis_pos cleanly at the midpoint of the two Thigh roots so legs NEVER dip to the floor!
+        byte_mem::Vec3 pelvis_pos = wpos[hips_idx];
+        if ((pelvis_pos.y - feet_base_y) < 0.35f) {
+            const byte_mem::Vec3& lt = wpos[leg_cands[0].idx];
+            const byte_mem::Vec3& rt = wpos[leg_cands[1].idx];
+            if ((lt.y - feet_base_y) >= 0.35f && (rt.y - feet_base_y) >= 0.35f) {
+                pelvis_pos = byte_mem::Vec3{ (lt.x + rt.x) * 0.5f, (lt.y + rt.y) * 0.5f, (lt.z + rt.z) * 0.5f };
+            }
+        }
 
         BoneSeg3D cur_segs[kMaxSkelSegs]{};
         int cur_cnt = 0;
@@ -1919,32 +1968,30 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             }
         };
 
-        // 1) Walk up to 2 Leg chains (Hips -> Thigh -> Knee -> Foot, max 3 segments per leg!)
+        // 1) Walk 2 Leg chains (Pelvis -> Thigh -> Knee -> Foot, max 3 segments per leg!)
         byte_mem::Vec3 leg_ends[2]{};
         byte_mem::Vec3 leg_hips[2]{};
         int leg_built = 0;
-        for (int li = 0; li < std::min(leg_cand_n, 2); ++li) {
-            int prev = hips_idx;
+        for (int li = 0; li < 2; ++li) {
+            byte_mem::Vec3 prev_p = pelvis_pos;
             int cur = leg_cands[li].idx;
             leg_hips[leg_built] = wpos[cur];
             int emitted = 0;
             for (int step = 0; step < 6 && cur >= 0 && emitted < 3; ++step) {
-                const float d = Vec3Dist(wpos[prev], wpos[cur]);
-                if (d >= 0.075f && d <= 0.58f) {
-                    push_seg(wpos[prev], wpos[cur]);
-                    prev = cur;
+                const float d = Vec3Dist(prev_p, wpos[cur]);
+                if (d >= 0.065f && d <= 0.58f) {
+                    push_seg(prev_p, wpos[cur]);
+                    prev_p = wpos[cur];
                     ++emitted;
                 }
                 leg_ends[leg_built] = wpos[cur];
-                // Stop once we reach ankle/foot band
                 if (wpos[cur].y <= feet_base_y + 0.16f && emitted >= 2) break;
 
-                // Pick SINGLE best continuing bone down the leg (lowest sub_min_y, skipping twist/hitbox leaves)
                 int best_ch = -1;
                 float best_sc = -1e9f;
                 for (int j = 1; j < win_n; ++j) {
                     if (!in_box[j] || (win_p[j] - my_idx) != cur) continue;
-                    const float cd = Vec3Dist(wpos[prev], wpos[j]);
+                    const float cd = Vec3Dist(prev_p, wpos[j]);
                     if (cd > 0.58f) continue;
                     const float drop = wpos[cur].y - sub_min_y[j];
                     const float sc = drop * 6.0f + std::min(desc_cnt[j], 6) * 0.45f + ((cd >= 0.12f) ? 1.5f : 0.0f);
@@ -1956,18 +2003,17 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         }
 
         // 2) Walk single Spine trunk up to Head, recording Arm branch candidates off Chest/UpperSpine
-        struct ArmCand { int attach; int root; int desc; float y; };
+        struct ArmCand { byte_mem::Vec3 attach_p; int root; int desc; float y; };
         ArmCand arm_cands[16]{};
         int arm_cand_n = 0;
 
-        int sp_prev = hips_idx;
+        byte_mem::Vec3 sp_prev_p = pelvis_pos;
         int sp_cur = spine_child;
-        int chest_idx = spine_child;
-        for (int step = 0; step < 10 && sp_cur >= 0; ++step) {
-            const float d = Vec3Dist(wpos[sp_prev], wpos[sp_cur]);
-            if (d >= 0.075f || sp_cur == head_idx) {
-                push_seg(wpos[sp_prev], wpos[sp_cur]);
-                sp_prev = sp_cur;
+        for (int step = 0; step < 12 && sp_cur >= 0; ++step) {
+            const float d = Vec3Dist(sp_prev_p, wpos[sp_cur]);
+            if (d >= 0.065f || sp_cur == head_idx) {
+                push_seg(sp_prev_p, wpos[sp_cur]);
+                sp_prev_p = wpos[sp_cur];
             }
             if (sp_cur == head_idx) break;
 
@@ -1976,17 +2022,14 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                 if (!in_box[j] || (win_p[j] - my_idx) != sp_cur) continue;
                 if (sub_has_head[j]) {
                     if (next_sp < 0 || desc_cnt[j] > desc_cnt[next_sp]) next_sp = j;
-                } else if (desc_cnt[j] >= 3) {
-                    // Multi-bone limb chain off torso (Arms have Hand+Fingers => high desc_cnt!)
-                    if (arm_cand_n < 16) arm_cands[arm_cand_n++] = ArmCand{ sp_prev, j, desc_cnt[j], wpos[j].y };
-                    chest_idx = sp_prev;
+                } else if (desc_cnt[j] >= 3 && (wpos[j].y - feet_base_y) >= (pelvis_pos.y - feet_base_y) + 0.12f) {
+                    if (arm_cand_n < 16) arm_cands[arm_cand_n++] = ArmCand{ sp_prev_p, j, desc_cnt[j], wpos[j].y };
                 }
             }
             sp_cur = next_sp;
         }
-        (void)chest_idx;
 
-        // 3) Pick TOP 2 Arm chains (highest desc_cnt -> guaranteed LeftArm & RightArm!)
+        // 3) Pick TOP 2 Arm chains (highest desc_cnt -> LeftArm & RightArm)
         std::sort(arm_cands, arm_cands + arm_cand_n, [](const ArmCand& a, const ArmCand& b) {
             if (a.desc != b.desc) return a.desc > b.desc;
             return a.y > b.y;
@@ -1995,11 +2038,10 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         byte_mem::Vec3 arm_ends[2]{};
         int arm_built = 0;
         for (int ai = 0; ai < std::min(arm_cand_n, 2); ++ai) {
-            int prev = arm_cands[ai].attach;
+            byte_mem::Vec3 prev_p = arm_cands[ai].attach_p;
             int cur  = arm_cands[ai].root;
             int emitted = 0;
             for (int step = 0; step < 7 && cur >= 0 && emitted < 4; ++step) {
-                // Find single primary continuation (highest desc_cnt -> follows Shoulder -> Elbow -> Hand, skips twist/hitbox)
                 int best_ch = -1;
                 float best_sc = -1e9f;
                 for (int j = 1; j < win_n; ++j) {
@@ -2010,26 +2052,25 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                     if (sc > best_sc) { best_sc = sc; best_ch = j; }
                 }
 
-                // Skip short Clavicle stub right off the spine so we draw clean Chest -> Shoulder -> Elbow -> Hand!
-                const float d = Vec3Dist(wpos[prev], wpos[cur]);
+                // Skip short Clavicle stub so we emit clean Chest -> Shoulder -> Elbow -> Hand!
+                const float d = Vec3Dist(prev_p, wpos[cur]);
                 const bool is_clavicle_stub = (step == 0 && best_ch >= 0 && d < 0.16f &&
-                                               Vec3Dist(wpos[prev], wpos[best_ch]) <= 0.34f);
+                                               Vec3Dist(prev_p, wpos[best_ch]) <= 0.34f);
                 if (!is_clavicle_stub && d >= 0.065f && d <= 0.48f) {
-                    push_seg(wpos[prev], wpos[cur]);
-                    prev = cur;
+                    push_seg(prev_p, wpos[cur]);
+                    prev_p = wpos[cur];
                     ++emitted;
                 }
                 arm_ends[arm_built] = wpos[cur];
-                // Stop right at the Wrist/Hand (where 3+ finger chains fan out, AFTER Elbow->Hand has been emitted!)
                 if (emitted >= 3 && child_cnt[cur] >= 3) break;
                 cur = best_ch;
             }
             if (emitted >= 2) ++arm_built;
         }
 
-        // Quality score: prefer complete 5-chain humanoids (spine + 2 legs + 2 arms)
-        const int quality = leg_built * 20 + arm_built * 20 + cur_cnt;
-        if (cur_cnt >= 6 && quality > best_quality) {
+        // Strict completeness gate: NEVER accept legless/armless stubs (like 8s)! Must have both legs + both arms (>=10 segs)!
+        const int quality = leg_built * 25 + arm_built * 25 + cur_cnt;
+        if (leg_built == 2 && arm_built == 2 && cur_cnt >= 10 && quality > best_quality) {
             best_quality = quality;
             best_seg_cnt = cur_cnt;
             best_bones = sub_cnt;
@@ -2039,17 +2080,15 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             best_has_feet = got_feet;
             if (got_feet) best_feet_y = min_feet_y;
 
-            // Compute RigPoseSummary (facing vector, local-space extremity signature, non-bind-pose check)
             RigPoseSummary ps{};
             ps.valid = true;
-            const byte_mem::Vec3 hips_p = wpos[hips_idx];
             const Quat4 root_q = wrot[0];
             const byte_mem::Vec3 fwd_w = q_rot(root_q, byte_mem::Vec3{ 0.0f, 0.0f, 1.0f });
             const float fl = std::hypot(fwd_w.x, fwd_w.z);
             if (fl > 0.25f) {
                 ps.facing = byte_mem::Vec3{ fwd_w.x / fl, 0.0f, fwd_w.z / fl };
                 ps.has_facing = true;
-            } else if (leg_built == 2) {
+            } else {
                 const float sx = leg_hips[1].x - leg_hips[0].x;
                 const float sz = leg_hips[1].z - leg_hips[0].z;
                 const float sl = std::hypot(sx, sz);
@@ -2060,7 +2099,7 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             }
             auto add_rel = [&](const byte_mem::Vec3& wp) {
                 if (ps.rel_cnt < 5) {
-                    const byte_mem::Vec3 diff{ wp.x - hips_p.x, wp.y - hips_p.y, wp.z - hips_p.z };
+                    const byte_mem::Vec3 diff{ wp.x - pelvis_pos.x, wp.y - pelvis_pos.y, wp.z - pelvis_pos.z };
                     ps.rel_pts[ps.rel_cnt++] = q_inv_rot(root_q, diff);
                 }
             };
@@ -2068,24 +2107,21 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             for (int a = 0; a < arm_built; ++a) add_rel(arm_ends[a]);
             for (int l = 0; l < leg_built; ++l) add_rel(leg_ends[l]);
 
-            // Non-bind-pose test: in frozen A-pose, hands hang below hips+0.12m, feet are level & close, eye_h ~ 1.54m
+            // Accurate non-bind-pose check: in culled A-pose, hands hang near waist (<= pelvis+0.18m) & feet stay level/close
             const float cur_eye_h = wpos[head_idx].y - feet_base_y;
             bool arms_raised = false;
             for (int a = 0; a < arm_built; ++a) {
-                if (arm_ends[a].y > hips_p.y + 0.14f) arms_raised = true;
+                if (arm_ends[a].y > pelvis_pos.y + 0.22f) arms_raised = true;
             }
-            bool legs_striding = false;
-            if (leg_built == 2) {
-                const float foot_dy = std::fabs(leg_ends[0].y - leg_ends[1].y);
-                const float foot_dh = std::hypot(leg_ends[0].x - leg_ends[1].x, leg_ends[0].z - leg_ends[1].z);
-                if (foot_dy > 0.06f || foot_dh > 0.42f) legs_striding = true;
-            }
+            const float foot_dy = std::fabs(leg_ends[0].y - leg_ends[1].y);
+            const float foot_dh = std::hypot(leg_ends[0].x - leg_ends[1].x, leg_ends[0].z - leg_ends[1].z);
+            const bool legs_striding = (foot_dy > 0.08f || foot_dh > 0.44f);
             ps.non_bind_pose = (cur_eye_h < 1.32f) || arms_raised || legs_striding;
             best_pose = ps;
         }
     }
 
-    if (best_seg_cnt >= 6) {
+    if (best_seg_cnt >= 10) {
         std::memcpy(out_segs, best_segs, static_cast<size_t>(best_seg_cnt) * sizeof(BoneSeg3D));
         out_seg_cnt = best_seg_cnt;
         out_rig_bones = best_bones;
@@ -2805,6 +2841,7 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
     if (!ws.diag_sub_ent0.empty())  std::fprintf(f, "SubEnt0      : %s\n", ws.diag_sub_ent0.c_str());
     if (!ws.diag_sub_ent1.empty())  std::fprintf(f, "SubEnt1      : %s\n", ws.diag_sub_ent1.c_str());
     if (!ws.diag_aa_ctrl.empty()) std::fprintf(f, "AACtrl       : %s\n", ws.diag_aa_ctrl.c_str());
+    if (!ws.diag_rig_tree.empty()) std::fprintf(f, "RigTree0     : %s\n", ws.diag_rig_tree.c_str());
     std::fprintf(f, "Entities     : %zu (dict_raw=%d drop_inact=%d drop_team=%d drop_pos=%d drop_dist=%d)\n",
                  ws.enemies.size(), ws.raw_dict_cnt, ws.drop_inactive, ws.drop_team, ws.drop_pos, ws.drop_dist);
     for (size_t i = 0; i < ws.enemies.size(); ++i) {
@@ -3594,7 +3631,9 @@ static void ReaderThreadMain() {
                                     uint64_t lcls = 0;
                                     if (cli.Read<uint64_t>(ws.local_char, lcls))
                                         ws.local_char_cls = byte_mem::Client::UntagUserPtr(lcls);
-                                    cli.Read<int32_t>(ws.local_char + co.char_team_slot, ws.local_team);
+                                    int32_t l_fac = -1;
+                                    if (cli.Read<int32_t>(ws.local_char + 0xC8ULL, l_fac) && l_fac > 0) ws.local_team = l_fac;
+                                    else cli.Read<int32_t>(ws.local_char + co.char_team_slot, ws.local_team);
                                     byte_mem::Vec3 lp{};
                                     uint64_t ltr = 0;
                                     if (cli.Read<uint64_t>(ws.local_char + co.char_tr_d0, ltr) &&
@@ -3720,9 +3759,10 @@ static void ReaderThreadMain() {
                                             ws.enemy_char_cls = byte_mem::Client::UntagUserPtr(ecls);
                                     }
 
-                                    int32_t pid = de.key, team = -1;
+                                    int32_t pid = de.key, team = -1, fac = -1;
                                     cli.Read<int32_t>(bc + co.char_player_id, pid);
-                                    cli.Read<int32_t>(bc + co.char_team_slot, team);
+                                    if (cli.Read<int32_t>(bc + 0xC8ULL, fac) && fac > 0) team = fac;
+                                    else cli.Read<int32_t>(bc + co.char_team_slot, team);
                                     if (eff_local_pid > 0 && pid == eff_local_pid) continue;
 
                                     float char_hp = 100.0f;
@@ -3770,7 +3810,7 @@ static void ReaderThreadMain() {
                                 if (use_direct_slot_team) {
                                     ws.team_det_locked    = true;
                                     ws.team_det_src       = 9;
-                                    ws.team_det_off       = static_cast<int>(co.char_team_slot);
+                                    ws.team_det_off       = 0xC8;
                                     ws.team_det_kind      = 0;
                                     ws.team_det_local_val = static_cast<int64_t>(cached_local_team);
                                 } else {
@@ -3955,10 +3995,11 @@ static void ReaderThreadMain() {
                                         float live_feet_y = root_p.y;
                                         int rig_bones = 0, my_idx = -1, sub_cnt = 0;
                                         RigPoseSummary pose{};
+                                        std::string* rdiag = (dump_req && ws.diag_rig_tree.empty()) ? &ws.diag_rig_tree : nullptr;
                                         if (ReadLiveUnity6000RigSkeleton(cli, rig_trs, rig_tr_cnt, co, root_p,
                                                                          e.skel, e.skel_cnt, live_head, has_lh,
                                                                          live_feet_y, has_lf,
-                                                                         rig_bones, my_idx, sub_cnt, &pose)) {
+                                                                         rig_bones, my_idx, sub_cnt, &pose, rdiag)) {
                                             e.has_real_rig = true;
                                             e.rig_bone_cnt = rig_bones;
                                             if (pose.has_facing) {
@@ -3978,7 +4019,8 @@ static void ReaderThreadMain() {
                                             for (int ri = 0; ri < pose.rel_cnt; ++ri) vt.last_rel[ri] = pose.rel_pts[ri];
                                             vt.last_rel_cnt = pose.rel_cnt;
 
-                                            if (rig_moved || pose.non_bind_pose) {
+                                            const bool far_culled_rest = (dist_m > 55.0f && !rig_moved && has_lh && (live_head.y - live_feet_y) >= 1.50f);
+                                            if (rig_moved || (pose.non_bind_pose && !far_culled_rest)) {
                                                 vt.last_rig_anim_tp = loop_start;
                                                 e.rig_animating = true;
                                             } else if (vt.last_rig_anim_tp.time_since_epoch().count() > 0 &&
@@ -4812,7 +4854,7 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
                 if (cfg.esp_skel_mode == 2) {
                     BuildHumanoidSkeleton3D(e.head, e.box_top, e.root, live_cam_pos, fallback_segs, skel_cnt);
                     segs_ptr = fallback_segs;
-                } else if (cfg.esp_skel_mode == 0 && (!e.has_real_rig || skel_cnt < 6 || !e.rig_animating)) {
+                } else if (cfg.esp_skel_mode == 0 && (!e.has_real_rig || skel_cnt < 10 || !e.rig_animating)) {
                     BuildAnimatedHumanoidSkeleton3D(e.head, e.box_top, e.root, e.vel,
                                                     e.facing_x, e.facing_z, e.has_facing,
                                                     e.stride_phase, e.stride_amp,
@@ -5199,7 +5241,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.5", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.6", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
