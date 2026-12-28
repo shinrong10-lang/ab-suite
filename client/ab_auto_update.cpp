@@ -1978,8 +1978,7 @@ static void DiscoverLiveThermalOffsets(const byte_mem::Client& cli,
         }
     }
 
-    log.Printf("[OK] Thermal Vision: PC->Comp=+0x%llX MPC=+0x%llX FnEn/Md/Nt=+0x%llX/+0x%llX/+0x%llX WorldArr=+0x%llX Res=+0x%llX Scalars=+0x%llX
-",
+    log.Printf("[OK] Thermal Vision: PC->Comp=+0x%llX MPC=+0x%llX FnEn/Md/Nt=+0x%llX/+0x%llX/+0x%llX WorldArr=+0x%llX Res=+0x%llX Scalars=+0x%llX\n",
                static_cast<unsigned long long>(out.pc_thermal_view_comp.val),
                static_cast<unsigned long long>(out.thermal_comp_mpc.val),
                static_cast<unsigned long long>(out.thermal_fn_enabled.val),
