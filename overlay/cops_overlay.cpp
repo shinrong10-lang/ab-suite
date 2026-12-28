@@ -336,6 +336,7 @@ struct WorldSnapshot {
     bool aa_has_vis_target = false;
     std::string diag_aa_ctrl;
     std::string diag_rig_tree;
+    float reader_ms = 0.0f;
     std::chrono::steady_clock::time_point snap_tp{};
     std::vector<EnemySnap> enemies;
 };
@@ -1145,18 +1146,24 @@ static bool ReadUnity6000TransformPos(const byte_mem::Client& cli, uint64_t mana
     native_tr = byte_mem::Client::UntagUserPtr(native_tr);
     if (!byte_mem::Client::IsLikelyUserPtr(native_tr)) return false;
 
-    uint64_t tr_data = 0;
-    int32_t index = -1;
-    if (!cli.Read<uint64_t>(native_tr + co.tr_access_off, tr_data)) return false;
-    if (!cli.Read<int32_t>(native_tr + co.tr_access_off + 8ULL, index)) return false;
-    tr_data = byte_mem::Client::UntagUserPtr(tr_data);
+    struct TrAccessPair { uint64_t tr_data; int32_t index; int32_t pad; } tap{};
+    if (!cli.ReadRaw(native_tr + co.tr_access_off, &tap, sizeof(tap))) return false;
+    const uint64_t tr_data = byte_mem::Client::UntagUserPtr(tap.tr_data);
+    const int32_t index = tap.index;
     if (!byte_mem::Client::IsLikelyUserPtr(tr_data) || index < 0 || index > 65535) return false;
 
     uint64_t p_matrices = 0, p_indices = 0;
-    if (!cli.Read<uint64_t>(tr_data + co.tr_matrices_off, p_matrices)) return false;
-    if (!cli.Read<uint64_t>(tr_data + co.tr_indices_off, p_indices)) return false;
-    p_matrices = byte_mem::Client::UntagUserPtr(p_matrices);
-    p_indices  = byte_mem::Client::UntagUserPtr(p_indices);
+    if (co.tr_indices_off == co.tr_matrices_off + 8U) {
+        uint64_t pair[2]{};
+        if (!cli.ReadRaw(tr_data + co.tr_matrices_off, pair, sizeof(pair))) return false;
+        p_matrices = byte_mem::Client::UntagUserPtr(pair[0]);
+        p_indices  = byte_mem::Client::UntagUserPtr(pair[1]);
+    } else {
+        if (!cli.Read<uint64_t>(tr_data + co.tr_matrices_off, p_matrices)) return false;
+        if (!cli.Read<uint64_t>(tr_data + co.tr_indices_off, p_indices)) return false;
+        p_matrices = byte_mem::Client::UntagUserPtr(p_matrices);
+        p_indices  = byte_mem::Client::UntagUserPtr(p_indices);
+    }
     if (!byte_mem::Client::IsLikelyUserPtr(p_matrices) || !byte_mem::Client::IsLikelyUserPtr(p_indices)) return false;
 
     byte_mem::UnityMatrix34 cur_mat{};
@@ -1586,7 +1593,9 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                                          float& out_live_feet_y, bool& out_has_live_feet,
                                          int& out_rig_bones, int& out_my_idx, int& out_sub_cnt,
                                          RigPoseSummary* out_pose = nullptr,
-                                         std::string* out_diag = nullptr) {
+                                         std::string* out_diag = nullptr,
+                                         byte_mem::Vec3* out_live_root = nullptr,
+                                         uint64_t* out_win_tr = nullptr) {
     out_seg_cnt = 0;
     out_has_live_head = false;
     out_has_live_feet = false;
@@ -1595,6 +1604,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
     out_my_idx = -1;
     out_sub_cnt = 0;
     if (out_pose) *out_pose = RigPoseSummary{};
+    if (out_live_root) *out_live_root = root_ref;
+    if (out_win_tr) *out_win_tr = 0;
 
     static constexpr int kWinLen = 128;
     struct Quat4 { float x, y, z, w; };
@@ -1629,6 +1640,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
     bool best_has_head = false;
     float best_feet_y = root_ref.y;
     bool best_has_feet = false;
+    byte_mem::Vec3 best_root = root_ref;
+    uint64_t best_win_tr = 0;
     RigPoseSummary best_pose{};
 
     for (int ci = 0; ci < cand_cnt; ++ci) {
@@ -1639,18 +1652,24 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         ntr = byte_mem::Client::UntagUserPtr(ntr);
         if (!byte_mem::Client::IsLikelyUserPtr(ntr)) continue;
 
-        uint64_t tr_data = 0;
-        int32_t raw_idx = -1;
-        if (!cli.Read<uint64_t>(ntr + co.tr_access_off, tr_data)) continue;
-        if (!cli.Read<int32_t>(ntr + co.tr_access_off + 8ULL, raw_idx)) continue;
-        tr_data = byte_mem::Client::UntagUserPtr(tr_data);
+        struct TrAccessPair { uint64_t tr_data; int32_t index; int32_t pad; } tap{};
+        if (!cli.ReadRaw(ntr + co.tr_access_off, &tap, sizeof(tap))) continue;
+        const uint64_t tr_data = byte_mem::Client::UntagUserPtr(tap.tr_data);
+        const int32_t raw_idx = tap.index;
         if (!byte_mem::Client::IsLikelyUserPtr(tr_data) || raw_idx < 0 || raw_idx > 65535) continue;
 
         uint64_t p_matrices = 0, p_indices = 0;
-        if (!cli.Read<uint64_t>(tr_data + co.tr_matrices_off, p_matrices)) continue;
-        if (!cli.Read<uint64_t>(tr_data + co.tr_indices_off, p_indices)) continue;
-        p_matrices = byte_mem::Client::UntagUserPtr(p_matrices);
-        p_indices  = byte_mem::Client::UntagUserPtr(p_indices);
+        if (co.tr_indices_off == co.tr_matrices_off + 8U) {
+            uint64_t pair[2]{};
+            if (!cli.ReadRaw(tr_data + co.tr_matrices_off, pair, sizeof(pair))) continue;
+            p_matrices = byte_mem::Client::UntagUserPtr(pair[0]);
+            p_indices  = byte_mem::Client::UntagUserPtr(pair[1]);
+        } else {
+            if (!cli.Read<uint64_t>(tr_data + co.tr_matrices_off, p_matrices)) continue;
+            if (!cli.Read<uint64_t>(tr_data + co.tr_indices_off, p_indices)) continue;
+            p_matrices = byte_mem::Client::UntagUserPtr(p_matrices);
+            p_indices  = byte_mem::Client::UntagUserPtr(p_indices);
+        }
         if (!byte_mem::Client::IsLikelyUserPtr(p_matrices) || !byte_mem::Client::IsLikelyUserPtr(p_indices)) continue;
 
         const int32_t my_idx = raw_idx;
@@ -1662,19 +1681,27 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         if (dup) continue;
         if (tried_n < 16) tried_key[tried_n++] = key;
 
+        // Single 512-byte read (1 syscall instead of 8!), with safe 64B chunked fallback near page boundaries
         int32_t win_p[kWinLen]{};
         int win_n = 0;
-        for (int off = 0; off < kWinLen; off += 16) {
-            int32_t chunk[16]{};
-            if (!cli.ReadRaw(p_indices + static_cast<uint64_t>(my_idx + off) * sizeof(int32_t), chunk, sizeof(chunk))) break;
-            bool stop = false;
-            for (int j = 0; j < 16; ++j) {
-                const int32_t pv = chunk[j];
-                if (pv < -1 || pv > 65535) { stop = true; break; }
-                win_p[off + j] = pv;
-                win_n = off + j + 1;
+        if (cli.ReadRaw(p_indices + static_cast<uint64_t>(my_idx) * sizeof(int32_t), win_p, sizeof(win_p))) {
+            for (int j = 0; j < kWinLen; ++j) {
+                if (win_p[j] < -1 || win_p[j] > 65535) break;
+                win_n = j + 1;
             }
-            if (stop) break;
+        } else {
+            for (int off = 0; off < kWinLen; off += 16) {
+                int32_t chunk[16]{};
+                if (!cli.ReadRaw(p_indices + static_cast<uint64_t>(my_idx + off) * sizeof(int32_t), chunk, sizeof(chunk))) break;
+                bool stop = false;
+                for (int j = 0; j < 16; ++j) {
+                    const int32_t pv = chunk[j];
+                    if (pv < -1 || pv > 65535) { stop = true; break; }
+                    win_p[off + j] = pv;
+                    win_n = off + j + 1;
+                }
+                if (stop) break;
+            }
         }
         if (win_n < 8) continue;
 
@@ -2089,6 +2116,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             best_head = wpos[head_idx];
             best_has_feet = got_feet;
             if (got_feet) best_feet_y = min_feet_y;
+            best_root = byte_mem::Vec3{ pelvis_pos.x, feet_base_y, pelvis_pos.z };
+            best_win_tr = mtr;
 
             RigPoseSummary ps{};
             ps.valid = true;
@@ -2128,6 +2157,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             const bool legs_striding = (foot_dy > 0.08f || foot_dh > 0.44f);
             ps.non_bind_pose = (cur_eye_h < 1.32f) || arms_raised || legs_striding;
             best_pose = ps;
+            // Complete 5-chain humanoid found — break immediately instead of scanning 20+ extra candidates!
+            break;
         }
     }
 
@@ -2140,6 +2171,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         out_live_feet_y = best_feet_y;
         out_has_live_feet = best_has_feet;
         if (out_pose) *out_pose = best_pose;
+        if (out_live_root) *out_live_root = best_root;
+        if (out_win_tr) *out_win_tr = best_win_tr;
         return true;
     }
     return false;
@@ -2807,12 +2840,13 @@ static void BuildAnimatedHumanoidSkeleton3D(const byte_mem::Vec3& head_ctr, cons
     out_cnt = n;
 }
 
-static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
+static void DumpCopsLiveProbe(const WorldSnapshot& ws, const WorldSnapshot* last_combat = nullptr) {
     const std::string p = PathProbeOut();
     FILE* f = std::fopen(p.c_str(), "wb");
     if (!f) { SetToast("Diag write failed"); return; }
     std::fprintf(f, "=== Live Diagnostic Probe ===\n");
     std::fprintf(f, "PID          : %d (%s)\n", ws.cops_pid, ws.pkg_name.c_str());
+    std::fprintf(f, "ReaderMs     : %.2f ms\n", ws.reader_ms);
     std::fprintf(f, "mod_a        : 0x%016llx\n", static_cast<unsigned long long>(ws.il2cpp_base));
     std::fprintf(f, "mod_b        : 0x%016llx\n", static_cast<unsigned long long>(ws.unity_base));
     std::fprintf(f, "MasterGOT    : p1=0x%016llx p2=0x%016llx name='%s'\n",
@@ -2863,6 +2897,30 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
                      static_cast<unsigned>(e.team_flag91), e.hp,
                      e.has_real_rig ? 1 : 0, e.rig_bone_cnt, e.skel_cnt, e.rig_animating ? 1 : 0, e.rig_my_idx, e.rig_sub_cnt,
                      spd, e.eye_h, e.dist, e.head.x, e.head.y, e.head.z);
+    }
+    if (ws.enemies.empty() && last_combat && !last_combat->enemies.empty()) {
+        std::fprintf(f, "\n=== Last Active Combat Snapshot (Pre-Cooldown) ===\n");
+        std::fprintf(f, "ReaderMs     : %.2f ms\n", last_combat->reader_ms);
+        std::fprintf(f, "LookAngles   : curPitch=%.2f curYaw=%.2f cal=%d ySgn=%.0f pSgn=%.0f\n",
+                     last_combat->local_cur_pitch, last_combat->local_cur_yaw,
+                     last_combat->look_cal_ok ? 1 : 0, last_combat->look_yaw_sign, last_combat->look_pitch_sign);
+        if (!last_combat->diag_aa_ctrl.empty())
+            std::fprintf(f, "AACtrl       : %s\n", last_combat->diag_aa_ctrl.c_str());
+        if (!last_combat->diag_rig_tree.empty())
+            std::fprintf(f, "RigTree0     : %s\n", last_combat->diag_rig_tree.c_str());
+        std::fprintf(f, "Entities     : %zu (dict_raw=%d drop_inact=%d drop_team=%d drop_pos=%d drop_dist=%d)\n",
+                     last_combat->enemies.size(), last_combat->raw_dict_cnt, last_combat->drop_inactive,
+                     last_combat->drop_team, last_combat->drop_pos, last_combat->drop_dist);
+        for (size_t i = 0; i < last_combat->enemies.size(); ++i) {
+            const auto& e = last_combat->enemies[i];
+            const float spd = std::hypot(e.vel.x, e.vel.z);
+            std::fprintf(f, "  [%zu] '%s' id=%d slot=%d acc=%d team=0x%llX t91=%u hp=%.0f rig=%d(%db/%ds/anim%d/idx%d/sub%d) spd=%.1f eyeH=%.2f dist=%.1fm head=(%.2f,%.2f,%.2f)\n",
+                         i, e.nick.c_str(), e.player_id, e.team_id, e.account_id,
+                         static_cast<unsigned long long>(e.detected_team),
+                         static_cast<unsigned>(e.team_flag91), e.hp,
+                         e.has_real_rig ? 1 : 0, e.rig_bone_cnt, e.skel_cnt, e.rig_animating ? 1 : 0, e.rig_my_idx, e.rig_sub_cnt,
+                         spd, e.eye_h, e.dist, e.head.x, e.head.y, e.head.z);
+        }
     }
     std::fclose(f);
     SetToast("Saved diag log");
@@ -3301,6 +3359,10 @@ static void ReaderThreadMain() {
         float stride_amp = 0.0f;
         byte_mem::Vec3 last_rel[5]{};
         int last_rel_cnt = 0;
+        int32_t cached_pid = -1;
+        std::string cached_nick;
+        uint64_t cached_model = 0;
+        uint64_t cached_rig_tr = 0;
         std::chrono::steady_clock::time_point last_rig_anim_tp{};
         std::chrono::steady_clock::time_point tp{};
         uint32_t last_seen = 0;
@@ -3313,6 +3375,9 @@ static void ReaderThreadMain() {
     CopsRuntimeIl2CppChain rt_chain{};
     int32_t cached_local_team = -1;
     uint64_t cached_team_master = 0;
+    uint64_t cached_enemy_cls = 0;
+    WorldSnapshot last_combat_ws{};
+    std::string last_combat_rig_tree;
 
     while (g_eng.running.load(std::memory_order_relaxed)) {
         const auto loop_start = std::chrono::steady_clock::now();
@@ -3387,6 +3452,9 @@ static void ReaderThreadMain() {
                 rt_chain.initialized = false;
                 cached_local_team = -1;
                 cached_team_master = 0;
+                cached_enemy_cls = 0;
+                last_combat_ws = WorldSnapshot{};
+                last_combat_rig_tree.clear();
                 cached_pid = np;
                 cached_pkg = found_pkg;
                 cached_il2cpp = 0;
@@ -3660,7 +3728,23 @@ static void ReaderThreadMain() {
                                     ws.has_local_pos = true;
                                 }
 
-                                // Pre-pass: gather active characters + PInfo + PInfoA8 + BaseChar + PlayerView + Model + QuickPos
+                                // Update Tier-0 Team lock BEFORE scanning entries so teammates are skipped in 1 read!
+                                if (ws.master_inst != 0 && ws.master_inst != cached_team_master) {
+                                    cached_team_master = ws.master_inst;
+                                    cached_local_team = -1;
+                                    last_combat_ws = WorldSnapshot{};
+                                    last_combat_rig_tree.clear();
+                                }
+                                if (cached_enemy_cls != 0) ws.enemy_char_cls = cached_enemy_cls;
+                                const bool is_true_local_pre = ws.local_from_lvm &&
+                                    (cached_enemy_cls == 0 || ws.local_char_cls != cached_enemy_cls);
+                                if (ws.local_team > 0 && (is_true_local_pre || cached_local_team <= 0)) {
+                                    cached_local_team = ws.local_team;
+                                }
+                                const bool fast_team_ready = (cached_local_team > 0);
+                                const bool need_full_scan = (!fast_team_ready || dump_req);
+
+                                // Pre-pass: gather active characters (skips teammates, pinfo, & quick_pos in steady-state!)
                                 auto read_pinfo_subs = [&](uint64_t bc_ptr, uint64_t& pinfo, uint64_t& pa8, uint64_t& s0, uint64_t& s1, uint64_t& s2, int32_t& acc) {
                                     pinfo = pa8 = s0 = s1 = s2 = 0; acc = -1;
                                     if (!cli.Read<uint64_t>(bc_ptr + 0x138ULL, pinfo)) return;
@@ -3700,48 +3784,55 @@ static void ReaderThreadMain() {
                                 std::vector<ActiveCharRaw> raw_chars;
                                 raw_chars.reserve(static_cast<size_t>(lim));
                                 std::vector<TeamAutoDetector::SampleObj> det_others;
-                                det_others.reserve(static_cast<size_t>(lim));
+                                if (need_full_scan) det_others.reserve(static_cast<size_t>(lim));
 
                                 const int32_t eff_local_pid = (ws.local_pid > 0) ? ws.local_pid : team_det.cached_local_pid;
                                 TeamAutoDetector::SampleObj local_samp{};
                                 local_samp.pid = eff_local_pid;
                                 uint64_t local_pinfo = 0;
                                 int32_t local_acc = -1;
-                                // Find local PlayerView (if present in entries) so PlayerView/Model can also be compared!
-                                uint64_t local_pv = 0, local_model = 0;
-                                for (const auto& de : entries) {
-                                    if (de.hash_code < 0) continue;
-                                    const uint64_t pv = byte_mem::Client::UntagUserPtr(de.value);
-                                    if (!byte_mem::Client::IsLikelyUserPtr(pv)) continue;
-                                    uint64_t bc = 0;
-                                    cli.Read<uint64_t>(pv + co.pv_base_char, bc);
-                                    bc = byte_mem::Client::UntagUserPtr(bc);
-                                    if ((eff_local_pid > 0 && de.key == eff_local_pid) || (ws.local_char != 0 && bc == ws.local_char)) {
-                                        local_pv = pv;
-                                        cli.Read<uint64_t>(pv + co.pv_model_mecanim, local_model);
-                                        local_model = byte_mem::Client::UntagUserPtr(local_model);
-                                        break;
+                                if (need_full_scan) {
+                                    uint64_t local_pv = 0, local_model = 0;
+                                    for (const auto& de : entries) {
+                                        if (de.hash_code < 0) continue;
+                                        const uint64_t pv = byte_mem::Client::UntagUserPtr(de.value);
+                                        if (!byte_mem::Client::IsLikelyUserPtr(pv)) continue;
+                                        uint64_t bc = 0;
+                                        cli.Read<uint64_t>(pv + co.pv_base_char, bc);
+                                        bc = byte_mem::Client::UntagUserPtr(bc);
+                                        if ((eff_local_pid > 0 && de.key == eff_local_pid) || (ws.local_char != 0 && bc == ws.local_char)) {
+                                            local_pv = pv;
+                                            cli.Read<uint64_t>(pv + co.pv_model_mecanim, local_model);
+                                            local_model = byte_mem::Client::UntagUserPtr(local_model);
+                                            break;
+                                        }
+                                    }
+                                    if (ws.local_char != 0) {
+                                        read_pinfo_subs(ws.local_char, local_pinfo, local_samp.pinfo_a8, local_samp.sub0, local_samp.sub1, local_samp.sub2, local_acc);
+                                        local_samp.pinfo = local_pinfo;
+                                        local_samp.base_char = ws.local_char;
+                                        local_samp.player_view = local_pv;
+                                        if (!byte_mem::Client::IsLikelyUserPtr(local_model)) {
+                                            cli.Read<uint64_t>(ws.local_char + co.char_model_mecanim, local_model);
+                                            local_model = byte_mem::Client::UntagUserPtr(local_model);
+                                        }
+                                        local_samp.model = byte_mem::Client::IsLikelyUserPtr(local_model) ? local_model : 0;
+                                        local_samp.pos = ws.has_local_pos ? ws.local_pos : ws.cam_pos;
+                                        local_samp.has_pos = ws.has_local_pos || ws.has_cam_pos;
+                                        if (dump_req) {
+                                            local_samp.team_wrap = rt_chain.FollowTeamGetter(cli, local_pinfo);
+                                            local_samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, local_samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
+                                            float lhp = 100.0f; bool lalive = true;
+                                            ReadCopsCharStateHpAlive(cli, rt_chain, ws.local_char, eff_local_pid, lhp, lalive, &local_samp.cstate);
+                                        }
                                     }
                                 }
-                                if (ws.local_char != 0) {
-                                    read_pinfo_subs(ws.local_char, local_pinfo, local_samp.pinfo_a8, local_samp.sub0, local_samp.sub1, local_samp.sub2, local_acc);
-                                    local_samp.pinfo = local_pinfo;
-                                    local_samp.base_char = ws.local_char;
-                                    local_samp.player_view = local_pv;
-                                    if (!byte_mem::Client::IsLikelyUserPtr(local_model)) {
-                                        cli.Read<uint64_t>(ws.local_char + co.char_model_mecanim, local_model);
-                                        local_model = byte_mem::Client::UntagUserPtr(local_model);
-                                    }
-                                    local_samp.model = byte_mem::Client::IsLikelyUserPtr(local_model) ? local_model : 0;
-                                    local_samp.pos = ws.has_local_pos ? ws.local_pos : ws.cam_pos;
-                                    local_samp.has_pos = ws.has_local_pos || ws.has_cam_pos;
-                                    if (dump_req) {
-                                        local_samp.team_wrap = rt_chain.FollowTeamGetter(cli, local_pinfo);
-                                        local_samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, local_samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
-                                        float lhp = 100.0f; bool lalive = true;
-                                        ReadCopsCharStateHpAlive(cli, rt_chain, ws.local_char, eff_local_pid, lhp, lalive, &local_samp.cstate);
-                                    }
-                                }
+
+                                const bool pv_flags_packed = (co.pv_inactive_8e == co.pv_inactive_8d + 1ULL &&
+                                                              co.pv_team_side_91 >= co.pv_inactive_8d &&
+                                                              (co.pv_team_side_91 - co.pv_inactive_8d) < 8ULL);
+                                const bool pv_ptrs_packed  = (co.pv_model_mecanim == co.pv_base_char + 8ULL);
+                                const bool bc_ids_packed   = (co.char_player_id == 0xB8ULL && co.char_team_slot == 0xBCULL);
 
                                 for (const auto& de : entries) {
                                     if (de.hash_code < 0) continue;
@@ -3750,30 +3841,65 @@ static void ReaderThreadMain() {
                                     if (eff_local_pid > 0 && de.key == eff_local_pid) continue;
 
                                     uint8_t in8d = 0, in8e = 0, team91 = 0;
-                                    cli.Read<uint8_t>(pv + co.pv_inactive_8d, in8d);
-                                    cli.Read<uint8_t>(pv + co.pv_inactive_8e, in8e);
-                                    cli.Read<uint8_t>(pv + co.pv_team_side_91, team91);
+                                    if (pv_flags_packed) {
+                                        uint8_t fb[8]{};
+                                        if (cli.ReadRaw(pv + co.pv_inactive_8d, fb, sizeof(fb))) {
+                                            in8d = fb[0];
+                                            in8e = fb[1];
+                                            team91 = fb[co.pv_team_side_91 - co.pv_inactive_8d];
+                                        }
+                                    } else {
+                                        cli.Read<uint8_t>(pv + co.pv_inactive_8d, in8d);
+                                        cli.Read<uint8_t>(pv + co.pv_inactive_8e, in8e);
+                                        cli.Read<uint8_t>(pv + co.pv_team_side_91, team91);
+                                    }
                                     if (in8d != 0 || in8e != 0) { ++ws.drop_inactive; continue; }
 
                                     uint64_t bc = 0, model = 0;
-                                    cli.Read<uint64_t>(pv + co.pv_base_char, bc);
-                                    cli.Read<uint64_t>(pv + co.pv_model_mecanim, model);
-                                    bc = byte_mem::Client::UntagUserPtr(bc);
-                                    model = byte_mem::Client::UntagUserPtr(model);
+                                    if (pv_ptrs_packed) {
+                                        uint64_t pair[2]{};
+                                        if (cli.ReadRaw(pv + co.pv_base_char, pair, sizeof(pair))) {
+                                            bc    = byte_mem::Client::UntagUserPtr(pair[0]);
+                                            model = byte_mem::Client::UntagUserPtr(pair[1]);
+                                        }
+                                    } else {
+                                        cli.Read<uint64_t>(pv + co.pv_base_char, bc);
+                                        cli.Read<uint64_t>(pv + co.pv_model_mecanim, model);
+                                        bc = byte_mem::Client::UntagUserPtr(bc);
+                                        model = byte_mem::Client::UntagUserPtr(model);
+                                    }
                                     if (!byte_mem::Client::IsLikelyUserPtr(bc)) { ++ws.drop_inactive; continue; }
                                     if (ws.local_char != 0 && bc == ws.local_char) continue;
 
-                                    if (ws.enemy_char_cls == 0) {
+                                    if (cached_enemy_cls == 0) {
                                         uint64_t ecls = 0;
-                                        if (cli.Read<uint64_t>(bc, ecls))
-                                            ws.enemy_char_cls = byte_mem::Client::UntagUserPtr(ecls);
+                                        if (cli.Read<uint64_t>(bc, ecls)) {
+                                            cached_enemy_cls = byte_mem::Client::UntagUserPtr(ecls);
+                                            ws.enemy_char_cls = cached_enemy_cls;
+                                        }
                                     }
 
-                                    int32_t pid = de.key, team = -1, fac = -1;
-                                    cli.Read<int32_t>(bc + co.char_player_id, pid);
-                                    if (cli.Read<int32_t>(bc + 0xC8ULL, fac) && fac > 0) team = fac;
-                                    else cli.Read<int32_t>(bc + co.char_team_slot, team);
+                                    int32_t pid = de.key, team = -1;
+                                    if (bc_ids_packed) {
+                                        int32_t ib[5]{}; // +B8 pid, +BC slot, +C0, +C4, +C8 faction
+                                        if (cli.ReadRaw(bc + 0xB8ULL, ib, sizeof(ib))) {
+                                            pid = ib[0];
+                                            team = (ib[4] > 0) ? ib[4] : ib[1];
+                                        }
+                                    } else {
+                                        int32_t fac = -1;
+                                        cli.Read<int32_t>(bc + co.char_player_id, pid);
+                                        if (cli.Read<int32_t>(bc + 0xC8ULL, fac) && fac > 0) team = fac;
+                                        else cli.Read<int32_t>(bc + co.char_team_slot, team);
+                                    }
                                     if (eff_local_pid > 0 && pid == eff_local_pid) continue;
+
+                                    // Fast-path teammate rejection: 0 wasted pinfo/transform/rig syscalls!
+                                    if (fast_team_ready && !dump_req && team > 0) {
+                                        bool same_t = (team == cached_local_team);
+                                        if (cfg.esp_invert_team) same_t = !same_t;
+                                        if (same_t && !cfg.esp_ffa_all) { ++ws.drop_team; continue; }
+                                    }
 
                                     float char_hp = 100.0f;
                                     uint64_t cstate = 0;
@@ -3787,29 +3913,34 @@ static void ReaderThreadMain() {
                                     acr.pv = pv; acr.bc = bc; acr.model = model;
                                     acr.samp.pid = pid; acr.samp.cstate = cstate;
                                     acr.team_slot = team; acr.team91 = team91; acr.hp = char_hp;
-                                    read_pinfo_subs(bc, acr.pinfo, acr.samp.pinfo_a8, acr.samp.sub0, acr.samp.sub1, acr.samp.sub2, acr.account_id);
+
+                                    // Only read PlayerInfo sub-objects if nickname isn't cached yet or full scan/diag needed!
+                                    auto it_vt = vel_map.find(bc);
+                                    const bool has_nick_cache = (it_vt != vel_map.end() &&
+                                                                 it_vt->second.cached_pid == pid &&
+                                                                 !it_vt->second.cached_nick.empty());
+                                    if (need_full_scan || !has_nick_cache) {
+                                        read_pinfo_subs(bc, acr.pinfo, acr.samp.pinfo_a8, acr.samp.sub0, acr.samp.sub1, acr.samp.sub2, acr.account_id);
+                                    }
                                     acr.samp.pinfo = acr.pinfo;
                                     acr.samp.base_char = bc;
                                     acr.samp.player_view = pv;
                                     acr.samp.model = byte_mem::Client::IsLikelyUserPtr(model) ? model : 0;
-                                    if (read_quick_pos(pv, bc, acr.samp.pos)) {
-                                        acr.samp.has_pos = true;
-                                        if (local_samp.has_pos) acr.samp.dist_to_local = Vec3Dist(local_samp.pos, acr.samp.pos);
+                                    if (need_full_scan) {
+                                        if (read_quick_pos(pv, bc, acr.samp.pos)) {
+                                            acr.samp.has_pos = true;
+                                            if (local_samp.has_pos) acr.samp.dist_to_local = Vec3Dist(local_samp.pos, acr.samp.pos);
+                                        }
+                                        if (dump_req) {
+                                            acr.samp.team_wrap = rt_chain.FollowTeamGetter(cli, acr.pinfo);
+                                            acr.samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, acr.samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
+                                        }
+                                        det_others.push_back(acr.samp);
                                     }
-                                    if (dump_req) {
-                                        acr.samp.team_wrap = rt_chain.FollowTeamGetter(cli, acr.pinfo);
-                                        acr.samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, acr.samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
-                                    }
-
-                                    det_others.push_back(acr.samp);
                                     raw_chars.push_back(acr);
                                 }
 
-                                // Tier-0 Deterministic Team ID: verified BaseCharacter + co.char_team_slot (+0xBC, e.g. 0x4610 vs 0x4611)
-                                if (ws.master_inst != 0 && ws.master_inst != cached_team_master) {
-                                    cached_team_master = ws.master_inst;
-                                    cached_local_team = -1;
-                                }
+                                // Tier-0 Deterministic Team ID (+0xC8 skin-invariant) with TeamAutoDetector fallback
                                 const bool is_true_local = ws.local_from_lvm &&
                                     (ws.enemy_char_cls == 0 || ws.local_char_cls != ws.enemy_char_cls);
                                 if (ws.local_team > 0 && (is_true_local || cached_local_team <= 0)) {
@@ -3824,7 +3955,6 @@ static void ReaderThreadMain() {
                                     ws.team_det_kind      = 0;
                                     ws.team_det_local_val = static_cast<int64_t>(cached_local_team);
                                 } else {
-                                    // Fallback only if +0xBC is zero/unpopulated
                                     team_det.Update(cli, rt_chain, ws.master_inst, ws.local_char, local_samp, det_others);
                                     ws.team_det_locked    = team_det.IsLocked();
                                     ws.team_det_src       = team_det.locked_src;
@@ -3860,7 +3990,8 @@ static void ReaderThreadMain() {
                                     else if (raw_chars.size() >= 2) ws.diag_sub_ent1 = dump_subs(raw_chars[1].samp);
                                 }
 
-                                // Second pass: build enemy snapshots
+                                // Second pass: fast enemy snapshot builder (cached nick + cached Hips rig + 2-tr pos!)
+                                const bool bc_trs_packed = (co.char_tr_d8 == co.char_tr_d0 + 8ULL);
                                 ws.enemies.reserve(raw_chars.size());
                                 for (const auto& rc : raw_chars) {
                                     const uint64_t pv = rc.pv, bc = rc.bc, model = rc.model;
@@ -3877,52 +4008,48 @@ static void ReaderThreadMain() {
                                         if (same_team && !cfg.esp_ffa_all) { ++ws.drop_team; continue; }
                                     }
 
-                                    std::vector<byte_mem::Vec3> pts;
-                                    pts.reserve(8);
-                                    uint64_t rig_trs[24]{};
-                                    int rig_tr_cnt = 0;
-                                    auto push_rig_tr = [&](uint64_t tr) {
-                                        tr = byte_mem::Client::UntagUserPtr(tr);
-                                        if (!byte_mem::Client::IsLikelyUserPtr(tr) || rig_tr_cnt >= 24) return;
-                                        for (int k = 0; k < rig_tr_cnt; ++k) if (rig_trs[k] == tr) return;
-                                        rig_trs[rig_tr_cnt++] = tr;
-                                    };
-                                    auto try_tr = [&](uint64_t holder, uint64_t off) {
-                                        uint64_t tr = 0; byte_mem::Vec3 p{};
-                                        if (cli.Read<uint64_t>(holder + off, tr)) {
-                                            push_rig_tr(tr);
-                                            if (ReadUnity6000TransformPos(cli, tr, co, p))
-                                                pts.push_back(p);
+                                    // Fast base position: read ONLY char_tr_d0 (feet) + char_tr_d8 (eye), fallback only if <2 pts
+                                    byte_mem::Vec3 pts[4]{};
+                                    int pts_n = 0;
+                                    uint64_t tr_d0 = 0, tr_d8 = 0;
+                                    if (bc_trs_packed) {
+                                        uint64_t pair[2]{};
+                                        if (cli.ReadRaw(bc + co.char_tr_d0, pair, sizeof(pair))) {
+                                            tr_d0 = byte_mem::Client::UntagUserPtr(pair[0]);
+                                            tr_d8 = byte_mem::Client::UntagUserPtr(pair[1]);
                                         }
-                                    };
-                                    if (byte_mem::Client::IsLikelyUserPtr(model)) {
-                                        try_tr(model, co.model_tr_a);
-                                        try_tr(model, co.model_tr_b);
-                                        uint64_t mptrs[28]{};
-                                        if (cli.ReadRaw(model + 0x20ULL, mptrs, sizeof(mptrs))) {
-                                            for (int mi = 0; mi < 28 && rig_tr_cnt < 20; ++mi) push_rig_tr(mptrs[mi]);
-                                        }
+                                    } else {
+                                        cli.Read<uint64_t>(bc + co.char_tr_d0, tr_d0);
+                                        cli.Read<uint64_t>(bc + co.char_tr_d8, tr_d8);
+                                        tr_d0 = byte_mem::Client::UntagUserPtr(tr_d0);
+                                        tr_d8 = byte_mem::Client::UntagUserPtr(tr_d8);
                                     }
-                                    try_tr(pv, co.pv_tr0);
-                                    try_tr(pv, co.pv_tr1);
-                                    try_tr(pv, co.pv_tr2);
-                                    try_tr(pv, co.pv_tr3);
-                                    try_tr(bc, co.char_tr_d0);
-                                    try_tr(bc, co.char_tr_d8);
-                                    try_tr(bc, co.char_tr_e0);
-                                    if (pts.empty()) {
+                                    auto try_pos_tr = [&](uint64_t tr) {
+                                        byte_mem::Vec3 p{};
+                                        if (pts_n < 4 && ReadUnity6000TransformPos(cli, tr, co, p)) pts[pts_n++] = p;
+                                    };
+                                    try_pos_tr(tr_d0);
+                                    if (tr_d8 != tr_d0) try_pos_tr(tr_d8);
+                                    if (pts_n < 2) {
+                                        uint64_t fb_tr = 0;
+                                        if (cli.Read<uint64_t>(pv + co.pv_tr0, fb_tr)) try_pos_tr(fb_tr);
+                                        if (pts_n < 2 && byte_mem::Client::IsLikelyUserPtr(model) &&
+                                            cli.Read<uint64_t>(model + co.model_tr_a, fb_tr)) try_pos_tr(fb_tr);
+                                        if (pts_n < 2 && cli.Read<uint64_t>(bc + co.char_tr_e0, fb_tr)) try_pos_tr(fb_tr);
+                                    }
+                                    if (pts_n == 0) {
                                         byte_mem::Vec3 vp{};
                                         if (cli.ReadRaw(bc + co.char_pos_f0, &vp, sizeof(vp)) && IsPlausibleWorldCoord(vp))
-                                            pts.push_back(vp);
+                                            pts[pts_n++] = vp;
                                         else if (cli.ReadRaw(pv + co.pv_pos_a, &vp, sizeof(vp)) && IsPlausibleWorldCoord(vp))
-                                            pts.push_back(vp);
+                                            pts[pts_n++] = vp;
                                         else if (cli.ReadRaw(pv + co.pv_pos_b, &vp, sizeof(vp)) && IsPlausibleWorldCoord(vp))
-                                            pts.push_back(vp);
+                                            pts[pts_n++] = vp;
                                     }
-                                    if (pts.empty()) { ++ws.drop_pos; continue; }
+                                    if (pts_n == 0) { ++ws.drop_pos; continue; }
 
                                     byte_mem::Vec3 root_p = pts[0], eye_p = pts[0];
-                                    for (size_t k = 1; k < pts.size(); ++k) {
+                                    for (int k = 1; k < pts_n; ++k) {
                                         if (Vec3Dist(pts[k], pts[0]) > 3.5f) continue;
                                         if (pts[k].y < root_p.y) root_p = pts[k];
                                         if (pts[k].y > eye_p.y)  eye_p  = pts[k];
@@ -3937,6 +4064,17 @@ static void ReaderThreadMain() {
                                     const bool has_ref = IsPlausibleWorldCoord(ref_eye);
                                     const float dist_m = has_ref ? Vec3Dist(ref_eye, head_p) : 10.0f;
                                     if (has_ref && (dist_m > cfg.max_dist || dist_m < 0.4f)) { ++ws.drop_dist; continue; }
+
+                                    // Per-entity VelTrack + Nickname + Rig Transform cache
+                                    auto& vt = vel_map[bc];
+                                    if (vt.cached_pid != rc.samp.pid) {
+                                        vt.cached_pid = rc.samp.pid;
+                                        vt.cached_nick.clear();
+                                    }
+                                    if (vt.cached_model != model) {
+                                        vt.cached_model = model;
+                                        vt.cached_rig_tr = 0;
+                                    }
 
                                     EnemySnap e{};
                                     e.pawn = bc;
@@ -3954,18 +4092,23 @@ static void ReaderThreadMain() {
                                     e.root = root_p;
                                     e.eye_h = eye_h;
                                     e.dist = dist_m;
-                                    std::string real_name;
-                                    if (ReadPlayerInfoNameDeep(cli, rc.pinfo, rc.samp.pinfo_a8, rc.samp.sub0, rc.samp.sub1, rc.samp.sub2, real_name)) {
-                                        e.nick = same_team ? ("[ALLY] " + real_name) : real_name;
+
+                                    if (vt.cached_nick.empty()) {
+                                        std::string real_name;
+                                        if (ReadPlayerInfoNameDeep(cli, rc.pinfo, rc.samp.pinfo_a8, rc.samp.sub0, rc.samp.sub1, rc.samp.sub2, real_name)) {
+                                            vt.cached_nick = std::move(real_name);
+                                        }
+                                    }
+                                    if (!vt.cached_nick.empty()) {
+                                        e.nick = same_team ? ("[ALLY] " + vt.cached_nick) : vt.cached_nick;
                                     } else {
                                         char nbuf[32];
                                         std::snprintf(nbuf, sizeof(nbuf), same_team ? "ALLY #%d" : "OP #%d", rc.samp.pid);
                                         e.nick = nbuf;
                                     }
 
-                                    // EMA velocity + smooth locomotion stride phase (used for 120Hz extrapolation & occluded Animator fallback)
-                                    auto& vt = vel_map[bc];
-                                    float step_dt = 0.010f;
+                                    // EMA velocity + smooth locomotion stride phase (computed from root_p for transition stability)
+                                    float step_dt = 0.008f;
                                     if (vt.last_seen != 0 && vt.tp.time_since_epoch().count() > 0) {
                                         const float dt = std::chrono::duration<float>(loop_start - vt.tp).count();
                                         if (dt > 0.002f && dt < 0.25f) {
@@ -3998,18 +4141,61 @@ static void ReaderThreadMain() {
                                     e.stride_phase = vt.stride_phase;
                                     e.stride_amp   = vt.stride_amp;
 
-                                    // Unity 6000 Canonical 5-Chain 14-bone live rig read + Animator culling detection
-                                    if ((cfg.esp_skeleton || cfg.aim_lock_enabled || dump_req) && dist_m <= 140.0f && rig_tr_cnt > 0) {
-                                        byte_mem::Vec3 live_head{};
+                                    // Unity 6000 Canonical 5-Chain 14-bone live rig read (cached Hips Transform* fast-path!)
+                                    if ((cfg.esp_skeleton || cfg.aim_lock_enabled || dump_req) && dist_m <= 140.0f) {
+                                        byte_mem::Vec3 live_head{}, live_root = root_p;
                                         bool has_lh = false, has_lf = false;
                                         float live_feet_y = root_p.y;
                                         int rig_bones = 0, my_idx = -1, sub_cnt = 0;
                                         RigPoseSummary pose{};
-                                        std::string* rdiag = (dump_req && ws.diag_rig_tree.empty()) ? &ws.diag_rig_tree : nullptr;
-                                        if (ReadLiveUnity6000RigSkeleton(cli, rig_trs, rig_tr_cnt, co, root_p,
-                                                                         e.skel, e.skel_cnt, live_head, has_lh,
-                                                                         live_feet_y, has_lf,
-                                                                         rig_bones, my_idx, sub_cnt, &pose, rdiag)) {
+                                        uint64_t win_tr = 0;
+                                        const bool want_rdiag = ((dump_req || last_combat_rig_tree.empty()) && ws.diag_rig_tree.empty());
+                                        std::string* rdiag = want_rdiag ? &ws.diag_rig_tree : nullptr;
+
+                                        bool rig_ok = false;
+                                        // 1) Fast path: cached winning Hips Transform* (1 candidate -> ~4 syscalls total!)
+                                        if (vt.cached_rig_tr != 0) {
+                                            rig_ok = ReadLiveUnity6000RigSkeleton(cli, &vt.cached_rig_tr, 1, co, root_p,
+                                                                                  e.skel, e.skel_cnt, live_head, has_lh,
+                                                                                  live_feet_y, has_lf,
+                                                                                  rig_bones, my_idx, sub_cnt, &pose, rdiag,
+                                                                                  &live_root, &win_tr);
+                                        }
+                                        // 2) Slow path: full candidate discovery ONLY on first frame or cache invalidation
+                                        if (!rig_ok) {
+                                            vt.cached_rig_tr = 0;
+                                            uint64_t rig_trs[24]{};
+                                            int rig_tr_cnt = 0;
+                                            auto push_rig_tr = [&](uint64_t tr) {
+                                                tr = byte_mem::Client::UntagUserPtr(tr);
+                                                if (!byte_mem::Client::IsLikelyUserPtr(tr) || rig_tr_cnt >= 24) return;
+                                                for (int k = 0; k < rig_tr_cnt; ++k) if (rig_trs[k] == tr) return;
+                                                rig_trs[rig_tr_cnt++] = tr;
+                                            };
+                                            if (byte_mem::Client::IsLikelyUserPtr(model)) {
+                                                uint64_t mptrs[28]{};
+                                                if (cli.ReadRaw(model + 0x20ULL, mptrs, sizeof(mptrs))) {
+                                                    for (int mi = 0; mi < 28 && rig_tr_cnt < 20; ++mi) push_rig_tr(mptrs[mi]);
+                                                }
+                                            }
+                                            uint64_t pv_trs[4]{};
+                                            if (cli.ReadRaw(pv + co.pv_tr0, pv_trs, sizeof(pv_trs))) {
+                                                for (int pi = 0; pi < 4; ++pi) push_rig_tr(pv_trs[pi]);
+                                            }
+                                            push_rig_tr(tr_d0);
+                                            push_rig_tr(tr_d8);
+
+                                            if (rig_tr_cnt > 0) {
+                                                rig_ok = ReadLiveUnity6000RigSkeleton(cli, rig_trs, rig_tr_cnt, co, root_p,
+                                                                                      e.skel, e.skel_cnt, live_head, has_lh,
+                                                                                      live_feet_y, has_lf,
+                                                                                      rig_bones, my_idx, sub_cnt, &pose, rdiag,
+                                                                                      &live_root, &win_tr);
+                                                if (rig_ok && win_tr != 0) vt.cached_rig_tr = win_tr;
+                                            }
+                                        }
+
+                                        if (rig_ok) {
                                             e.has_real_rig = true;
                                             e.rig_bone_cnt = rig_bones;
                                             if (pose.has_facing) {
@@ -4040,14 +4226,18 @@ static void ReaderThreadMain() {
                                                 e.rig_animating = false;
                                             }
 
-                                            // Only let live_head overwrite eye_h when Unity Animator is actually active (never overwrite with culled A-pose!)
-                                            if (has_lf && std::fabs(live_feet_y - root_p.y) <= 0.45f) {
+                                            // Zero-tear atomic lock: align BOTH head and root to the exact same mats[] read when animating!
+                                            if (e.rig_animating) {
+                                                if (has_lf && std::fabs(live_feet_y - root_p.y) <= 0.65f) {
+                                                    e.root = live_root;
+                                                }
+                                                if (has_lh) {
+                                                    e.head = live_head;
+                                                    e.box_top = byte_mem::Vec3{ live_head.x, live_head.y + 0.15f, live_head.z };
+                                                    e.eye_h = std::clamp(live_head.y - e.root.y, 0.70f, 1.85f);
+                                                }
+                                            } else if (has_lf && std::fabs(live_feet_y - root_p.y) <= 0.45f) {
                                                 e.root.y = live_feet_y;
-                                            }
-                                            if (has_lh && e.rig_animating) {
-                                                e.head = live_head;
-                                                e.box_top = byte_mem::Vec3{ live_head.x, live_head.y + 0.15f, live_head.z };
-                                                e.eye_h = std::clamp(live_head.y - e.root.y, 0.70f, 1.85f);
                                             }
                                         }
                                         e.rig_my_idx = my_idx;
@@ -4140,13 +4330,26 @@ static void ReaderThreadMain() {
         ws.status = ws.has_vp ? (ws.enemies.empty() ? "In-Game (0 targets)" : "Active (Live VP)")
                               : (ws.master_inst ? "Lobby / Menu" : "Waiting for Match...");
 
+        const auto pub_tp = std::chrono::steady_clock::now();
+        ws.snap_tp = pub_tp;
+        ws.reader_ms = std::chrono::duration<float, std::milli>(pub_tp - loop_start).count();
+
+        if (!ws.enemies.empty()) {
+            if (!ws.diag_rig_tree.empty()) last_combat_rig_tree = ws.diag_rig_tree;
+            last_combat_ws = ws;
+            if (last_combat_ws.diag_rig_tree.empty() && !last_combat_rig_tree.empty()) {
+                last_combat_ws.diag_rig_tree = last_combat_rig_tree;
+            }
+        }
+
         if (dump_req) {
-            DumpCopsLiveProbe(ws);
+            const WorldSnapshot* fb_ws = (ws.enemies.empty() && !last_combat_ws.enemies.empty()) ? &last_combat_ws : nullptr;
+            DumpCopsLiveProbe(ws, fb_ws);
         }
 
         { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(ws); }
 
-        const int64_t target_us = (cfg.aim_lock_enabled || cfg.recoil_enabled) ? 6000 : 9000;
+        const int64_t target_us = (cfg.aim_lock_enabled || cfg.recoil_enabled) ? 5000 : 6000;
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - loop_start).count();
         if (elapsed_us < target_us) {
@@ -5251,7 +5454,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.7", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.8", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
@@ -5298,8 +5501,8 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                               ws.ini_ver.empty() ? "Stage9" : ws.ini_ver.c_str());
                 DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, ws.ini_loaded ? IM_COL32(48, 200, 118, 255) : muted, buf);
                 ImGui::Dummy(ImVec2(1, 19.0f * S));
-                std::snprintf(buf, sizeof(buf), "VP:src%d | Enemies:%zu (dict=%d t=%d)",
-                              ws.vp_source, ws.enemies.size(), ws.raw_dict_cnt, ws.drop_team);
+                std::snprintf(buf, sizeof(buf), "VP:src%d | Tick:%.1fms | Enemies:%zu (t=%d)",
+                              ws.vp_source, ws.reader_ms, ws.enemies.size(), ws.drop_team);
                 DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, muted, buf); ImGui::Dummy(ImVec2(1, 26.0f * S));
 
                 if (DrawPillBtn(ld, "##p_combat", "Quick Preset: Combat ESP", lw, 44.0f * S, S,
@@ -5756,7 +5959,7 @@ static void RenderThreadMain() {
 
         // 120Hz Micro-Extrapolation (updates head, box_top, and root in lockstep!)
         if (cfg.esp_enabled && !ws.enemies.empty() && ws.snap_tp.time_since_epoch().count() > 0) {
-            const float render_dt = std::clamp(std::chrono::duration<float>(now_tp - ws.snap_tp).count(), 0.0f, 0.040f);
+            const float render_dt = std::clamp(std::chrono::duration<float>(now_tp - ws.snap_tp).count(), 0.0f, 0.018f);
             if (render_dt > 0.001f) {
                 for (auto& e : ws.enemies) {
                     const float spd2 = e.vel.x * e.vel.x + e.vel.y * e.vel.y + e.vel.z * e.vel.z;
