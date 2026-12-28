@@ -1515,9 +1515,9 @@ static bool IsInternalAssetToken(const std::string& raw) {
 }
 
 static bool ReadPlayerInfoNameDeep(const byte_mem::Client& cli, uint64_t pinfo,
-                                   uint64_t sub0, uint64_t sub1, uint64_t sub2,
+                                   uint64_t pinfo_a8, uint64_t sub0, uint64_t sub1, uint64_t sub2,
                                    std::string& out_name) {
-    const uint64_t objs[4] = { pinfo, sub0, sub1, sub2 };
+    const uint64_t objs[5] = { pinfo_a8, pinfo, sub0, sub1, sub2 };
     for (uint64_t obj : objs) {
         if (!byte_mem::Client::IsLikelyUserPtr(obj)) continue;
         std::string cand;
@@ -1931,15 +1931,18 @@ static bool ReadCopsCharStateHpAlive(const byte_mem::Client& cli, const CopsRunt
 //   - Requires 30 consecutive frames (~300ms) with ZERO per-player flips before locking!
 //   - Permanently blacklists any field that flips mid-life or drops too many players!
 struct TeamAutoDetector {
-    static constexpr size_t kMaxBufBytes = 0xE0;
+    static constexpr size_t kMaxBufBytes = 0x150;
     uint64_t match_master = 0;
     int32_t cached_local_pid = -1;
     uint64_t last_local_char = 0;
 
-    int locked_src = 0; // 1=Sub0, 2=Sub1, 3=Sub2, 4=CharState, 5=DelTarget(twp+0x20), 6=PlayerInfo, 7=ExactDelegate
+    // Sources: 1=Sub0, 2=Sub1, 3=Sub2, 6=PlayerInfo, 8=PInfo+0xA8, 9=BaseChar, 10=PlayerView, 11=ModelMecanim
+    // (CharState is NEVER scanned — confirmed dynamic gameplay bools!)
+    int locked_src = 0;
     int locked_off = -1;
     int locked_kind = 0; // 0=int32, 1=byte, 2=obscured_xor, 3=ptr64
     int64_t locked_local_val = -1;
+    bool locked_by_spawn = false;
 
     int cand_src = 0;
     int cand_off = -1;
@@ -1956,8 +1959,15 @@ struct TeamAutoDetector {
         uint64_t sub2 = 0;
         uint64_t cstate = 0;
         uint64_t team_wrap = 0;
-        uint64_t tw_target = 0; // *( *(tw + 0x10) + 0x20 ) — Delegate::m_target
+        uint64_t tw_target = 0;
         uint64_t pinfo = 0;
+        uint64_t pinfo_a8 = 0;
+        uint64_t base_char = 0;
+        uint64_t player_view = 0;
+        uint64_t model = 0;
+        byte_mem::Vec3 pos{};
+        bool has_pos = false;
+        float dist_to_local = -1.0f;
     };
 
     static uint32_t MakeKey(int src, int off, int kind) {
@@ -1965,23 +1975,39 @@ struct TeamAutoDetector {
     }
 
     static uint64_t PickObj(const SampleObj& s, int src) {
-        if (src == 1) return s.sub0;
-        if (src == 2) return s.sub1;
-        if (src == 3) return s.sub2;
-        if (src == 4) return s.cstate;
-        if (src == 5) return s.tw_target;
-        if (src == 6) return s.pinfo;
+        if (src == 1)  return s.sub0;
+        if (src == 2)  return s.sub1;
+        if (src == 3)  return s.sub2;
+        if (src == 6)  return s.pinfo;
+        if (src == 8)  return s.pinfo_a8;
+        if (src == 9)  return s.base_char;
+        if (src == 10) return s.player_view;
+        if (src == 11) return s.model;
         return 0;
     }
 
-    // Strict per-object byte bounds — NEVER over-read into adjacent GC heap objects!
+    // Strict per-object byte bounds — never over-read past object size
     static int SafeScanLimit(int src) {
-        if (src == 5) return 0x48; // Delegate m_target closure
-        if (src == 3) return 0x70; // Sub2 (verified +0x30 / +0x60)
+        if (src == 8)  return 0x120; // *(pinfo + 0xA8) — confirmed >= 0x108 bytes by tpFn
+        if (src == 6)  return 0x110; // PlayerInfo — confirmed >= 0xB0 bytes
+        if (src == 9)  return 0x148; // BaseCharacter — confirmed >= 0x170 bytes
+        if (src == 10) return 0xA8;  // PlayerView — confirmed >= 0xD0 bytes
+        if (src == 11) return 0x90;  // CharacterModelMecanim
+        if (src == 3)  return 0x70;  // Sub2
         if (src == 1 || src == 2) return 0x60;
-        if (src == 6) return 0x60; // PlayerInfo (+0x60.. is zero)
-        if (src == 4) return 0xD8; // CharState
         return 0x40;
+    }
+
+    static bool IsOffsetExcluded(int src, int off) {
+        if (src == 6 && off >= 0x30 && off < 0x48) return true; // accountId / per-player token
+        if (src == 9) {
+            if (off >= 0xD0 && off < 0x108) return true; // transforms / live world pos / active bool
+            if (off >= 0xB4 && off < 0xBC)  return true; // player_id (+0xB8)
+        }
+        if (src == 10) {
+            if (off >= 0x68 && off < 0x90)  return true; // live pos A/B & inactive_8d/8e
+        }
+        return false;
     }
 
     void Reset() {
@@ -1989,6 +2015,7 @@ struct TeamAutoDetector {
         cached_local_pid = -1;
         last_local_char = 0;
         locked_src = 0; locked_off = -1; locked_kind = 0; locked_local_val = -1;
+        locked_by_spawn = false;
         cand_src = 0; cand_off = -1; cand_kind = 0; cand_local_val = -1;
         confirm_hits = 0;
         cand_pid_vals.clear();
@@ -1996,8 +2023,9 @@ struct TeamAutoDetector {
     }
 
     void InvalidateAndBlacklistLocked() {
-        if (IsLocked() && locked_src != 7) blacklist[MakeKey(locked_src, locked_off, locked_kind)] = true;
+        if (IsLocked()) blacklist[MakeKey(locked_src, locked_off, locked_kind)] = true;
         locked_src = 0; locked_off = -1; locked_kind = 0; locked_local_val = -1;
+        locked_by_spawn = false;
         confirm_hits = 0; cand_src = 0;
         cand_pid_vals.clear();
     }
@@ -2069,18 +2097,11 @@ struct TeamAutoDetector {
         return false;
     }
 
-    bool IsLocked() const { return locked_src > 0 && locked_off >= 0 && locked_local_val >= 0; }
+    bool IsLocked() const { return locked_src > 0 && locked_off >= 0x10 && locked_local_val >= 0; }
 
-    bool ReadEntityTeam(const byte_mem::Client& cli, const CopsRuntimeIl2CppChain& rt, const SampleObj& s,
+    bool ReadEntityTeam(const byte_mem::Client& cli, const CopsRuntimeIl2CppChain&, const SampleObj& s,
                         int64_t& out_team, bool& out_same_team) const {
         if (!IsLocked()) return false;
-        if (locked_src == 7) {
-            int64_t v = -1;
-            if (!rt.ReadExactTeamFromDelegate(cli, s.tw_target, v)) return false;
-            out_team = v;
-            out_same_team = (v == locked_local_val);
-            return true;
-        }
         const uint64_t obj = PickObj(s, locked_src);
         int64_t v = -1;
         if (!ReadValLive(cli, obj, locked_off, locked_kind, v)) return false;
@@ -2089,7 +2110,42 @@ struct TeamAutoDetector {
         return true;
     }
 
-    void Update(const byte_mem::Client& cli, const CopsRuntimeIl2CppChain& rt,
+    // Detect clean round-start spawn separation: >=2 near allies (<=18m) & >=2 far enemies (>=32m, clustered <=24m)
+    static bool DetectSpawnSplit(const std::vector<SampleObj>& others,
+                                 std::vector<int>& out_labels) {
+        // out_labels[i]: 1 = near ally, -1 = far enemy, 0 = ambiguous
+        out_labels.assign(others.size(), 0);
+        int near_cnt = 0, far_cnt = 0;
+        byte_mem::Vec3 far_sum{0, 0, 0};
+        for (size_t i = 0; i < others.size(); ++i) {
+            if (!others[i].has_pos || others[i].dist_to_local < 0.0f) continue;
+            if (others[i].dist_to_local <= 18.0f) {
+                out_labels[i] = 1;
+                ++near_cnt;
+            } else if (others[i].dist_to_local >= 32.0f) {
+                out_labels[i] = -1;
+                far_sum.x += others[i].pos.x;
+                far_sum.y += others[i].pos.y;
+                far_sum.z += others[i].pos.z;
+                ++far_cnt;
+            }
+        }
+        if (near_cnt < 2 || far_cnt < 2) return false;
+        const byte_mem::Vec3 far_ctr{
+            far_sum.x / static_cast<float>(far_cnt),
+            far_sum.y / static_cast<float>(far_cnt),
+            far_sum.z / static_cast<float>(far_cnt)
+        };
+        int far_clustered = 0;
+        for (size_t i = 0; i < others.size(); ++i) {
+            if (out_labels[i] != -1) continue;
+            if (Vec3Dist(others[i].pos, far_ctr) <= 22.0f) ++far_clustered;
+            else out_labels[i] = 0;
+        }
+        return far_clustered >= 2;
+    }
+
+    void Update(const byte_mem::Client& cli, const CopsRuntimeIl2CppChain&,
                 uint64_t master_inst, uint64_t cur_local_char,
                 const SampleObj& local_s, const std::vector<SampleObj>& others) {
         if (master_inst != 0 && master_inst != match_master) {
@@ -2097,33 +2153,12 @@ struct TeamAutoDetector {
             match_master = master_inst;
         }
         if (local_s.pid > 0) cached_local_pid = local_s.pid;
-
-        // Tier-0: Exact Runtime-Decoded Team Delegate (zero heuristic scanning!)
-        {
-            int64_t lv = -1;
-            if (rt.ReadExactTeamFromDelegate(cli, local_s.tw_target, lv)) {
-                int same_c = 0, diff_c = 0;
-                for (const auto& o : others) {
-                    int64_t ov = -1;
-                    if (rt.ReadExactTeamFromDelegate(cli, o.tw_target, ov)) {
-                        if (ov == lv) ++same_c; else ++diff_c;
-                    }
-                }
-                if (diff_c >= 1 && (same_c + diff_c) >= 2) {
-                    locked_src = 7;
-                    locked_off = static_cast<int>(rt.del_val_off);
-                    locked_kind = (rt.del_val_size == 1) ? 1 : (rt.del_val_size == 8 ? 3 : 0);
-                    locked_local_val = lv;
-                    last_local_char = cur_local_char;
-                    return;
-                }
-            }
-        }
-
         if (others.size() < 3) return;
 
+        std::vector<int> spawn_lbl;
+        const bool has_spawn = DetectSpawnSplit(others, spawn_lbl);
+
         if (IsLocked()) {
-            if (locked_src == 7) return;
             const uint64_t lobj = PickObj(local_s, locked_src);
             int64_t lv = -1;
             if (cur_local_char != 0 && ReadValLive(cli, lobj, locked_off, locked_kind, lv)) {
@@ -2134,21 +2169,41 @@ struct TeamAutoDetector {
                 locked_local_val = lv;
                 last_local_char = cur_local_char;
             }
-            int same_c = 0, diff_c = 0;
-            for (const auto& o : others) {
-                int64_t ov = -1;
-                if (ReadValLive(cli, PickObj(o, locked_src), locked_off, locked_kind, ov)) {
-                    if (ov == locked_local_val) ++same_c; else ++diff_c;
+            // Cross-check locked field against clean spawn split!
+            if (has_spawn) {
+                int mismatches = 0, checked = 0;
+                for (size_t i = 0; i < others.size(); ++i) {
+                    if (spawn_lbl[i] == 0) continue;
+                    int64_t ov = -1;
+                    if (!ReadValLive(cli, PickObj(others[i], locked_src), locked_off, locked_kind, ov)) continue;
+                    ++checked;
+                    const bool want_same = (spawn_lbl[i] == 1);
+                    if ((ov == locked_local_val) != want_same) ++mismatches;
                 }
+                if (checked >= 4 && mismatches > 0) {
+                    InvalidateAndBlacklistLocked();
+                    // Fall through immediately to re-lock using the spawn split!
+                } else {
+                    if (checked >= 4) locked_by_spawn = true;
+                    return;
+                }
+            } else {
+                int same_c = 0, diff_c = 0;
+                for (const auto& o : others) {
+                    int64_t ov = -1;
+                    if (ReadValLive(cli, PickObj(o, locked_src), locked_off, locked_kind, ov)) {
+                        if (ov == locked_local_val) ++same_c; else ++diff_c;
+                    }
+                }
+                if ((same_c + diff_c) >= 5 && (diff_c == 0 || same_c == 0)) {
+                    InvalidateAndBlacklistLocked();
+                }
+                return;
             }
-            if ((same_c + diff_c) >= 4 && (diff_c == 0 || same_c == 0)) {
-                InvalidateAndBlacklistLocked();
-            }
-            return;
         }
 
-        // Tier-1 safe bounded scan: 5=DelTarget(twp+0x20), 3=Sub2(verified +0x60), 1..2=Sub0..1, 6=PlayerInfo, 4=CharState
-        static constexpr int kSrcOrder[6] = { 5, 3, 1, 2, 6, 4 };
+        // Priority scan of stable player/character metadata (NEVER CharState!)
+        static constexpr int kSrcOrder[8] = { 8, 6, 9, 10, 11, 3, 1, 2 };
         int best_src = 0, best_off = -1, best_kind = 0, best_score = -1;
         int64_t best_lv = -1;
 
@@ -2160,47 +2215,64 @@ struct TeamAutoDetector {
             uint8_t lbuf[kMaxBufBytes]{};
             if (!cli.ReadRaw(lobj, lbuf, static_cast<uint32_t>(lim))) continue;
 
-            struct OtherBuf { int32_t pid; std::array<uint8_t, kMaxBufBytes> buf; };
+            struct OtherBuf { int32_t pid; int sp_lbl; std::array<uint8_t, kMaxBufBytes> buf; };
             std::vector<OtherBuf> obufs;
             obufs.reserve(others.size());
-            for (const auto& o : others) {
-                const uint64_t oo = PickObj(o, src);
+            for (size_t i = 0; i < others.size(); ++i) {
+                const uint64_t oo = PickObj(others[i], src);
                 if (!byte_mem::Client::IsLikelyUserPtr(oo)) continue;
-                OtherBuf ob{}; ob.pid = o.pid;
+                OtherBuf ob{};
+                ob.pid = others[i].pid;
+                ob.sp_lbl = has_spawn ? spawn_lbl[i] : 0;
                 if (cli.ReadRaw(oo, ob.buf.data(), static_cast<uint32_t>(lim))) obufs.push_back(std::move(ob));
             }
             if (obufs.size() < 3) continue;
 
             auto eval_cand = [&](int off, int kind) {
+                if (IsOffsetExcluded(src, off)) return;
                 if (blacklist.count(MakeKey(src, off, kind))) return;
-                if (src == 6 && off >= 0x30 && off < 0x48) return; // skip accountId / per-player token
                 int64_t lv = -1;
                 if (!ExtractFromBuf(lbuf, lim, off, kind, lv)) return;
 
                 int same_cnt = 0, diff_cnt = 0;
                 int64_t other_val = -1;
+                int sp_ok = 0;
                 for (const auto& ob : obufs) {
                     int64_t ov = -1;
                     if (!ExtractFromBuf(ob.buf.data(), lim, off, kind, ov)) return;
                     if (ov == lv) {
+                        if (has_spawn && ob.sp_lbl == -1) return; // MUST NOT put a far-spawn enemy on local's team!
+                        if (has_spawn && ob.sp_lbl == 1) ++sp_ok;
                         ++same_cnt;
                     } else {
+                        if (has_spawn && ob.sp_lbl == 1) return;  // MUST NOT put a near-spawn ally on enemy's team!
                         if (other_val < 0) other_val = ov;
-                        else if (ov != other_val) return; // must partition into EXACTLY 2 teams
+                        else if (ov != other_val) return;         // must partition into EXACTLY 2 teams
+                        if (has_spawn && ob.sp_lbl == -1) ++sp_ok;
                         ++diff_cnt;
                     }
                 }
                 if (same_cnt < 1 || diff_cnt < 2 || other_val < 0) return;
+                if (has_spawn && sp_ok < 4) return;
                 const int imbalance = std::abs((same_cnt + 1) - diff_cnt);
-                if (imbalance > 4) return;
+                if (!has_spawn && imbalance > 3) return;
 
-                int kind_bonus = 8;
-                if (kind == 3) kind_bonus = 35;
-                else if (kind == 2) kind_bonus = 30;
-                else if (kind == 0) kind_bonus = 20;
+                int kind_bonus = 10;
+                if (kind == 0) kind_bonus = 35;      // int32 team enum (e.g. 0/1 or 1/2)
+                else if (kind == 2) kind_bonus = 32; // ObscuredInt XOR
+                else if (kind == 3) kind_bonus = 28; // shared Team* / Faction* ptr
+                else if (kind == 1) kind_bonus = 22; // byte team enum
 
-                const int src_bonus = (src == 5) ? 75 : (src == 3 ? 55 : ((src <= 2 || src == 6) ? 40 : 25));
-                const int score = src_bonus + kind_bonus + (60 - imbalance * 12);
+                int src_bonus = 30;
+                if (src == 8)       src_bonus = 85;  // *(pinfo + 0xA8) MatchPlayerData
+                else if (src == 6)  src_bonus = 78;  // PlayerInfo
+                else if (src == 9)  src_bonus = 70;  // BaseCharacter
+                else if (src == 10) src_bonus = 62;  // PlayerView
+                else if (src == 11) src_bonus = 55;  // CharacterModelMecanim
+                else if (src == 3)  src_bonus = 40;  // Sub2
+
+                const int spawn_bonus = has_spawn ? (120 + sp_ok * 10) : 0;
+                const int score = spawn_bonus + src_bonus + kind_bonus + (60 - imbalance * 12);
                 if (score > best_score) {
                     best_score = score;
                     best_src = src;
@@ -2217,6 +2289,7 @@ struct TeamAutoDetector {
         }
 
         if (best_src > 0) {
+            const int need_hits = has_spawn ? 4 : 18;
             if (best_src == cand_src && best_off == cand_off && best_kind == cand_kind && best_lv == cand_local_val) {
                 bool any_flip = false;
                 for (const auto& o : others) {
@@ -2231,11 +2304,12 @@ struct TeamAutoDetector {
                     confirm_hits = 0;
                     cand_src = 0;
                     cand_pid_vals.clear();
-                } else if (++confirm_hits >= 12) {
+                } else if (++confirm_hits >= need_hits) {
                     locked_src = best_src;
                     locked_off = best_off;
                     locked_kind = best_kind;
                     locked_local_val = best_lv;
+                    locked_by_spawn = has_spawn;
                     last_local_char = cur_local_char;
                 }
             } else {
@@ -2371,8 +2445,8 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
                  ws.enemies.size(), ws.raw_dict_cnt, ws.drop_inactive, ws.drop_team, ws.drop_pos, ws.drop_dist);
     for (size_t i = 0; i < ws.enemies.size(); ++i) {
         const auto& e = ws.enemies[i];
-        std::fprintf(f, "  [%zu] '%s' id=%d acc=%d team=0x%llX t91=%u hp=%.0f rig=%d(%db/%ds/idx%d/sub%d) eyeH=%.2f dist=%.1fm head=(%.2f,%.2f,%.2f)\n",
-                     i, e.nick.c_str(), e.player_id, e.account_id,
+        std::fprintf(f, "  [%zu] '%s' id=%d slot=%d acc=%d team=0x%llX t91=%u hp=%.0f rig=%d(%db/%ds/idx%d/sub%d) eyeH=%.2f dist=%.1fm head=(%.2f,%.2f,%.2f)\n",
+                     i, e.nick.c_str(), e.player_id, e.team_id, e.account_id,
                      static_cast<unsigned long long>(e.detected_team),
                      static_cast<unsigned>(e.team_flag91), e.hp,
                      e.has_real_rig ? 1 : 0, e.rig_bone_cnt, e.skel_cnt, e.rig_my_idx, e.rig_sub_cnt,
@@ -3163,9 +3237,9 @@ static void ReaderThreadMain() {
                                     ws.has_local_pos = true;
                                 }
 
-                                // Pre-pass: gather active characters + PInfo Sub0/Sub1/Sub2 + CharState for Strict TeamAutoDetector v2!
-                                auto read_pinfo_subs = [&](uint64_t bc_ptr, uint64_t& pinfo, uint64_t& s0, uint64_t& s1, uint64_t& s2, int32_t& acc) {
-                                    pinfo = s0 = s1 = s2 = 0; acc = -1;
+                                // Pre-pass: gather active characters + PInfo + PInfoA8 + BaseChar + PlayerView + Model + QuickPos
+                                auto read_pinfo_subs = [&](uint64_t bc_ptr, uint64_t& pinfo, uint64_t& pa8, uint64_t& s0, uint64_t& s1, uint64_t& s2, int32_t& acc) {
+                                    pinfo = pa8 = s0 = s1 = s2 = 0; acc = -1;
                                     if (!cli.Read<uint64_t>(bc_ptr + 0x138ULL, pinfo)) return;
                                     pinfo = byte_mem::Client::UntagUserPtr(pinfo);
                                     if (!byte_mem::Client::IsLikelyUserPtr(pinfo)) { pinfo = 0; return; }
@@ -3176,7 +3250,21 @@ static void ReaderThreadMain() {
                                         if (byte_mem::Client::IsLikelyUserPtr(subs[1])) s1 = subs[1];
                                         if (byte_mem::Client::IsLikelyUserPtr(subs[2])) s2 = subs[2];
                                     }
+                                    uint64_t a8 = 0;
+                                    if (cli.Read<uint64_t>(pinfo + 0xA8ULL, a8)) {
+                                        a8 = byte_mem::Client::UntagUserPtr(a8);
+                                        if (byte_mem::Client::IsLikelyUserPtr(a8)) pa8 = a8;
+                                    }
                                     cli.Read<int32_t>(pinfo + 0x30ULL, acc);
+                                };
+
+                                auto read_quick_pos = [&](uint64_t pv_ptr, uint64_t bc_ptr, byte_mem::Vec3& out_p) -> bool {
+                                    uint64_t tr = 0;
+                                    if (cli.Read<uint64_t>(bc_ptr + co.char_tr_d0, tr) && ReadUnity6000TransformPos(cli, tr, co, out_p)) return true;
+                                    if (cli.Read<uint64_t>(pv_ptr + co.pv_tr0, tr)     && ReadUnity6000TransformPos(cli, tr, co, out_p)) return true;
+                                    if (cli.ReadRaw(bc_ptr + co.char_pos_f0, &out_p, sizeof(out_p)) && IsPlausibleWorldCoord(out_p)) return true;
+                                    if (cli.ReadRaw(pv_ptr + co.pv_pos_a, &out_p, sizeof(out_p))    && IsPlausibleWorldCoord(out_p)) return true;
+                                    return false;
                                 };
 
                                 struct ActiveCharRaw {
@@ -3196,9 +3284,34 @@ static void ReaderThreadMain() {
                                 local_samp.pid = eff_local_pid;
                                 uint64_t local_pinfo = 0;
                                 int32_t local_acc = -1;
+                                // Find local PlayerView (if present in entries) so PlayerView/Model can also be compared!
+                                uint64_t local_pv = 0, local_model = 0;
+                                for (const auto& de : entries) {
+                                    if (de.hash_code < 0) continue;
+                                    const uint64_t pv = byte_mem::Client::UntagUserPtr(de.value);
+                                    if (!byte_mem::Client::IsLikelyUserPtr(pv)) continue;
+                                    uint64_t bc = 0;
+                                    cli.Read<uint64_t>(pv + co.pv_base_char, bc);
+                                    bc = byte_mem::Client::UntagUserPtr(bc);
+                                    if ((eff_local_pid > 0 && de.key == eff_local_pid) || (ws.local_char != 0 && bc == ws.local_char)) {
+                                        local_pv = pv;
+                                        cli.Read<uint64_t>(pv + co.pv_model_mecanim, local_model);
+                                        local_model = byte_mem::Client::UntagUserPtr(local_model);
+                                        break;
+                                    }
+                                }
                                 if (ws.local_char != 0) {
-                                    read_pinfo_subs(ws.local_char, local_pinfo, local_samp.sub0, local_samp.sub1, local_samp.sub2, local_acc);
+                                    read_pinfo_subs(ws.local_char, local_pinfo, local_samp.pinfo_a8, local_samp.sub0, local_samp.sub1, local_samp.sub2, local_acc);
                                     local_samp.pinfo = local_pinfo;
+                                    local_samp.base_char = ws.local_char;
+                                    local_samp.player_view = local_pv;
+                                    if (!byte_mem::Client::IsLikelyUserPtr(local_model)) {
+                                        cli.Read<uint64_t>(ws.local_char + co.char_model_mecanim, local_model);
+                                        local_model = byte_mem::Client::UntagUserPtr(local_model);
+                                    }
+                                    local_samp.model = byte_mem::Client::IsLikelyUserPtr(local_model) ? local_model : 0;
+                                    local_samp.pos = ws.has_local_pos ? ws.local_pos : ws.cam_pos;
+                                    local_samp.has_pos = ws.has_local_pos || ws.has_cam_pos;
                                     local_samp.team_wrap = rt_chain.FollowTeamGetter(cli, local_pinfo);
                                     local_samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, local_samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
                                     float lhp = 100.0f; bool lalive = true;
@@ -3246,8 +3359,15 @@ static void ReaderThreadMain() {
                                     acr.pv = pv; acr.bc = bc; acr.model = model;
                                     acr.samp.pid = pid; acr.samp.cstate = cstate;
                                     acr.team_slot = team; acr.team91 = team91; acr.hp = char_hp;
-                                    read_pinfo_subs(bc, acr.pinfo, acr.samp.sub0, acr.samp.sub1, acr.samp.sub2, acr.account_id);
+                                    read_pinfo_subs(bc, acr.pinfo, acr.samp.pinfo_a8, acr.samp.sub0, acr.samp.sub1, acr.samp.sub2, acr.account_id);
                                     acr.samp.pinfo = acr.pinfo;
+                                    acr.samp.base_char = bc;
+                                    acr.samp.player_view = pv;
+                                    acr.samp.model = byte_mem::Client::IsLikelyUserPtr(model) ? model : 0;
+                                    if (read_quick_pos(pv, bc, acr.samp.pos)) {
+                                        acr.samp.has_pos = true;
+                                        if (local_samp.has_pos) acr.samp.dist_to_local = Vec3Dist(local_samp.pos, acr.samp.pos);
+                                    }
                                     acr.samp.team_wrap = rt_chain.FollowTeamGetter(cli, acr.pinfo);
                                     acr.samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, acr.samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
 
@@ -3267,19 +3387,27 @@ static void ReaderThreadMain() {
                                     ws.diag_rt_code = rt_chain.diag_str;
                                     if (!rt_chain.del_diag.empty()) ws.diag_rt_code += "\n  " + rt_chain.del_diag;
                                     auto dump_subs = [&](const TeamAutoDetector::SampleObj& s) {
-                                        uint64_t cs30p = 0, cs58p = 0;
-                                        if (byte_mem::Client::IsLikelyUserPtr(s.cstate)) {
-                                            if (cli.Read<uint64_t>(s.cstate + 0x30ULL, cs30p)) cs30p = byte_mem::Client::UntagUserPtr(cs30p);
-                                            if (cli.Read<uint64_t>(s.cstate + 0x58ULL, cs58p)) cs58p = byte_mem::Client::UntagUserPtr(cs58p);
-                                        }
-                                        return "twt=[" + HexDumpU32(cli, s.tw_target, 0x10, 14) +
-                                               "] s2_60=[" + HexDumpU32(cli, s.sub2, 0x58, 6) +
-                                               "] cs30p=[" + HexDumpU32(cli, cs30p, 0x10, 12) +
-                                               "] cs58p=[" + HexDumpU32(cli, cs58p, 0x10, 12) + "]";
+                                        char hdr[64];
+                                        std::snprintf(hdr, sizeof(hdr), "pid=%d d=%.1fm ", s.pid, s.dist_to_local);
+                                        return std::string(hdr) +
+                                               "pa8_10=[" + HexDumpU32(cli, s.pinfo_a8, 0x10, 20) +
+                                               "] pa8_60=[" + HexDumpU32(cli, s.pinfo_a8, 0x60, 20) +
+                                               "] pa8_B0=[" + HexDumpU32(cli, s.pinfo_a8, 0xB0, 20) +
+                                               "] pi80=[" + HexDumpU32(cli, s.pinfo, 0x80, 16) +
+                                               "] bcA0=[" + HexDumpU32(cli, s.base_char, 0xA0, 16) +
+                                               "] pv80=[" + HexDumpU32(cli, s.player_view, 0x80, 12) + "]";
                                     };
                                     ws.diag_sub_local = dump_subs(local_samp);
-                                    if (raw_chars.size() >= 1) ws.diag_sub_ent0 = dump_subs(raw_chars[0].samp);
-                                    if (raw_chars.size() >= 2) ws.diag_sub_ent1 = dump_subs(raw_chars[1].samp);
+                                    int near_i = -1, far_i = -1;
+                                    float min_d = 1e9f, max_d = -1.0f;
+                                    for (int ri = 0; ri < static_cast<int>(raw_chars.size()); ++ri) {
+                                        const float d = raw_chars[ri].samp.dist_to_local;
+                                        if (d >= 0.0f && d < min_d) { min_d = d; near_i = ri; }
+                                        if (d >= 0.0f && d > max_d) { max_d = d; far_i = ri; }
+                                    }
+                                    if (near_i >= 0) ws.diag_sub_ent0 = dump_subs(raw_chars[near_i].samp);
+                                    if (far_i >= 0 && far_i != near_i) ws.diag_sub_ent1 = dump_subs(raw_chars[far_i].samp);
+                                    else if (raw_chars.size() >= 2) ws.diag_sub_ent1 = dump_subs(raw_chars[1].samp);
                                 }
 
                                 // Second pass: build enemy snapshots
@@ -3372,7 +3500,7 @@ static void ReaderThreadMain() {
                                     e.eye_h = eye_h;
                                     e.dist = dist_m;
                                     std::string real_name;
-                                    if (ReadPlayerInfoNameDeep(cli, rc.pinfo, rc.samp.sub0, rc.samp.sub1, rc.samp.sub2, real_name)) {
+                                    if (ReadPlayerInfoNameDeep(cli, rc.pinfo, rc.samp.pinfo_a8, rc.samp.sub0, rc.samp.sub1, rc.samp.sub2, real_name)) {
                                         e.nick = same_team ? ("[ALLY] " + real_name) : real_name;
                                     } else {
                                         char nbuf[32];
@@ -4613,7 +4741,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.0", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.1", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
