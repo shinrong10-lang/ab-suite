@@ -1776,11 +1776,15 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             if (!changed) break;
         }
 
+        // Anchor body box to rig's own root wpos[0] (prevents sprint/slope offset from dropping rig=0!)
+        if (Vec3Dist(wpos[0], root_ref) > 2.2f) continue;
+        const byte_mem::Vec3 rig_org = wpos[0];
+
         auto in_body_box = [&](const byte_mem::Vec3& p) -> bool {
-            const float dy = p.y - root_ref.y;
-            if (dy < -0.20f || dy > 2.05f) return false;
-            const float dh = std::hypot(p.x - root_ref.x, p.z - root_ref.z);
-            return dh <= 0.90f;
+            const float dy = p.y - rig_org.y;
+            if (dy < -0.35f || dy > 2.15f) return false;
+            const float dh = std::hypot(p.x - rig_org.x, p.z - rig_org.z);
+            return dh <= 1.05f;
         };
 
         // Pass 1: build per-node adjacency & bottom-up subtree stats inside body box
@@ -1790,8 +1794,6 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         float sub_min_y[kWinLen]{};
         float sub_max_y[kWinLen]{};
         bool sub_has_head[kWinLen]{};
-        int head_idx = -1;
-        float top_head_y = -1e9f;
         float min_feet_y = 1e9f;
         bool got_feet = false;
         int max_depth = 0;
@@ -1806,21 +1808,16 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                 const int pj = win_p[j] - my_idx;
                 if (pj >= 0 && pj < win_n && wvalid[pj]) ++child_cnt[pj];
             }
-            const float dy = wpos[j].y - root_ref.y;
-            const float dh = std::hypot(wpos[j].x - root_ref.x, wpos[j].z - root_ref.z);
-            if (dy >= -0.10f && dy <= 0.35f && dh <= 0.50f && wpos[j].y < min_feet_y) {
+            const float dy = wpos[j].y - rig_org.y;
+            const float dh = std::hypot(wpos[j].x - rig_org.x, wpos[j].z - rig_org.z);
+            if (dy >= -0.25f && dy <= 0.40f && dh <= 0.60f && wpos[j].y < min_feet_y) {
                 min_feet_y = wpos[j].y;
                 got_feet = true;
             }
-            if (j > 0 && dy >= 0.65f && dy <= 1.88f && dh <= 0.26f && depth[j] <= 10 && wpos[j].y > top_head_y) {
-                top_head_y = wpos[j].y;
-                head_idx = j;
-            }
         }
-        if (head_idx < 0) continue;
-        sub_has_head[head_idx] = true;
 
-        const float feet_base_y = got_feet ? min_feet_y : root_ref.y;
+        const float feet_base_y = got_feet ? min_feet_y : rig_org.y;
+        // Accumulate descendant counts first so we can identify Head accurately (low desc_cnt, highest central bone)
         for (int d = max_depth; d >= 1; --d) {
             for (int j = 1; j < win_n; ++j) {
                 if (!in_box[j] || depth[j] != d) continue;
@@ -1829,19 +1826,44 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                     desc_cnt[pj] += 1 + desc_cnt[j];
                     if (sub_min_y[j] < sub_min_y[pj]) sub_min_y[pj] = sub_min_y[j];
                     if (sub_max_y[j] > sub_max_y[pj]) sub_max_y[pj] = sub_max_y[j];
-                    if (sub_has_head[j]) sub_has_head[pj] = true;
                 }
             }
         }
 
-        // Locate Hips/Pelvis fork: highest descendant count in pelvis band [0.30m..1.30m] that contains head
+        // Find Head: prefer tight centerline (dh <= 0.34m), fallback to leaning/sprinting band (dh <= 0.55m)
+        int head_idx = -1;
+        float top_head_y = -1e9f;
+        for (int pass_h = 0; pass_h < 2 && head_idx < 0; ++pass_h) {
+            const float max_dh = (pass_h == 0) ? 0.34f : 0.55f;
+            for (int j = 1; j < win_n; ++j) {
+                if (!in_box[j] || depth[j] > 10 || desc_cnt[j] > 6) continue;
+                const float dy = wpos[j].y - feet_base_y;
+                const float dh = std::hypot(wpos[j].x - rig_org.x, wpos[j].z - rig_org.z);
+                if (dy >= 0.60f && dy <= 1.95f && dh <= max_dh && wpos[j].y > top_head_y) {
+                    top_head_y = wpos[j].y;
+                    head_idx = j;
+                }
+            }
+        }
+        if (head_idx < 0) continue;
+
+        // Propagate sub_has_head up to root
+        sub_has_head[head_idx] = true;
+        for (int c = head_idx; c > 0; ) {
+            const int pj = win_p[c] - my_idx;
+            if (pj < 0 || pj >= win_n || !in_box[pj]) break;
+            sub_has_head[pj] = true;
+            c = pj;
+        }
+
+        // Locate Hips/Pelvis fork: highest descendant count in pelvis band [0.28m..1.35m] that contains head
         int hips_idx = -1;
         int best_hips_desc = -1;
         for (int j = 0; j < win_n; ++j) {
             if (!in_box[j] || desc_cnt[j] < 8 || !sub_has_head[j]) continue;
             const float dy = wpos[j].y - feet_base_y;
-            const float dh = std::hypot(wpos[j].x - root_ref.x, wpos[j].z - root_ref.z);
-            if (dy >= 0.30f && dy <= 1.30f && dh <= 0.35f) {
+            const float dh = std::hypot(wpos[j].x - rig_org.x, wpos[j].z - rig_org.z);
+            if (dy >= 0.28f && dy <= 1.35f && dh <= 0.45f) {
                 if (desc_cnt[j] > best_hips_desc ||
                     (desc_cnt[j] == best_hips_desc && hips_idx >= 0 && depth[j] < depth[hips_idx])) {
                     best_hips_desc = desc_cnt[j];
@@ -1976,27 +1998,30 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             int prev = arm_cands[ai].attach;
             int cur  = arm_cands[ai].root;
             int emitted = 0;
-            for (int step = 0; step < 6 && cur >= 0 && emitted < 3; ++step) {
+            for (int step = 0; step < 7 && cur >= 0 && emitted < 4; ++step) {
+                // Find single primary continuation (highest desc_cnt -> follows Shoulder -> Elbow -> Hand, skips twist/hitbox)
+                int best_ch = -1;
+                float best_sc = -1e9f;
+                for (int j = 1; j < win_n; ++j) {
+                    if (!in_box[j] || (win_p[j] - my_idx) != cur) continue;
+                    const float cd = Vec3Dist(wpos[cur], wpos[j]);
+                    if (cd > 0.48f) continue;
+                    const float sc = static_cast<float>(desc_cnt[j]) * 3.0f + ((cd >= 0.10f) ? 2.0f : 0.0f);
+                    if (sc > best_sc) { best_sc = sc; best_ch = j; }
+                }
+
+                // Skip short Clavicle stub right off the spine so we draw clean Chest -> Shoulder -> Elbow -> Hand!
                 const float d = Vec3Dist(wpos[prev], wpos[cur]);
-                if (d >= 0.070f && d <= 0.48f) {
+                const bool is_clavicle_stub = (step == 0 && best_ch >= 0 && d < 0.16f &&
+                                               Vec3Dist(wpos[prev], wpos[best_ch]) <= 0.34f);
+                if (!is_clavicle_stub && d >= 0.065f && d <= 0.48f) {
                     push_seg(wpos[prev], wpos[cur]);
                     prev = cur;
                     ++emitted;
                 }
                 arm_ends[arm_built] = wpos[cur];
-                // Stop right at the Wrist/Hand (before finger fan-out!)
-                if (emitted >= 2 && child_cnt[cur] >= 3) break;
-
-                // Pick SINGLE primary arm continuation (highest desc_cnt -> follows Elbow -> Hand, skips twist/hitbox!)
-                int best_ch = -1;
-                float best_sc = -1e9f;
-                for (int j = 1; j < win_n; ++j) {
-                    if (!in_box[j] || (win_p[j] - my_idx) != cur) continue;
-                    const float cd = Vec3Dist(wpos[prev], wpos[j]);
-                    if (cd > 0.48f) continue;
-                    const float sc = static_cast<float>(desc_cnt[j]) * 3.0f + ((cd >= 0.12f) ? 2.0f : 0.0f);
-                    if (sc > best_sc) { best_sc = sc; best_ch = j; }
-                }
+                // Stop right at the Wrist/Hand (where 3+ finger chains fan out, AFTER Elbow->Hand has been emitted!)
+                if (emitted >= 3 && child_cnt[cur] >= 3) break;
                 cur = best_ch;
             }
             if (emitted >= 2) ++arm_built;
@@ -2695,14 +2720,14 @@ static void BuildAnimatedHumanoidSkeleton3D(const byte_mem::Vec3& head_ctr, cons
     const byte_mem::Vec3 chest = base_pt(0.69f, 0.0f, crouched ? 0.04f : 0.01f, bob * 0.8f);
     const byte_mem::Vec3 hips  = base_pt(0.51f, 0.0f, crouched ? -0.04f : 0.0f, bob);
 
-    // Tactical weapon-ready arms (elbows bent forward, subtle run counter-sway)
-    const float arm_sway = s * 0.08f * amp;
-    const byte_mem::Vec3 lSh = base_pt(0.79f, -shW, 0.01f, bob * 0.7f);
-    const byte_mem::Vec3 rSh = base_pt(0.79f, +shW, 0.01f, bob * 0.7f);
-    const byte_mem::Vec3 lEl = base_pt(0.64f, -shW * 1.15f, 0.14f - arm_sway, bob * 0.5f);
-    const byte_mem::Vec3 rEl = base_pt(0.64f, +shW * 1.15f, 0.12f + arm_sway, bob * 0.5f);
-    const byte_mem::Vec3 lHa = base_pt(0.67f, -shW * 0.25f, 0.30f - arm_sway * 0.5f, bob * 0.4f);
-    const byte_mem::Vec3 rHa = base_pt(0.66f, +shW * 0.32f, 0.24f + arm_sway * 0.5f, bob * 0.4f);
+    // Tactical weapon-ready arms (distinct shoulders/elbows readable from front, side, and rear)
+    const float arm_sway = s * 0.09f * amp;
+    const byte_mem::Vec3 lSh = base_pt(0.80f, -shW * 1.08f, 0.01f, bob * 0.7f);
+    const byte_mem::Vec3 rSh = base_pt(0.80f, +shW * 1.08f, 0.01f, bob * 0.7f);
+    const byte_mem::Vec3 lEl = base_pt(0.63f, -shW * 1.32f, 0.16f - arm_sway, bob * 0.5f);
+    const byte_mem::Vec3 rEl = base_pt(0.63f, +shW * 1.32f, 0.14f + arm_sway, bob * 0.5f);
+    const byte_mem::Vec3 lHa = base_pt(0.66f, -shW * 0.45f, 0.34f - arm_sway * 0.5f, bob * 0.4f);
+    const byte_mem::Vec3 rHa = base_pt(0.65f, +shW * 0.52f, 0.28f + arm_sway * 0.5f, bob * 0.4f);
 
     // Articulated 3D legs (opposite phase L vs R, knee leads forward, foot lifts during forward swing)
     const float stride_len = (crouched ? 0.24f : 0.38f) * amp;
@@ -5174,7 +5199,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.4", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.5", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
