@@ -1778,15 +1778,16 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             if (!changed) break;
         }
 
-        // Anchor body box to rig's own root wpos[0] (rejects detached scene transforms)
+        // Anchor body box to rig's own root wpos[0] (node 0 is Hips ~ +0.95m above feet on C-OPS!)
         if (Vec3Dist(wpos[0], root_ref) > 2.6f) continue;
         const byte_mem::Vec3 rig_org = wpos[0];
 
+        // Allow -1.35m below rig_org.y so full legs (Thigh -> Knee -> Foot -> Toe) are ALWAYS included!
         auto in_body_box = [&](const byte_mem::Vec3& p) -> bool {
             const float dy = p.y - rig_org.y;
-            if (dy < -0.40f || dy > 2.25f) return false;
+            if (dy < -1.35f || dy > 2.15f) return false;
             const float dh = std::hypot(p.x - rig_org.x, p.z - rig_org.z);
-            return dh <= 1.15f;
+            return dh <= 1.20f;
         };
 
         // Pass 1: build per-node adjacency & bottom-up subtree stats inside body box
@@ -1810,15 +1811,14 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                 const int pj = win_p[j] - my_idx;
                 if (pj >= 0 && pj < win_n && wvalid[pj]) ++child_cnt[pj];
             }
-            const float dy = wpos[j].y - rig_org.y;
             const float dh = std::hypot(wpos[j].x - rig_org.x, wpos[j].z - rig_org.z);
-            if (dy >= -0.30f && dy <= 0.45f && dh <= 0.65f && wpos[j].y < min_feet_y) {
+            if (dh <= 0.75f && wpos[j].y < min_feet_y) {
                 min_feet_y = wpos[j].y;
                 got_feet = true;
             }
         }
 
-        const float feet_base_y = got_feet ? min_feet_y : rig_org.y;
+        const float feet_base_y = got_feet ? min_feet_y : std::min(rig_org.y, root_ref.y);
         for (int d = max_depth; d >= 1; --d) {
             for (int j = 1; j < win_n; ++j) {
                 if (!in_box[j] || depth[j] != d) continue;
@@ -1899,7 +1899,7 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                           hips_idx >= 0 ? wpos[hips_idx].y : -9.0f);
             *out_diag = hdr;
             int shown = 0;
-            for (int j = 0; j < win_n && shown < 14; ++j) {
+            for (int j = 0; j < win_n && shown < 12; ++j) {
                 if (!in_box[j] || (desc_cnt[j] < 2 && j != head_idx)) continue;
                 char nb[48];
                 std::snprintf(nb, sizeof(nb), "[%d:p%d:y%.2f:c%d:d%d]",
@@ -1907,6 +1907,16 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                               child_cnt[j], desc_cnt[j]);
                 *out_diag += nb;
                 ++shown;
+            }
+            if (hips_idx >= 0) {
+                *out_diag += " hipsKids=";
+                for (int j = 1; j < win_n; ++j) {
+                    if (!in_box[j] || (win_p[j] - my_idx) != hips_idx) continue;
+                    char kb[48];
+                    std::snprintf(kb, sizeof(kb), "[%d:y%.2f:m%.2f:d%d]",
+                                  j, wpos[j].y - feet_base_y, sub_min_y[j] - feet_base_y, desc_cnt[j]);
+                    *out_diag += kb;
+                }
             }
         }
         if (hips_idx < 0) continue;
@@ -1977,22 +1987,22 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             int cur = leg_cands[li].idx;
             leg_hips[leg_built] = wpos[cur];
             int emitted = 0;
-            for (int step = 0; step < 6 && cur >= 0 && emitted < 3; ++step) {
+            for (int step = 0; step < 6 && cur >= 0 && emitted < 4; ++step) {
                 const float d = Vec3Dist(prev_p, wpos[cur]);
-                if (d >= 0.065f && d <= 0.58f) {
+                if (d >= 0.060f && d <= 0.60f) {
                     push_seg(prev_p, wpos[cur]);
                     prev_p = wpos[cur];
                     ++emitted;
                 }
                 leg_ends[leg_built] = wpos[cur];
-                if (wpos[cur].y <= feet_base_y + 0.16f && emitted >= 2) break;
+                if (wpos[cur].y <= feet_base_y + 0.14f && emitted >= 2) break;
 
                 int best_ch = -1;
                 float best_sc = -1e9f;
                 for (int j = 1; j < win_n; ++j) {
                     if (!in_box[j] || (win_p[j] - my_idx) != cur) continue;
-                    const float cd = Vec3Dist(prev_p, wpos[j]);
-                    if (cd > 0.58f) continue;
+                    const float cd = Vec3Dist(wpos[cur], wpos[j]);
+                    if (cd > 0.60f) continue;
                     const float drop = wpos[cur].y - sub_min_y[j];
                     const float sc = drop * 6.0f + std::min(desc_cnt[j], 6) * 0.45f + ((cd >= 0.12f) ? 1.5f : 0.0f);
                     if (sc > best_sc) { best_sc = sc; best_ch = j; }
@@ -5241,7 +5251,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.6", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.7", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
