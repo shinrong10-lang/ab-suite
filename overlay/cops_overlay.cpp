@@ -1733,13 +1733,15 @@ static bool ReadCopsCharStateHpAlive(const byte_mem::Client& cli, const CopsRunt
             if (ents[i].hash_code < 0 || ents[i].key != pid) continue;
             const uint64_t st = byte_mem::Client::UntagUserPtr(ents[i].value);
             if (!byte_mem::Client::IsLikelyUserPtr(st)) continue;
-            float hp = -1.0f;
-            uint8_t alive = 1;
-            if (!cli.Read<float>(st + 0x88ULL, hp) || !std::isfinite(hp) || hp < -1.0f || hp > 1000.0f) return false;
-            cli.Read<uint8_t>(st + 0xD1ULL, alive);
+            // Verify CharState back-pointer (+0x28 == base_char) or plausible object header
+            uint64_t back_bc = 0;
+            cli.Read<uint64_t>(st + 0x28ULL, back_bc);
+            back_bc = byte_mem::Client::UntagUserPtr(back_bc);
+            if (back_bc != base_char && !byte_mem::Client::IsLikelyUserPtr(back_bc)) continue;
             if (out_state_ptr) *out_state_ptr = st;
-            out_hp = std::clamp(hp, 0.0f, 100.0f);
-            out_alive = (alive != 0) && (hp > 0.01f);
+            // +0x88/+0xD1 are NOT health/alive (confirmed on 1.90.2.f3485); keep 100/true until real HP offset is verified from cs dump
+            out_hp = 100.0f;
+            out_alive = true;
             return true;
         }
         return false;
@@ -3064,10 +3066,8 @@ static void ReaderThreadMain() {
                                     float char_hp = 100.0f;
                                     bool char_alive = true;
                                     uint64_t cstate = 0;
-                                    if (ReadCopsCharStateHpAlive(cli, rt_chain, bc, pid, char_hp, char_alive, &cstate) && !char_alive) {
-                                        ++ws.drop_inactive;
-                                        continue;
-                                    }
+                                    ReadCopsCharStateHpAlive(cli, rt_chain, bc, pid, char_hp, char_alive, &cstate);
+                                    (void)char_alive;
 
                                     ActiveCharRaw acr{};
                                     acr.pv = pv; acr.bc = bc; acr.model = model;
@@ -3092,10 +3092,16 @@ static void ReaderThreadMain() {
                                 if (dump_req) {
                                     ws.diag_rt_code = rt_chain.diag_str;
                                     auto dump_subs = [&](const TeamAutoDetector::SampleObj& s) {
-                                        return "s0=[" + HexDumpU32(cli, s.sub0, 0x10, 10) + "] s2_40=[" +
-                                               HexDumpU32(cli, s.sub2, 0x40, 12) + "] tw=[" +
-                                               HexDumpU32(cli, s.team_wrap, 0x10, 8) + "] cs=[" +
-                                               HexDumpU32(cli, s.cstate, 0x10, 8) + "]";
+                                        uint64_t twp = 0;
+                                        if (byte_mem::Client::IsLikelyUserPtr(s.team_wrap) &&
+                                            cli.Read<uint64_t>(s.team_wrap + 0x10ULL, twp)) {
+                                            twp = byte_mem::Client::UntagUserPtr(twp);
+                                        }
+                                        return "tw=[" + HexDumpU32(cli, s.team_wrap, 0x10, 6) +
+                                               "] twp=[" + HexDumpU32(cli, twp, 0x10, 8) +
+                                               "] cs30=[" + HexDumpU32(cli, s.cstate, 0x30, 16) +
+                                               "] cs70=[" + HexDumpU32(cli, s.cstate, 0x70, 20) +
+                                               "] csC0=[" + HexDumpU32(cli, s.cstate, 0xC0, 12) + "]";
                                     };
                                     ws.diag_sub_local = dump_subs(local_samp);
                                     if (raw_chars.size() >= 1) ws.diag_sub_ent0 = dump_subs(raw_chars[0].samp);
@@ -3266,73 +3272,51 @@ static void ReaderThreadMain() {
             }
         }
 
-        // 4b. Read native AimAssistController telemetry for visibility gating (with auto-probe + full diag)
+        // 4b. Read native AimAssistController directly at Stage-9 verified LocalPlayerCharacter + 0x1B8
+        //     (NEVER scans +0x168 CharacterModelMecanim*, and rejects subnormal pointer-high-half floats!)
         if (byte_mem::Client::IsLikelyUserPtr(ws.local_char)) {
-            static uint64_t cached_aac_off = 0x1B8ULL;
-            auto looks_like_aac = [&](uint64_t cand, uint64_t& out_tgt, float& out_nd, float& out_lt) -> bool {
-                if (!byte_mem::Client::IsLikelyUserPtr(cand)) return false;
-                uint64_t t = 0;
-                float prev_d = -1.0f, cur_d = -1.0f, lt = -1.0f;
-                if (!cli.Read<uint64_t>(cand + 0x10ULL, t) ||
-                    !cli.Read<float>(cand + 0x2CULL, prev_d) ||
-                    !cli.Read<float>(cand + 0x30ULL, cur_d) ||
-                    !cli.Read<float>(cand + 0x34ULL, lt)) return false;
-                if (!std::isfinite(prev_d) || !std::isfinite(cur_d) || !std::isfinite(lt)) return false;
-                if (prev_d < 0.0f || prev_d > 1.05f || cur_d < 0.0f || cur_d > 1.05f || lt < 0.0f || lt > 15.0f) return false;
-                t = byte_mem::Client::UntagUserPtr(t);
-                if (t != 0 && !byte_mem::Client::IsLikelyUserPtr(t)) return false;
-                out_tgt = t; out_nd = cur_d; out_lt = lt;
-                return true;
+            auto is_clean_float_bits = [](uint32_t bits) -> bool {
+                if (bits == 0U || bits == 0x80000000U) return true; // exact +/-0.0f
+                const uint32_t exp = (bits >> 23) & 0xFFU;
+                return exp != 0U && exp != 0xFFU; // reject subnormals (e.g. 0x0000006D ptr high-half!) & NaN/Inf
             };
 
-            uint64_t aac = 0, tgt = 0;
-            float norm_d = 1.0f, lost_t = 99.0f;
-            bool aac_ok = false;
-
-            if (cli.Read<uint64_t>(ws.local_char + cached_aac_off, aac)) {
+            uint64_t aac = 0;
+            if (cli.Read<uint64_t>(ws.local_char + 0x1B8ULL, aac)) {
                 aac = byte_mem::Client::UntagUserPtr(aac);
-                aac_ok = looks_like_aac(aac, tgt, norm_d, lost_t);
             }
-            if (!aac_ok) {
-                // Scan LocalChar +0x150..+0x268 for AimAssistController*
-                uint64_t lptrs[36]{};
-                if (cli.ReadRaw(ws.local_char + 0x150ULL, lptrs, sizeof(lptrs))) {
-                    for (int pi = 0; pi < 36; ++pi) {
-                        const uint64_t cand = byte_mem::Client::UntagUserPtr(lptrs[pi]);
-                        if (looks_like_aac(cand, tgt, norm_d, lost_t)) {
-                            aac = cand;
-                            cached_aac_off = 0x150ULL + static_cast<uint64_t>(pi) * 8ULL;
-                            aac_ok = true;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (aac_ok) {
+            if (byte_mem::Client::IsLikelyUserPtr(aac)) {
                 ws.aa_ctrl = aac;
+                uint64_t tgt = 0;
+                uint32_t nd_bits = 0, lt_bits = 0;
+                cli.Read<uint64_t>(aac + 0x10ULL, tgt);
+                cli.Read<uint32_t>(aac + 0x30ULL, nd_bits);
+                cli.Read<uint32_t>(aac + 0x34ULL, lt_bits);
+                tgt = byte_mem::Client::UntagUserPtr(tgt);
+                float norm_d = 1.0f, lost_t = 99.0f;
+                if (is_clean_float_bits(nd_bits)) std::memcpy(&norm_d, &nd_bits, 4);
+                if (is_clean_float_bits(lt_bits)) std::memcpy(&lost_t, &lt_bits, 4);
                 ws.aa_target = tgt;
-                ws.aa_norm_dist = norm_d;
-                ws.aa_lost_t = lost_t;
+                ws.aa_norm_dist = std::isfinite(norm_d) ? norm_d : 1.0f;
+                ws.aa_lost_t = std::isfinite(lost_t) ? lost_t : 99.0f;
                 ws.aa_has_vis_target =
                     byte_mem::Client::IsLikelyUserPtr(tgt) &&
-                    ws.aa_lost_t <= 0.08f &&
+                    ws.aa_lost_t >= 0.0f && ws.aa_lost_t <= 0.08f &&
                     ws.aa_norm_dist >= 0.0f && ws.aa_norm_dist < 0.995f;
-            }
-            if (dump_req) {
-                char ab[512];
-                if (aac_ok) {
-                    std::snprintf(ab, sizeof(ab), "off=0x%llX ctrl=0x%llX tgt=0x%llX norm=%.3f lost=%.3f vis=%d raw=[%s]",
-                                  static_cast<unsigned long long>(cached_aac_off),
+                if (dump_req) {
+                    char ab[512];
+                    std::snprintf(ab, sizeof(ab), "off=0x1B8 ctrl=0x%llX tgt=0x%llX norm=%.3f lost=%.3f vis=%d raw=[%s]",
                                   static_cast<unsigned long long>(aac),
                                   static_cast<unsigned long long>(tgt),
                                   ws.aa_norm_dist, ws.aa_lost_t, ws.aa_has_vis_target ? 1 : 0,
                                   HexDumpU32(cli, aac, 0x10, 12).c_str());
-                } else {
-                    std::snprintf(ab, sizeof(ab), "NOT_FOUND (lc+0x1B8=0x%llX) lc180=[%s]",
-                                  static_cast<unsigned long long>(aac),
-                                  HexDumpU32(cli, ws.local_char, 0x180, 18).c_str());
+                    ws.diag_aa_ctrl = ab;
                 }
+            } else if (dump_req) {
+                char ab[512];
+                std::snprintf(ab, sizeof(ab), "NULL (lc+0x1B8=0x%llX) lc190=[%s]",
+                              static_cast<unsigned long long>(aac),
+                              HexDumpU32(cli, ws.local_char, 0x190, 16).c_str());
                 ws.diag_aa_ctrl = ab;
             }
         }
@@ -4455,7 +4439,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 1.8", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 1.9", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
