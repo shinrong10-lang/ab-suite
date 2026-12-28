@@ -170,6 +170,7 @@ struct OverlayConfig {
     int esp_box_style = 0; // 0=Corner, 1=Full Box
     bool esp_filled_box = false;
     bool esp_skeleton = false;
+    int esp_skel_mode = 0; // 0=Clean Humanoid (rig-driven), 1=Raw Unity Rig
     float skel_thick = 1.6f;
     bool esp_health = false;
     bool esp_name = false;
@@ -534,9 +535,9 @@ static void SaveConfigToFile(const OverlayConfig& c) {
                  c.theme_id, c.ui_alpha, c.show_touch_dot ? 1 : 0, c.streamproof ? 1 : 0,
                  c.pill_mode, c.hide_toasts ? 1 : 0, c.touch_rot_override);
     std::fprintf(f, "esp_style=%d\nplayer_col_id=%d\nbot_col_id=%d\n", c.esp_style, c.player_col_id, c.bot_col_id);
-    std::fprintf(f, "esp_enabled=%d\nesp_box=%d\nesp_box_style=%d\nesp_filled_box=%d\nesp_skeleton=%d\nskel_thick=%.2f\n",
+    std::fprintf(f, "esp_enabled=%d\nesp_box=%d\nesp_box_style=%d\nesp_filled_box=%d\nesp_skeleton=%d\nesp_skel_mode=%d\nskel_thick=%.2f\n",
                  c.esp_enabled ? 1 : 0, c.esp_box ? 1 : 0, c.esp_box_style, c.esp_filled_box ? 1 : 0,
-                 c.esp_skeleton ? 1 : 0, c.skel_thick);
+                 c.esp_skeleton ? 1 : 0, c.esp_skel_mode, c.skel_thick);
     std::fprintf(f, "esp_health=%d\nesp_name=%d\nesp_distance=%d\nesp_line=%d\nesp_line_target=%d\n",
                  c.esp_health ? 1 : 0, c.esp_name ? 1 : 0, c.esp_distance ? 1 : 0,
                  c.esp_line ? 1 : 0, c.esp_line_target);
@@ -587,6 +588,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.esp_box_style = std::clamp(gi("esp_box_style", 0), 0, 1);
     c.esp_filled_box = gi("esp_filled_box", 0) != 0;
     c.esp_skeleton = gi("esp_skeleton", 0) != 0;
+    c.esp_skel_mode = std::clamp(gi("esp_skel_mode", 0), 0, 1);
     c.skel_thick = std::clamp(gf("skel_thick", 1.6f), 1.0f, 3.5f);
     c.esp_health = gi("esp_health", 0) != 0;
     c.esp_name = gi("esp_name", 0) != 0;
@@ -1215,11 +1217,15 @@ struct CopsRuntimeIl2CppChain {
         return true;
     }
 
+    static bool ReadCodeRaw(const byte_mem::Client& cli, uint64_t va, void* out_buf, uint32_t sz) {
+        return cli.ReadRaw(va, out_buf, sz) || cli.ReadTextPatch(va, out_buf, sz);
+    }
+
     static int ExtractSimpleLdrChain(const byte_mem::Client& cli, uint64_t base, uint64_t fn_rva,
                                      uint32_t out_offs[3], std::string& hex_out) {
         if (base == 0 || fn_rva == 0) return 0;
         uint32_t ins[40]{};
-        if (!cli.ReadRaw(base + fn_rva, ins, sizeof(ins))) return 0;
+        if (!ReadCodeRaw(cli, base + fn_rva, ins, sizeof(ins))) return 0;
         char b[24];
         for (int i = 0; i < 24; ++i) {
             std::snprintf(b, sizeof(b), "%s%08X", i ? " " : "", ins[i]);
@@ -1259,7 +1265,7 @@ struct CopsRuntimeIl2CppChain {
 
         // 1) Decode GetStateStruct (0x1E3C9F4) -> BL after ldr x0, [x19, #0x68]
         uint32_t gs[28]{};
-        if (cli.ReadRaw(il2cpp_base + 0x01E3C9F4ULL, gs, sizeof(gs))) {
+        if (ReadCodeRaw(cli, il2cpp_base + 0x01E3C9F4ULL, gs, sizeof(gs))) {
             for (int i = 0; i < 24; ++i) {
                 uint32_t rt = 0, rn = 0, imm = 0;
                 if (DecodeLdrImm64(gs[i], rt, rn, imm) && rt == 0 && rn == 19 && imm == 0x68U) {
@@ -1277,7 +1283,7 @@ struct CopsRuntimeIl2CppChain {
 
         // 2) Decode GetTeamOrId (0x1E3CF14) -> BL after ldr x0, [x19, #0x138] + wrapper reader BL
         uint32_t gt[64]{};
-        if (cli.ReadRaw(il2cpp_base + 0x01E3CF14ULL, gt, sizeof(gt))) {
+        if (ReadCodeRaw(cli, il2cpp_base + 0x01E3CF14ULL, gt, sizeof(gt))) {
             for (int i = 0; i < 56; ++i) {
                 uint32_t rt = 0, rn = 0, imm = 0;
                 if (DecodeLdrImm64(gt[i], rt, rn, imm) && rt == 0 && rn == 19 && imm == 0x138U) {
@@ -1365,19 +1371,43 @@ static bool ReadIl2CppStringAscii(const byte_mem::Client& cli, uint64_t str_ptr,
     return true;
 }
 
+static bool IsInternalAssetToken(const std::string& raw) {
+    std::string lo;
+    lo.reserve(raw.size());
+    for (char ch : raw) lo.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    static const char* const kSkip[] = {
+        "faction", "deagle", "ak47", "ak-47", "m4", "mp7", "mp5", "p90", "aug", "sg551",
+        "uratio", "trg", "xd45", "p250", "gsr", "mr96", "dual", "fp6", "super90", "m1887",
+        "sa58", "hk417", "ar15", "scar", "vector", "knife", "karambit", "balisong", "kukri",
+        "grenade", "flash", "smoke", "breach", "coalition", "default", "character", "glove",
+        "weapon", "loadout", "skin", "model", "mesh", "prefab", "animator", "controller"
+    };
+    for (const char* tok : kSkip) {
+        if (lo.find(tok) != std::string::npos) return true;
+    }
+    return false;
+}
+
 static bool ReadPlayerInfoNameDeep(const byte_mem::Client& cli, uint64_t pinfo,
                                    uint64_t sub0, uint64_t sub1, uint64_t sub2,
                                    std::string& out_name) {
     const uint64_t objs[4] = { pinfo, sub0, sub1, sub2 };
     for (uint64_t obj : objs) {
         if (!byte_mem::Client::IsLikelyUserPtr(obj)) continue;
-        if (ReadIl2CppStringAscii(cli, obj, out_name)) return true;
+        std::string cand;
+        if (ReadIl2CppStringAscii(cli, obj, cand) && !IsInternalAssetToken(cand)) {
+            out_name = std::move(cand);
+            return true;
+        }
         uint64_t ptrs[18]{};
         if (!cli.ReadRaw(obj + 0x10ULL, ptrs, sizeof(ptrs))) continue;
         for (int i = 0; i < 18; ++i) {
-            if (ReadIl2CppStringAscii(cli, ptrs[i], out_name)) return true;
+            if (ReadIl2CppStringAscii(cli, ptrs[i], cand) && !IsInternalAssetToken(cand)) {
+                out_name = std::move(cand);
+                return true;
+            }
         }
-        // One level deeper on sub-objects (e.g. Sub0/1/2 -> ProfileData -> Nickname)
+        // One level deeper on sub-objects (skipping weapon/faction asset strings)
         if (obj != pinfo) {
             for (int i = 0; i < 8; ++i) {
                 const uint64_t child = byte_mem::Client::UntagUserPtr(ptrs[i]);
@@ -1385,7 +1415,10 @@ static bool ReadPlayerInfoNameDeep(const byte_mem::Client& cli, uint64_t pinfo,
                 uint64_t cptrs[8]{};
                 if (!cli.ReadRaw(child + 0x10ULL, cptrs, sizeof(cptrs))) continue;
                 for (int k = 0; k < 8; ++k) {
-                    if (ReadIl2CppStringAscii(cli, cptrs[k], out_name)) return true;
+                    if (ReadIl2CppStringAscii(cli, cptrs[k], cand) && !IsInternalAssetToken(cand)) {
+                        out_name = std::move(cand);
+                        return true;
+                    }
                 }
             }
         }
@@ -1465,31 +1498,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         p_indices  = byte_mem::Client::UntagUserPtr(p_indices);
         if (!byte_mem::Client::IsLikelyUserPtr(p_matrices) || !byte_mem::Client::IsLikelyUserPtr(p_indices)) continue;
 
-        // Climb up to 6 local ancestors (within 2.2m of root_ref) so we start at the character's rig root!
-        int32_t my_idx = raw_idx;
-        {
-            int32_t cur = raw_idx;
-            for (int up = 0; up < 6; ++up) {
-                int32_t par = -1;
-                if (!cli.Read<int32_t>(p_indices + static_cast<uint64_t>(cur) * sizeof(int32_t), par)) break;
-                if (par < 0 || par >= cur || (cur - par) > 48) break;
-                byte_mem::UnityMatrix34 pm{};
-                if (!cli.ReadRaw(p_matrices + static_cast<uint64_t>(par) * co.tr_matrix_stride, &pm, sizeof(pm))) break;
-                // Stop climbing if parent looks like a distant world container
-                const float lp_len = std::sqrt(pm.vec0.x*pm.vec0.x + pm.vec0.y*pm.vec0.y + pm.vec0.z*pm.vec0.z);
-                if (!std::isfinite(lp_len)) break;
-                // Check if parent's parent is -1 (world root) and parent itself is near root_ref
-                int32_t gpar = -1;
-                cli.Read<int32_t>(p_indices + static_cast<uint64_t>(par) * sizeof(int32_t), gpar);
-                if (gpar == -1) {
-                    const byte_mem::Vec3 wp{ pm.vec0.x, pm.vec0.y, pm.vec0.z };
-                    if (Vec3Dist(wp, root_ref) <= 2.4f) my_idx = par;
-                    break;
-                }
-                cur = par;
-                my_idx = par;
-            }
-        }
+        // Stay on this character's local transform index (never climb out into shared scene containers!)
+        const int32_t my_idx = raw_idx;
         if (out_my_idx < 0) out_my_idx = my_idx;
 
         const uint64_t key = tr_data ^ (static_cast<uint64_t>(my_idx) * 2654435761ULL);
@@ -1534,7 +1544,7 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             if (!changed) break;
         }
         if (sub_cnt > out_sub_cnt) out_sub_cnt = sub_cnt;
-        if (sub_cnt < 10) continue;
+        if (sub_cnt < 10 || sub_cnt >= 120) continue;
 
         // Compute world TRS of my_idx's parent chain up to root (-1)
         int32_t anc_ids[32]{};
@@ -1692,7 +1702,7 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
     return false;
 }
 
-// Read live CharStateStruct pointer + HP (+0x88) & Alive (+0xD1) using runtime-decoded 0x1df2598 chain!
+// Read live CharStateStruct pointer + HP (+0x88) & Alive (+0xD1) with cached 1-hop auto-probe!
 static bool ReadCopsCharStateHpAlive(const byte_mem::Client& cli, const CopsRuntimeIl2CppChain& rt,
                                      uint64_t base_char, int32_t pid,
                                      float& out_hp, bool& out_alive, uint64_t* out_state_ptr = nullptr) {
@@ -1703,36 +1713,85 @@ static bool ReadCopsCharStateHpAlive(const byte_mem::Client& cli, const CopsRunt
     mref = byte_mem::Client::UntagUserPtr(mref);
     if (!byte_mem::Client::IsLikelyUserPtr(mref)) return false;
 
-    // Try both the runtime-decoded 0x1df2598 child AND direct mref
-    const uint64_t holders[2] = { rt.FollowStateHelper(cli, mref), mref };
-    for (int hi = 0; hi < 2; ++hi) {
-        if (hi == 1 && holders[1] == holders[0]) continue;
+    auto try_holder_dict = [&](uint64_t holder, uint64_t dict_off) -> bool {
+        if (!byte_mem::Client::IsLikelyUserPtr(holder)) return false;
         uint64_t sdict = 0, earr = 0;
-        if (!cli.Read<uint64_t>(holders[hi] + 0x48ULL, sdict)) continue;
+        if (!cli.Read<uint64_t>(holder + dict_off, sdict)) return false;
         sdict = byte_mem::Client::UntagUserPtr(sdict);
-        if (!byte_mem::Client::IsLikelyUserPtr(sdict)) continue;
+        if (!byte_mem::Client::IsLikelyUserPtr(sdict)) return false;
 
         int32_t arr_len = 0;
-        if (!cli.Read<uint64_t>(sdict + 0x18ULL, earr)) continue;
+        if (!cli.Read<uint64_t>(sdict + 0x18ULL, earr)) return false;
         earr = byte_mem::Client::UntagUserPtr(earr);
-        if (!byte_mem::Client::IsLikelyUserPtr(earr)) continue;
-        if (!cli.Read<int32_t>(earr + 0x18ULL, arr_len) || arr_len <= 0 || arr_len > 256) continue;
+        if (!byte_mem::Client::IsLikelyUserPtr(earr)) return false;
+        if (!cli.Read<int32_t>(earr + 0x18ULL, arr_len) || arr_len <= 0 || arr_len > 256) return false;
 
         const int32_t lim = std::min<int32_t>(arr_len, 64);
         DictEntry24 ents[64]{};
-        if (!cli.ReadRaw(earr + 0x20ULL, ents, static_cast<uint32_t>(lim * sizeof(DictEntry24)))) continue;
+        if (!cli.ReadRaw(earr + 0x20ULL, ents, static_cast<uint32_t>(lim * sizeof(DictEntry24)))) return false;
         for (int32_t i = 0; i < lim; ++i) {
             if (ents[i].hash_code < 0 || ents[i].key != pid) continue;
             const uint64_t st = byte_mem::Client::UntagUserPtr(ents[i].value);
             if (!byte_mem::Client::IsLikelyUserPtr(st)) continue;
-            if (out_state_ptr) *out_state_ptr = st;
             float hp = -1.0f;
             uint8_t alive = 1;
             if (!cli.Read<float>(st + 0x88ULL, hp) || !std::isfinite(hp) || hp < -1.0f || hp > 1000.0f) return false;
             cli.Read<uint8_t>(st + 0xD1ULL, alive);
+            if (out_state_ptr) *out_state_ptr = st;
             out_hp = std::clamp(hp, 0.0f, 100.0f);
             out_alive = (alive != 0) && (hp > 0.01f);
             return true;
+        }
+        return false;
+    };
+
+    static int cached_child_off = -2; // -2=unprobed, -1=direct mref, >=0x10=child offset
+    static int cached_dict_off  = 0x48;
+
+    // 1) Fast path: runtime-decoded 0x1df2598 chain
+    const uint64_t decoded = rt.FollowStateHelper(cli, mref);
+    if (decoded != mref && try_holder_dict(decoded, 0x48ULL)) return true;
+
+    // 2) Fast path: cached auto-probed (child_off, dict_off)
+    if (cached_child_off >= -1) {
+        uint64_t h = mref;
+        if (cached_child_off >= 0x10) {
+            uint64_t ch = 0;
+            if (cli.Read<uint64_t>(mref + static_cast<uint64_t>(cached_child_off), ch))
+                h = byte_mem::Client::UntagUserPtr(ch);
+            else
+                h = 0;
+        }
+        if (try_holder_dict(h, static_cast<uint64_t>(cached_dict_off))) return true;
+    }
+
+    // 3) Direct mref scan (+0x48 first, then +0x10..+0x78)
+    if (try_holder_dict(mref, 0x48ULL)) { cached_child_off = -1; cached_dict_off = 0x48; return true; }
+    for (int doff = 0x10; doff <= 0x78; doff += 8) {
+        if (doff == 0x48) continue;
+        if (try_holder_dict(mref, static_cast<uint64_t>(doff))) {
+            cached_child_off = -1; cached_dict_off = doff;
+            return true;
+        }
+    }
+
+    // 4) 1-hop child scan on mref (+0x10..+0x88) -> dict at +0x48 (or +0x10..+0x68)
+    uint64_t mptrs[16]{};
+    if (cli.ReadRaw(mref + 0x10ULL, mptrs, sizeof(mptrs))) {
+        for (int ci = 0; ci < 16; ++ci) {
+            const uint64_t ch = byte_mem::Client::UntagUserPtr(mptrs[ci]);
+            if (!byte_mem::Client::IsLikelyUserPtr(ch)) continue;
+            if (try_holder_dict(ch, 0x48ULL)) {
+                cached_child_off = 0x10 + ci * 8; cached_dict_off = 0x48;
+                return true;
+            }
+            for (int doff = 0x10; doff <= 0x68; doff += 8) {
+                if (doff == 0x48) continue;
+                if (try_holder_dict(ch, static_cast<uint64_t>(doff))) {
+                    cached_child_off = 0x10 + ci * 8; cached_dict_off = doff;
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -3033,11 +3092,9 @@ static void ReaderThreadMain() {
                                 if (dump_req) {
                                     ws.diag_rt_code = rt_chain.diag_str;
                                     auto dump_subs = [&](const TeamAutoDetector::SampleObj& s) {
-                                        return "s0=[" + HexDumpU32(cli, s.sub0, 0x10, 12) + "] s1=[" +
-                                               HexDumpU32(cli, s.sub1, 0x10, 12) + "] s2=[" +
-                                               HexDumpU32(cli, s.sub2, 0x10, 12) + "] tw=[" +
-                                               HexDumpU32(cli, s.team_wrap, 0x10, 8) + "] pi60=[" +
-                                               HexDumpU32(cli, s.pinfo, 0x60, 10) + "] cs=[" +
+                                        return "s0=[" + HexDumpU32(cli, s.sub0, 0x10, 10) + "] s2_40=[" +
+                                               HexDumpU32(cli, s.sub2, 0x40, 12) + "] tw=[" +
+                                               HexDumpU32(cli, s.team_wrap, 0x10, 8) + "] cs=[" +
                                                HexDumpU32(cli, s.cstate, 0x10, 8) + "]";
                                     };
                                     ws.diag_sub_local = dump_subs(local_samp);
@@ -3209,36 +3266,74 @@ static void ReaderThreadMain() {
             }
         }
 
-        // 4b. Read native AimAssistController telemetry for visibility gating.
+        // 4b. Read native AimAssistController telemetry for visibility gating (with auto-probe + full diag)
         if (byte_mem::Client::IsLikelyUserPtr(ws.local_char)) {
-            uint64_t aac = 0;
-            if (cli.Read<uint64_t>(ws.local_char + 0x1B8ULL, aac)) {
+            static uint64_t cached_aac_off = 0x1B8ULL;
+            auto looks_like_aac = [&](uint64_t cand, uint64_t& out_tgt, float& out_nd, float& out_lt) -> bool {
+                if (!byte_mem::Client::IsLikelyUserPtr(cand)) return false;
+                uint64_t t = 0;
+                float prev_d = -1.0f, cur_d = -1.0f, lt = -1.0f;
+                if (!cli.Read<uint64_t>(cand + 0x10ULL, t) ||
+                    !cli.Read<float>(cand + 0x2CULL, prev_d) ||
+                    !cli.Read<float>(cand + 0x30ULL, cur_d) ||
+                    !cli.Read<float>(cand + 0x34ULL, lt)) return false;
+                if (!std::isfinite(prev_d) || !std::isfinite(cur_d) || !std::isfinite(lt)) return false;
+                if (prev_d < 0.0f || prev_d > 1.05f || cur_d < 0.0f || cur_d > 1.05f || lt < 0.0f || lt > 15.0f) return false;
+                t = byte_mem::Client::UntagUserPtr(t);
+                if (t != 0 && !byte_mem::Client::IsLikelyUserPtr(t)) return false;
+                out_tgt = t; out_nd = cur_d; out_lt = lt;
+                return true;
+            };
+
+            uint64_t aac = 0, tgt = 0;
+            float norm_d = 1.0f, lost_t = 99.0f;
+            bool aac_ok = false;
+
+            if (cli.Read<uint64_t>(ws.local_char + cached_aac_off, aac)) {
                 aac = byte_mem::Client::UntagUserPtr(aac);
-                if (byte_mem::Client::IsLikelyUserPtr(aac)) {
-                    ws.aa_ctrl = aac;
-                    uint64_t tgt = 0;
-                    float norm_d = 1.0f, lost_t = 99.0f;
-                    cli.Read<uint64_t>(aac + 0x10ULL, tgt);
-                    cli.Read<float>(aac + 0x30ULL, norm_d);
-                    cli.Read<float>(aac + 0x34ULL, lost_t);
-                    tgt = byte_mem::Client::UntagUserPtr(tgt);
-                    ws.aa_target = tgt;
-                    ws.aa_norm_dist = std::isfinite(norm_d) ? norm_d : 1.0f;
-                    ws.aa_lost_t = std::isfinite(lost_t) ? lost_t : 99.0f;
-                    ws.aa_has_vis_target =
-                        byte_mem::Client::IsLikelyUserPtr(tgt) &&
-                        ws.aa_lost_t <= 0.06f &&
-                        ws.aa_norm_dist >= 0.0f && ws.aa_norm_dist < 0.995f;
-                    if (dump_req) {
-                        char ab[384];
-                        std::snprintf(ab, sizeof(ab), "ctrl=0x%llX tgt=0x%llX norm=%.3f lost=%.3f vis=%d raw=[%s]",
-                                      static_cast<unsigned long long>(aac),
-                                      static_cast<unsigned long long>(tgt),
-                                      ws.aa_norm_dist, ws.aa_lost_t, ws.aa_has_vis_target ? 1 : 0,
-                                      HexDumpU32(cli, aac, 0x10, 12).c_str());
-                        ws.diag_aa_ctrl = ab;
+                aac_ok = looks_like_aac(aac, tgt, norm_d, lost_t);
+            }
+            if (!aac_ok) {
+                // Scan LocalChar +0x150..+0x268 for AimAssistController*
+                uint64_t lptrs[36]{};
+                if (cli.ReadRaw(ws.local_char + 0x150ULL, lptrs, sizeof(lptrs))) {
+                    for (int pi = 0; pi < 36; ++pi) {
+                        const uint64_t cand = byte_mem::Client::UntagUserPtr(lptrs[pi]);
+                        if (looks_like_aac(cand, tgt, norm_d, lost_t)) {
+                            aac = cand;
+                            cached_aac_off = 0x150ULL + static_cast<uint64_t>(pi) * 8ULL;
+                            aac_ok = true;
+                            break;
+                        }
                     }
                 }
+            }
+
+            if (aac_ok) {
+                ws.aa_ctrl = aac;
+                ws.aa_target = tgt;
+                ws.aa_norm_dist = norm_d;
+                ws.aa_lost_t = lost_t;
+                ws.aa_has_vis_target =
+                    byte_mem::Client::IsLikelyUserPtr(tgt) &&
+                    ws.aa_lost_t <= 0.08f &&
+                    ws.aa_norm_dist >= 0.0f && ws.aa_norm_dist < 0.995f;
+            }
+            if (dump_req) {
+                char ab[512];
+                if (aac_ok) {
+                    std::snprintf(ab, sizeof(ab), "off=0x%llX ctrl=0x%llX tgt=0x%llX norm=%.3f lost=%.3f vis=%d raw=[%s]",
+                                  static_cast<unsigned long long>(cached_aac_off),
+                                  static_cast<unsigned long long>(aac),
+                                  static_cast<unsigned long long>(tgt),
+                                  ws.aa_norm_dist, ws.aa_lost_t, ws.aa_has_vis_target ? 1 : 0,
+                                  HexDumpU32(cli, aac, 0x10, 12).c_str());
+                } else {
+                    std::snprintf(ab, sizeof(ab), "NOT_FOUND (lc+0x1B8=0x%llX) lc180=[%s]",
+                                  static_cast<unsigned long long>(aac),
+                                  HexDumpU32(cli, ws.local_char, 0x180, 18).c_str());
+                }
+                ws.diag_aa_ctrl = ab;
             }
         }
 
@@ -3982,7 +4077,7 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
                 BoneSeg3D fallback_segs[kMaxSkelSegs]{};
                 const BoneSeg3D* segs_ptr = e.skel;
                 int skel_cnt = e.skel_cnt;
-                if (!e.has_real_rig || skel_cnt < 4) {
+                if (cfg.esp_skel_mode == 0 || !e.has_real_rig || skel_cnt < 4) {
                     BuildHumanoidSkeleton3D(e.head, e.box_top, e.root, live_cam_pos, fallback_segs, skel_cnt);
                     segs_ptr = fallback_segs;
                 }
@@ -4360,7 +4455,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 1.7", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 1.8", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
@@ -4596,6 +4691,12 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                 }
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
+                if (DrawPillBtn(rd, "##v_skm", cfg.esp_skel_mode == 0 ? "Skeleton: Clean" : "Skeleton: Raw Rig",
+                                rw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.esp_skel_mode = (cfg.esp_skel_mode == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 8.0f * S));
                 static const char* kLineLbl[3] = { "Snapline: Top", "Snapline: Center", "Snapline: Bottom" };
                 if (DrawPillBtn(rd, "##v_lnt", kLineLbl[std::clamp(cfg.esp_line_target, 0, 2)],
                                 rw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
@@ -4610,11 +4711,12 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Safe Aimlock (Auto-Cal)", true);
                 ImGui::Dummy(ImVec2(1, 20.0f * S));
                 char calbuf[96];
+                const char* los_lbl = (ws.aa_ctrl == 0) ? "NO CTRL" : (ws.aa_has_vis_target ? "VISIBLE" : "WALL/NONE");
                 std::snprintf(calbuf, sizeof(calbuf), "Cal: %s | LOS: %s",
-                              ws.look_cal_ok ? "READY" : "WAIT",
-                              ws.aa_has_vis_target ? "VISIBLE" : "WALL/NONE");
-                DrawUiText(rd, ImGui::GetCursorScreenPos(), 12.2f * S,
-                           ws.aa_has_vis_target ? IM_COL32(58, 218, 128, 255) : muted, calbuf, true);
+                              ws.look_cal_ok ? "READY" : "WAIT", los_lbl);
+                const ImU32 los_col = ws.aa_has_vis_target ? IM_COL32(58, 218, 128, 255)
+                                    : (ws.aa_ctrl == 0 ? IM_COL32(246, 178, 56, 255) : muted);
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 12.2f * S, los_col, calbuf, true);
                 ImGui::Dummy(ImVec2(1, 18.0f * S));
                 DrawToggleRow(rd, "##al_en",  "Enable Soft Aimlock", cfg.aim_lock_enabled, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
                 DrawToggleRow(rd, "##al_vis", "Visible Only (No Wall)", cfg.aim_vis_only, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
@@ -4637,12 +4739,15 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
                 if (DrawPillBtn(rd, "##cb_on", "One-Tap: Safe Lock + Recoil", rw, 40.0f * S, S,
                                 WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
-                    cfg.aim_lock_enabled = true; cfg.aim_touch_only = true; cfg.aim_right_only = true; cfg.aim_smooth = 0.44f;
+                    cfg.aa_native_enabled = true;
+                    cfg.aa_cone_radius = 9.5f; cfg.aa_pull_mult = 3.8f; cfg.aa_friction_str = 0.55f;
+                    cfg.aa_max_friction = 0.48f; cfg.aa_lock_ret = 0.70f;
+                    cfg.aim_lock_enabled = true; cfg.aim_vis_only = true; cfg.aim_touch_only = true;
+                    cfg.aim_right_only = true; cfg.aim_smooth = 0.42f;
                     cfg.fov_radius = 85.0f;
                     cfg.recoil_enabled = true; cfg.recoil_reduce = 0.60f;
-                    cfg.aa_native_enabled = false;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
-                    SetToast("Safe Lock + Pitch Recoil ON");
+                    SetToast("Native AA + Vis-Lock + Recoil ON");
                 }
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
                 if (DrawPillBtn(rd, "##cb_off", "Restore All Combat (OFF)", rw, 40.0f * S, S,
