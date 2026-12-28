@@ -1199,6 +1199,14 @@ struct CopsRuntimeIl2CppChain {
     uint64_t team_wrapper_read_rva = 0;
     uint32_t team_pinfo_offs[3]{};
     int team_pinfo_cnt = 0;
+    // Live Delegate getter decoded from *(tw + 0x10) -> method_ptr (+0x10)
+    bool del_init = false;
+    uint64_t del_fn_va = 0;
+    uint32_t del_ldr_offs[3]{};
+    int del_ldr_cnt = 0;
+    uint32_t del_val_off = 0;
+    int del_val_size = 0; // 1=ldrb, 4=ldr w, 8=ldr x
+    std::string del_diag;
     std::string diag_str;
 
     static bool DecodeLdrImm64(uint32_t w, uint32_t& rt, uint32_t& rn, uint32_t& imm) {
@@ -1260,6 +1268,12 @@ struct CopsRuntimeIl2CppChain {
         team_wrapper_read_rva = 0;
         state_helper_cnt = 0;
         team_pinfo_cnt = 0;
+        del_init = false;
+        del_fn_va = 0;
+        del_ldr_cnt = 0;
+        del_val_off = 0;
+        del_val_size = 0;
+        del_diag.clear();
         diag_str.clear();
         if (il2cpp_base == 0) return;
 
@@ -1344,6 +1358,118 @@ struct CopsRuntimeIl2CppChain {
 
     uint64_t FollowTeamGetter(const byte_mem::Client& cli, uint64_t pinfo) const {
         return FollowChain(cli, pinfo, team_pinfo_offs, team_pinfo_cnt);
+    }
+
+    // Extract m_target from TeamWrap (+0x10 -> Delegate -> +0x20) and lazily decode Delegate::method_ptr (+0x10)
+    uint64_t ResolveTeamDelegateTarget(const byte_mem::Client& cli, uint64_t tw, uint64_t il2cpp_base, uint64_t il2cpp_end) {
+        if (!byte_mem::Client::IsLikelyUserPtr(tw)) return 0;
+        uint64_t del_obj = 0;
+        if (!cli.Read<uint64_t>(tw + 0x10ULL, del_obj)) return 0;
+        del_obj = byte_mem::Client::UntagUserPtr(del_obj);
+        if (!byte_mem::Client::IsLikelyUserPtr(del_obj)) return 0;
+
+        uint64_t target = 0;
+        if (cli.Read<uint64_t>(del_obj + 0x20ULL, target)) {
+            target = byte_mem::Client::UntagUserPtr(target);
+            if (!byte_mem::Client::IsLikelyUserPtr(target)) target = 0;
+        }
+
+        if (!del_init && il2cpp_base != 0) {
+            uint64_t fn_va = 0;
+            if (cli.Read<uint64_t>(del_obj + 0x10ULL, fn_va)) {
+                fn_va = byte_mem::Client::UntagUserPtr(fn_va);
+                const uint64_t hi = (il2cpp_end > il2cpp_base) ? il2cpp_end : (il2cpp_base + (128ULL << 20));
+                if (fn_va >= il2cpp_base && fn_va < hi) {
+                    del_init = true;
+                    del_fn_va = fn_va;
+                    uint32_t ins[24]{};
+                    if (ReadCodeRaw(cli, fn_va, ins, sizeof(ins))) {
+                        std::string hx;
+                        char hb[24];
+                        for (int i = 0; i < 16; ++i) {
+                            std::snprintf(hb, sizeof(hb), "%s%08X", i ? " " : "", ins[i]);
+                            hx += hb;
+                        }
+                        // Decode simple getter chain starting from x0 (m_target)
+                        uint32_t cur_reg = 0;
+                        for (int i = 0; i < 20; ++i) {
+                            const uint32_t w = ins[i];
+                            if (w == 0xD65F03C0U) break; // RET
+                            if ((w & 0xFFE0FFE0U) == 0xAA0003E0U) { // MOV Xd, Xm
+                                const uint32_t rd = w & 0x1FU, rm = (w >> 16) & 0x1FU;
+                                if (rm == cur_reg && rd != 31) { cur_reg = rd; continue; }
+                            }
+                            uint32_t rt = 0, rn = 0, imm = 0;
+                            if (DecodeLdrImm64(w, rt, rn, imm) && rn == cur_reg && imm >= 0x10U && imm <= 0x200U) {
+                                // Check if next insn is RET -> this load IS the return value (ptr64)
+                                if (i + 1 < 20 && ins[i + 1] == 0xD65F03C0U && rt == 0) {
+                                    del_val_off = imm; del_val_size = 8;
+                                    break;
+                                }
+                                if (del_ldr_cnt < 3) del_ldr_offs[del_ldr_cnt++] = imm;
+                                cur_reg = rt;
+                                continue;
+                            }
+                            // LDRB Wt, [Xn, #imm]
+                            if ((w & 0xFFC00000U) == 0x39400000U) {
+                                rt = w & 0x1FU; rn = (w >> 5) & 0x1FU; imm = (w >> 10) & 0xFFFU;
+                                if (rn == cur_reg && imm >= 0x10U && imm <= 0x200U) {
+                                    del_val_off = imm; del_val_size = 1;
+                                    break;
+                                }
+                            }
+                            // LDR Wt, [Xn, #imm]
+                            if ((w & 0xFFC00000U) == 0xB9400000U) {
+                                rt = w & 0x1FU; rn = (w >> 5) & 0x1FU; imm = ((w >> 10) & 0xFFFU) * 4U;
+                                if (rn == cur_reg && imm >= 0x10U && imm <= 0x200U) {
+                                    del_val_off = imm; del_val_size = 4;
+                                    break;
+                                }
+                            }
+                        }
+                        char db[160];
+                        std::snprintf(db, sizeof(db), "delRva=0x%llX hops=%d valOff=0x%X(sz%d)",
+                                      static_cast<unsigned long long>(fn_va - il2cpp_base),
+                                      del_ldr_cnt, del_val_off, del_val_size);
+                        del_diag = std::string(db) + "\n  delHex: " + hx;
+                    }
+                }
+            }
+        }
+        return target;
+    }
+
+    bool ReadExactTeamFromDelegate(const byte_mem::Client& cli, uint64_t tw_target, int64_t& out_team) const {
+        if (!del_init || del_val_size == 0 || !byte_mem::Client::IsLikelyUserPtr(tw_target)) return false;
+        uint64_t cur = tw_target;
+        for (int i = 0; i < del_ldr_cnt; ++i) {
+            uint64_t nxt = 0;
+            if (!cli.Read<uint64_t>(cur + del_ldr_offs[i], nxt)) return false;
+            nxt = byte_mem::Client::UntagUserPtr(nxt);
+            if (!byte_mem::Client::IsLikelyUserPtr(nxt)) return false;
+            cur = nxt;
+        }
+        if (del_val_size == 1) {
+            uint8_t b = 0;
+            if (!cli.Read<uint8_t>(cur + del_val_off, b) || b > 16) return false;
+            out_team = static_cast<int64_t>(b);
+            return true;
+        }
+        if (del_val_size == 4) {
+            int32_t v = 0;
+            if (!cli.Read<int32_t>(cur + del_val_off, v) || v < 0 || v > 16) return false;
+            out_team = static_cast<int64_t>(v);
+            return true;
+        }
+        if (del_val_size == 8) {
+            uint64_t p = 0;
+            if (!cli.Read<uint64_t>(cur + del_val_off, p)) return false;
+            p = byte_mem::Client::UntagUserPtr(p);
+            if (!byte_mem::Client::IsLikelyUserPtr(p)) return false;
+            out_team = static_cast<int64_t>(p);
+            return true;
+        }
+        return false;
     }
 };
 
@@ -1805,12 +1931,12 @@ static bool ReadCopsCharStateHpAlive(const byte_mem::Client& cli, const CopsRunt
 //   - Requires 30 consecutive frames (~300ms) with ZERO per-player flips before locking!
 //   - Permanently blacklists any field that flips mid-life or drops too many players!
 struct TeamAutoDetector {
-    static constexpr size_t kScanBytes = 0x100;
+    static constexpr size_t kMaxBufBytes = 0xE0;
     uint64_t match_master = 0;
     int32_t cached_local_pid = -1;
     uint64_t last_local_char = 0;
 
-    int locked_src = 0; // 1=Sub0, 2=Sub1, 3=Sub2, 4=CharState, 5=TeamWrap(0x1d9cbbc), 6=PlayerInfo
+    int locked_src = 0; // 1=Sub0, 2=Sub1, 3=Sub2, 4=CharState, 5=DelTarget(twp+0x20), 6=PlayerInfo, 7=ExactDelegate
     int locked_off = -1;
     int locked_kind = 0; // 0=int32, 1=byte, 2=obscured_xor, 3=ptr64
     int64_t locked_local_val = -1;
@@ -1830,6 +1956,7 @@ struct TeamAutoDetector {
         uint64_t sub2 = 0;
         uint64_t cstate = 0;
         uint64_t team_wrap = 0;
+        uint64_t tw_target = 0; // *( *(tw + 0x10) + 0x20 ) — Delegate::m_target
         uint64_t pinfo = 0;
     };
 
@@ -1842,9 +1969,19 @@ struct TeamAutoDetector {
         if (src == 2) return s.sub1;
         if (src == 3) return s.sub2;
         if (src == 4) return s.cstate;
-        if (src == 5) return s.team_wrap;
+        if (src == 5) return s.tw_target;
         if (src == 6) return s.pinfo;
         return 0;
+    }
+
+    // Strict per-object byte bounds — NEVER over-read into adjacent GC heap objects!
+    static int SafeScanLimit(int src) {
+        if (src == 5) return 0x48; // Delegate m_target closure
+        if (src == 3) return 0x70; // Sub2 (verified +0x30 / +0x60)
+        if (src == 1 || src == 2) return 0x60;
+        if (src == 6) return 0x60; // PlayerInfo (+0x60.. is zero)
+        if (src == 4) return 0xD8; // CharState
+        return 0x40;
     }
 
     void Reset() {
@@ -1859,27 +1996,29 @@ struct TeamAutoDetector {
     }
 
     void InvalidateAndBlacklistLocked() {
-        if (IsLocked()) blacklist[MakeKey(locked_src, locked_off, locked_kind)] = true;
+        if (IsLocked() && locked_src != 7) blacklist[MakeKey(locked_src, locked_off, locked_kind)] = true;
         locked_src = 0; locked_off = -1; locked_kind = 0; locked_local_val = -1;
         confirm_hits = 0; cand_src = 0;
         cand_pid_vals.clear();
     }
 
-    static bool ExtractFromBuf(const uint8_t* buf, int off, int kind, int64_t& out_v) {
+    static bool ExtractFromBuf(const uint8_t* buf, int lim, int off, int kind, int64_t& out_v) {
         if (kind == 0) {
+            if (off + 4 > lim) return false;
             int32_t v = 0; std::memcpy(&v, buf + off, 4);
             if (v < 0 || v > 16) return false;
             out_v = v;
             return true;
         }
         if (kind == 1) {
+            if (off + 1 > lim) return false;
             const uint8_t b = buf[off];
             if (b > 16) return false;
             out_v = b;
             return true;
         }
         if (kind == 2) {
-            if (off + 8 > static_cast<int>(kScanBytes)) return false;
+            if (off + 8 > lim) return false;
             uint32_t k = 0, h = 0;
             std::memcpy(&k, buf + off, 4);
             std::memcpy(&h, buf + off + 4, 4);
@@ -1890,7 +2029,7 @@ struct TeamAutoDetector {
             return true;
         }
         if (kind == 3) {
-            if (off + 8 > static_cast<int>(kScanBytes)) return false;
+            if (off + 8 > lim) return false;
             uint64_t p = 0; std::memcpy(&p, buf + off, 8);
             p = byte_mem::Client::UntagUserPtr(p);
             if (!byte_mem::Client::IsLikelyUserPtr(p)) return false;
@@ -1930,11 +2069,18 @@ struct TeamAutoDetector {
         return false;
     }
 
-    bool IsLocked() const { return locked_src > 0 && locked_off >= 0x10 && locked_local_val >= 0; }
+    bool IsLocked() const { return locked_src > 0 && locked_off >= 0 && locked_local_val >= 0; }
 
-    bool ReadEntityTeam(const byte_mem::Client& cli, const SampleObj& s,
+    bool ReadEntityTeam(const byte_mem::Client& cli, const CopsRuntimeIl2CppChain& rt, const SampleObj& s,
                         int64_t& out_team, bool& out_same_team) const {
         if (!IsLocked()) return false;
+        if (locked_src == 7) {
+            int64_t v = -1;
+            if (!rt.ReadExactTeamFromDelegate(cli, s.tw_target, v)) return false;
+            out_team = v;
+            out_same_team = (v == locked_local_val);
+            return true;
+        }
         const uint64_t obj = PickObj(s, locked_src);
         int64_t v = -1;
         if (!ReadValLive(cli, obj, locked_off, locked_kind, v)) return false;
@@ -1943,16 +2089,41 @@ struct TeamAutoDetector {
         return true;
     }
 
-    void Update(const byte_mem::Client& cli, uint64_t master_inst, uint64_t cur_local_char,
+    void Update(const byte_mem::Client& cli, const CopsRuntimeIl2CppChain& rt,
+                uint64_t master_inst, uint64_t cur_local_char,
                 const SampleObj& local_s, const std::vector<SampleObj>& others) {
         if (master_inst != 0 && master_inst != match_master) {
             Reset();
             match_master = master_inst;
         }
         if (local_s.pid > 0) cached_local_pid = local_s.pid;
+
+        // Tier-0: Exact Runtime-Decoded Team Delegate (zero heuristic scanning!)
+        {
+            int64_t lv = -1;
+            if (rt.ReadExactTeamFromDelegate(cli, local_s.tw_target, lv)) {
+                int same_c = 0, diff_c = 0;
+                for (const auto& o : others) {
+                    int64_t ov = -1;
+                    if (rt.ReadExactTeamFromDelegate(cli, o.tw_target, ov)) {
+                        if (ov == lv) ++same_c; else ++diff_c;
+                    }
+                }
+                if (diff_c >= 1 && (same_c + diff_c) >= 2) {
+                    locked_src = 7;
+                    locked_off = static_cast<int>(rt.del_val_off);
+                    locked_kind = (rt.del_val_size == 1) ? 1 : (rt.del_val_size == 8 ? 3 : 0);
+                    locked_local_val = lv;
+                    last_local_char = cur_local_char;
+                    return;
+                }
+            }
+        }
+
         if (others.size() < 3) return;
 
         if (IsLocked()) {
+            if (locked_src == 7) return;
             const uint64_t lobj = PickObj(local_s, locked_src);
             int64_t lv = -1;
             if (cur_local_char != 0 && ReadValLive(cli, lobj, locked_off, locked_kind, lv)) {
@@ -1970,32 +2141,33 @@ struct TeamAutoDetector {
                     if (ov == locked_local_val) ++same_c; else ++diff_c;
                 }
             }
-            if ((same_c + diff_c) >= 6 && (diff_c == 0 || same_c == 0)) {
+            if ((same_c + diff_c) >= 4 && (diff_c == 0 || same_c == 0)) {
                 InvalidateAndBlacklistLocked();
             }
             return;
         }
 
-        // Priority scan: 5=TeamWrap, 1..3=Sub0..2, 6=PlayerInfo, 4=CharState
-        static constexpr int kSrcOrder[6] = { 5, 1, 2, 3, 6, 4 };
+        // Tier-1 safe bounded scan: 5=DelTarget(twp+0x20), 3=Sub2(verified +0x60), 1..2=Sub0..1, 6=PlayerInfo, 4=CharState
+        static constexpr int kSrcOrder[6] = { 5, 3, 1, 2, 6, 4 };
         int best_src = 0, best_off = -1, best_kind = 0, best_score = -1;
         int64_t best_lv = -1;
 
         for (int src : kSrcOrder) {
             const uint64_t lobj = PickObj(local_s, src);
             if (!byte_mem::Client::IsLikelyUserPtr(lobj)) continue;
+            const int lim = SafeScanLimit(src);
 
-            uint8_t lbuf[kScanBytes]{};
-            if (!cli.ReadRaw(lobj, lbuf, static_cast<uint32_t>(kScanBytes))) continue;
+            uint8_t lbuf[kMaxBufBytes]{};
+            if (!cli.ReadRaw(lobj, lbuf, static_cast<uint32_t>(lim))) continue;
 
-            struct OtherBuf { int32_t pid; std::array<uint8_t, kScanBytes> buf; };
+            struct OtherBuf { int32_t pid; std::array<uint8_t, kMaxBufBytes> buf; };
             std::vector<OtherBuf> obufs;
             obufs.reserve(others.size());
             for (const auto& o : others) {
                 const uint64_t oo = PickObj(o, src);
                 if (!byte_mem::Client::IsLikelyUserPtr(oo)) continue;
                 OtherBuf ob{}; ob.pid = o.pid;
-                if (cli.ReadRaw(oo, ob.buf.data(), static_cast<uint32_t>(kScanBytes))) obufs.push_back(std::move(ob));
+                if (cli.ReadRaw(oo, ob.buf.data(), static_cast<uint32_t>(lim))) obufs.push_back(std::move(ob));
             }
             if (obufs.size() < 3) continue;
 
@@ -2003,13 +2175,13 @@ struct TeamAutoDetector {
                 if (blacklist.count(MakeKey(src, off, kind))) return;
                 if (src == 6 && off >= 0x30 && off < 0x48) return; // skip accountId / per-player token
                 int64_t lv = -1;
-                if (!ExtractFromBuf(lbuf, off, kind, lv)) return;
+                if (!ExtractFromBuf(lbuf, lim, off, kind, lv)) return;
 
                 int same_cnt = 0, diff_cnt = 0;
                 int64_t other_val = -1;
                 for (const auto& ob : obufs) {
                     int64_t ov = -1;
-                    if (!ExtractFromBuf(ob.buf.data(), off, kind, ov)) return;
+                    if (!ExtractFromBuf(ob.buf.data(), lim, off, kind, ov)) return;
                     if (ov == lv) {
                         ++same_cnt;
                     } else {
@@ -2020,14 +2192,14 @@ struct TeamAutoDetector {
                 }
                 if (same_cnt < 1 || diff_cnt < 2 || other_val < 0) return;
                 const int imbalance = std::abs((same_cnt + 1) - diff_cnt);
-                if (imbalance > 4) return; // allows mid-respawn TDM lobbies (e.g. 5v3 alive)
+                if (imbalance > 4) return;
 
                 int kind_bonus = 8;
                 if (kind == 3) kind_bonus = 35;
                 else if (kind == 2) kind_bonus = 30;
                 else if (kind == 0) kind_bonus = 20;
 
-                const int src_bonus = (src == 5) ? 75 : ((src <= 3 || src == 6) ? 40 : 25);
+                const int src_bonus = (src == 5) ? 75 : (src == 3 ? 55 : ((src <= 2 || src == 6) ? 40 : 25));
                 const int score = src_bonus + kind_bonus + (60 - imbalance * 12);
                 if (score > best_score) {
                     best_score = score;
@@ -2038,10 +2210,10 @@ struct TeamAutoDetector {
                 }
             };
 
-            for (int off = 0x10; off + 8 <= static_cast<int>(kScanBytes); off += 8) eval_cand(off, 3);
-            for (int off = 0x10; off + 8 <= static_cast<int>(kScanBytes); off += 4) eval_cand(off, 2);
-            for (int off = 0x10; off + 4 <= static_cast<int>(kScanBytes); off += 4) eval_cand(off, 0);
-            for (int off = 0x10; off < static_cast<int>(kScanBytes); ++off)         eval_cand(off, 1);
+            for (int off = 0x10; off + 8 <= lim; off += 8) eval_cand(off, 3);
+            for (int off = 0x10; off + 8 <= lim; off += 4) eval_cand(off, 2);
+            for (int off = 0x10; off + 4 <= lim; off += 4) eval_cand(off, 0);
+            for (int off = 0x10; off < lim; ++off)         eval_cand(off, 1);
         }
 
         if (best_src > 0) {
@@ -3028,6 +3200,7 @@ static void ReaderThreadMain() {
                                     read_pinfo_subs(ws.local_char, local_pinfo, local_samp.sub0, local_samp.sub1, local_samp.sub2, local_acc);
                                     local_samp.pinfo = local_pinfo;
                                     local_samp.team_wrap = rt_chain.FollowTeamGetter(cli, local_pinfo);
+                                    local_samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, local_samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
                                     float lhp = 100.0f; bool lalive = true;
                                     ReadCopsCharStateHpAlive(cli, rt_chain, ws.local_char, eff_local_pid, lhp, lalive, &local_samp.cstate);
                                 }
@@ -3076,13 +3249,14 @@ static void ReaderThreadMain() {
                                     read_pinfo_subs(bc, acr.pinfo, acr.samp.sub0, acr.samp.sub1, acr.samp.sub2, acr.account_id);
                                     acr.samp.pinfo = acr.pinfo;
                                     acr.samp.team_wrap = rt_chain.FollowTeamGetter(cli, acr.pinfo);
+                                    acr.samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, acr.samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
 
                                     det_others.push_back(acr.samp);
                                     raw_chars.push_back(acr);
                                 }
 
                                 // Strict Invariant TeamAutoDetector v2 (ONLY Sub0/Sub1/Sub2/CharState — NEVER dynamic BaseChar!)
-                                team_det.Update(cli, ws.master_inst, ws.local_char, local_samp, det_others);
+                                team_det.Update(cli, rt_chain, ws.master_inst, ws.local_char, local_samp, det_others);
                                 ws.team_det_locked    = team_det.IsLocked();
                                 ws.team_det_src       = team_det.locked_src;
                                 ws.team_det_off       = team_det.locked_off;
@@ -3091,17 +3265,17 @@ static void ReaderThreadMain() {
 
                                 if (dump_req) {
                                     ws.diag_rt_code = rt_chain.diag_str;
+                                    if (!rt_chain.del_diag.empty()) ws.diag_rt_code += "\n  " + rt_chain.del_diag;
                                     auto dump_subs = [&](const TeamAutoDetector::SampleObj& s) {
-                                        uint64_t twp = 0;
-                                        if (byte_mem::Client::IsLikelyUserPtr(s.team_wrap) &&
-                                            cli.Read<uint64_t>(s.team_wrap + 0x10ULL, twp)) {
-                                            twp = byte_mem::Client::UntagUserPtr(twp);
+                                        uint64_t cs30p = 0, cs58p = 0;
+                                        if (byte_mem::Client::IsLikelyUserPtr(s.cstate)) {
+                                            if (cli.Read<uint64_t>(s.cstate + 0x30ULL, cs30p)) cs30p = byte_mem::Client::UntagUserPtr(cs30p);
+                                            if (cli.Read<uint64_t>(s.cstate + 0x58ULL, cs58p)) cs58p = byte_mem::Client::UntagUserPtr(cs58p);
                                         }
-                                        return "tw=[" + HexDumpU32(cli, s.team_wrap, 0x10, 6) +
-                                               "] twp=[" + HexDumpU32(cli, twp, 0x10, 8) +
-                                               "] cs30=[" + HexDumpU32(cli, s.cstate, 0x30, 16) +
-                                               "] cs70=[" + HexDumpU32(cli, s.cstate, 0x70, 20) +
-                                               "] csC0=[" + HexDumpU32(cli, s.cstate, 0xC0, 12) + "]";
+                                        return "twt=[" + HexDumpU32(cli, s.tw_target, 0x10, 14) +
+                                               "] s2_60=[" + HexDumpU32(cli, s.sub2, 0x58, 6) +
+                                               "] cs30p=[" + HexDumpU32(cli, cs30p, 0x10, 12) +
+                                               "] cs58p=[" + HexDumpU32(cli, cs58p, 0x10, 12) + "]";
                                     };
                                     ws.diag_sub_local = dump_subs(local_samp);
                                     if (raw_chars.size() >= 1) ws.diag_sub_ent0 = dump_subs(raw_chars[0].samp);
@@ -3115,7 +3289,7 @@ static void ReaderThreadMain() {
 
                                     int64_t det_team = -1;
                                     bool same_team = false;
-                                    if (team_det.ReadEntityTeam(cli, rc.samp, det_team, same_team)) {
+                                    if (team_det.ReadEntityTeam(cli, rt_chain, rc.samp, det_team, same_team)) {
                                         if (cfg.esp_invert_team) same_team = !same_team;
                                         if (same_team && !cfg.esp_ffa_all) { ++ws.drop_team; continue; }
                                     }
@@ -4439,7 +4613,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 1.9", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.0", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
