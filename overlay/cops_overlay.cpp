@@ -180,30 +180,31 @@ struct OverlayConfig {
     bool esp_count = false;
     bool esp_alert = false;
     bool esp_threat_warn = false;
-    bool esp_ffa_all = false;    // Show all players (Deathmatch / Gun Game / FFA)
+    bool esp_ffa_all = false;     // Show all players (Deathmatch / Gun Game / FFA)
+    bool esp_invert_team = false; // Flip PlayerView +0x91 enemy/ally polarity if needed
     float threat_dist_m = 25.0f;
     float max_dist = 200.0f;
     bool crosshair_fov = false;
     int crosshair_type = 0;      // 0=Circle, 1=Plus, 2=Cross
-    float fov_radius = 135.0f;
+    float fov_radius = 95.0f;
 
     // Native 5-Getter COW AimAssistConfigTouch (Strictly OFF on boot; auto-restores on OFF/Panic/Exit!)
     bool aa_native_enabled = false;
     float aa_cone_radius   = 9.5f;  // Vanilla 3.0f  (3.0 .. 22.0)
     float aa_pull_mult     = 3.8f;  // Vanilla 0.5f  (0.5 .. 8.0)
-    float aa_friction_str  = 0.55f; // Vanilla 0.3f  (0.2 .. 2.0) — crisp, not muddy
-    float aa_max_friction  = 0.48f; // Vanilla 0.5f  (0.20 .. 0.80) — keeps swipe snappy
+    float aa_friction_str  = 0.55f; // Vanilla 0.3f  (0.2 .. 2.0)
+    float aa_max_friction  = 0.48f; // Vanilla 0.5f  (0.20 .. 0.80)
     float aa_lock_ret      = 1.80f; // Vanilla 0.5f  (0.5 .. 4.0)
 
-    // External Soft Aimlock (Pitch/Yaw Euler Pull on LocalPlayerCharacter +0x274/+0x278 — OFF on boot!)
+    // External Soft Aimlock (Camera-relative Pitch/Yaw on verified LocalPlayerCharacter — OFF on boot!)
     bool aim_lock_enabled = false;
     bool aim_touch_only   = true;   // Passive safety filter: only pulls while screen is touched
     int aim_target_bone   = 0;      // 0=Head, 1=Chest
-    float aim_smooth      = 0.42f;  // Blend factor per tick (0.05 .. 0.90)
+    float aim_smooth      = 0.36f;  // Blend factor per tick (0.05 .. 0.85)
 
-    // External Recoil Dampener (WeaponRecoilState +0x48 — OFF on boot!)
+    // Safe Pitch Recoil Control (zero unverified heap pointer writes — OFF on boot!)
     bool recoil_enabled   = false;
-    float recoil_reduce   = 0.65f;  // 0.0 .. 1.0 (fraction damped)
+    float recoil_reduce   = 0.55f;  // 0.0 .. 1.0 (fraction of upward pitch kick damped)
 
     // Draggable 2D Circular Mini-Radar (OFF on boot!)
     bool radar_enabled = false;
@@ -231,11 +232,14 @@ struct EnemySnap {
     float max_hp = 100.0f;
     int32_t player_id = -1;
     int32_t team_id = -1;
+    uint8_t team_flag91 = 0;
     std::string nick;
     std::string skill_tag;
-    byte_mem::Vec3 head{};
-    byte_mem::Vec3 root{};
-    byte_mem::Vec3 vel{}; // EMA m/s for 120Hz render-time micro-extrapolation
+    byte_mem::Vec3 head{};    // True head center (~root.y + eye_h + 0.06m)
+    byte_mem::Vec3 box_top{}; // Top of helmet (~root.y + eye_h + 0.22m)
+    byte_mem::Vec3 root{};    // Bottom of feet on floor
+    byte_mem::Vec3 vel{};     // EMA m/s for 120Hz render-time micro-extrapolation
+    float eye_h = 1.47f;
     float dist = 0.0f;
     int skel_cnt = 0;
     BoneSeg3D skel[kMaxSkelSegs]{};
@@ -258,9 +262,23 @@ struct WorldSnapshot {
     uint64_t cam_mgr = 0;
     uint64_t char_dict_mgr = 0;
     uint64_t local_char = 0;
+    uint64_t local_char_cls = 0;
+    uint64_t enemy_char_cls = 0;
+    bool     local_from_lvm = false;
     uint64_t native_cam = 0;
     uint64_t cam_static_fields = 0;
     uint64_t master_dump[10]{};
+    bool has_w2c = false;
+    byte_mem::Vec3 cam_right{1.0f, 0.0f, 0.0f};
+    byte_mem::Vec3 cam_up{0.0f, 1.0f, 0.0f};
+    byte_mem::Vec3 cam_fwd3{0.0f, 0.0f, 1.0f};
+    float cam_world_yaw = 0.0f;
+    float cam_world_pitch_up = 0.0f;
+    float local_cur_pitch = 0.0f;
+    float local_cur_yaw = 0.0f;
+    bool  look_cal_ok = false;
+    float look_yaw_sign = 1.0f;
+    float look_pitch_sign = -1.0f;
     int vp_source = 0; // 0=none, 1=native_cam(P*V), 2=native_cam(prevVP), 3=static_mat
     uint64_t vp_static_off = 0;
     int32_t local_pid = -1;
@@ -498,8 +516,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "esp_health=%d\nesp_name=%d\nesp_distance=%d\nesp_line=%d\nesp_line_target=%d\n",
                  c.esp_health ? 1 : 0, c.esp_name ? 1 : 0, c.esp_distance ? 1 : 0,
                  c.esp_line ? 1 : 0, c.esp_line_target);
-    std::fprintf(f, "esp_count=%d\nesp_alert=%d\nesp_threat_warn=%d\nesp_ffa_all=%d\nthreat_dist_m=%.1f\nmax_dist=%.1f\n",
-                 c.esp_count ? 1 : 0, c.esp_alert ? 1 : 0, c.esp_threat_warn ? 1 : 0, c.esp_ffa_all ? 1 : 0,
+    std::fprintf(f, "esp_count=%d\nesp_alert=%d\nesp_threat_warn=%d\nesp_ffa_all=%d\nesp_invert_team=%d\nthreat_dist_m=%.1f\nmax_dist=%.1f\n",
+                 c.esp_count ? 1 : 0, c.esp_alert ? 1 : 0, c.esp_threat_warn ? 1 : 0, c.esp_ffa_all ? 1 : 0, c.esp_invert_team ? 1 : 0,
                  c.threat_dist_m, c.max_dist);
     std::fprintf(f, "crosshair_fov=%d\ncrosshair_type=%d\nfov_radius=%.1f\n",
                  c.crosshair_fov ? 1 : 0, c.crosshair_type, c.fov_radius);
@@ -554,11 +572,12 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.esp_alert = gi("esp_alert", 0) != 0;
     c.esp_threat_warn = gi("esp_threat_warn", 0) != 0;
     c.esp_ffa_all = gi("esp_ffa_all", 0) != 0;
+    c.esp_invert_team = gi("esp_invert_team", 0) != 0;
     c.threat_dist_m = std::clamp(gf("threat_dist_m", 25.0f), 8.0f, 80.0f);
     c.max_dist = std::clamp(gf("max_dist", 200.0f), 40.0f, 400.0f);
     c.crosshair_fov = gi("crosshair_fov", 0) != 0;
     c.crosshair_type = std::clamp(gi("crosshair_type", 0), 0, 2);
-    c.fov_radius = std::clamp(gf("fov_radius", 135.0f), 40.0f, 350.0f);
+    c.fov_radius = std::clamp(gf("fov_radius", 95.0f), 35.0f, 320.0f);
 
     // Strict All-OFF Combat boot (load tuning sliders only, NEVER auto-enable combat writes on boot!)
     c.aa_native_enabled = false;
@@ -571,8 +590,8 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.aa_lock_ret       = std::clamp(gf("aa_lock", 1.80f), 0.5f, 4.0f);
     c.aim_touch_only    = gi("aim_touch_only", 1) != 0;
     c.aim_target_bone   = std::clamp(gi("aim_target_bone", 0), 0, 1);
-    c.aim_smooth        = std::clamp(gf("aim_smooth", 0.42f), 0.05f, 0.90f);
-    c.recoil_reduce     = std::clamp(gf("recoil_reduce", 0.65f), 0.0f, 1.0f);
+    c.aim_smooth        = std::clamp(gf("aim_smooth", 0.36f), 0.05f, 0.85f);
+    c.recoil_reduce     = std::clamp(gf("recoil_reduce", 0.55f), 0.0f, 1.0f);
 
     c.radar_enabled = gi("radar_enabled", 0) != 0;
     c.radar_rotate  = gi("radar_rotate", 1) != 0;
@@ -849,16 +868,11 @@ static uint64_t FindRealModuleBase(int32_t pid, const char* mod_name, uint64_t* 
     return best_base;
 }
 
-// Unaligned user-pointer validator for byte-packed C-strings (e.g. Il2CppClass::name in global-metadata.dat)
 static inline bool IsLikelyAnyPtr(uint64_t addr) {
     const uint64_t u = byte_mem::Client::UntagUserPtr(addr);
     return u >= 0x10000000ULL && u < 0x0001000000000000ULL;
 }
 
-// Auto-detecting IL2CPP TypeInfo resolver (v1.2):
-//   - Handles PIC GOT indirection (slot -> &TypeInfo_in_bss -> Il2CppClass*) AND direct .bss TypeInfo* slots
-//   - Uses IsLikelyAnyPtr (NO 8-byte alignment check!) on Il2CppClass::name (+0x10), fixing 87.5% false drops
-//   - Falls back to structural check (image* + static_fields*) if class name is obfuscated/non-ASCII
 static uint64_t ResolveIl2CppTypeInfo(const byte_mem::Client& cli, uint64_t il2cpp_base, uint64_t il2cpp_end,
                                       uint64_t slot_rva, uint64_t static_fields_off,
                                       uint64_t& out_static_fields,
@@ -883,7 +897,6 @@ static uint64_t ResolveIl2CppTypeInfo(const byte_mem::Client& cli, uint64_t il2c
         sf_out = 0;
         name_buf[0] = '\0';
         if (!byte_mem::Client::IsLikelyUserPtr(cls)) return false;
-        // An Il2CppClass* instance lives on the heap, never inside the ELF image
         if (cls >= il2cpp_base && cls < mod_hi) return false;
 
         uint64_t img_ptr = 0, name_ptr = 0, sf = 0;
@@ -895,7 +908,6 @@ static uint64_t ResolveIl2CppTypeInfo(const byte_mem::Client& cli, uint64_t il2c
         sf       = byte_mem::Client::UntagUserPtr(sf);
         if (byte_mem::Client::IsLikelyUserPtr(sf)) sf_out = sf;
 
-        // Primary check: printable C-string at Il2CppClass::name (+0x10) — UNALIGNED!
         if (IsLikelyAnyPtr(name_ptr)) {
             char nb[24]{};
             if (cli.ReadRaw(name_ptr, nb, 23)) {
@@ -908,14 +920,10 @@ static uint64_t ResolveIl2CppTypeInfo(const byte_mem::Client& cli, uint64_t il2c
                 }
             }
         }
-        // Secondary structural check (handles non-ASCII / moved name offset): valid image* + valid static_fields*
-        if (allow_structural && byte_mem::Client::IsLikelyUserPtr(img_ptr) && sf_out != 0) {
-            return true;
-        }
+        if (allow_structural && byte_mem::Client::IsLikelyUserPtr(img_ptr) && sf_out != 0) return true;
         return false;
     };
 
-    // Case A (PIC GOT indirection — standard on Android ARM64 Unity 6000): p1 -> .bss TypeInfo* -> Il2CppClass*
     uint64_t p2 = 0;
     if (cli.Read<uint64_t>(p1, p2)) {
         p2 = byte_mem::Client::UntagUserPtr(p2);
@@ -928,7 +936,6 @@ static uint64_t ResolveIl2CppTypeInfo(const byte_mem::Client& cli, uint64_t il2c
             return p2;
         }
     }
-    // Case B (Direct .bss TypeInfo* slot): p1 is already Il2CppClass*
     if (!p1_in_mod) {
         uint64_t sf = 0;
         char nb[24]{};
@@ -1010,10 +1017,44 @@ static bool WorldToScreenVP(const float m[16], const byte_mem::Vec3& p, float sw
     return true;
 }
 
-// Read live VP from native UnityEngine.Camera* (W2C +0x70 * Proj +0xB0, or PrevVP +0x5C8 fallback)
+struct CamBasis3D {
+    bool valid = false;
+    byte_mem::Vec3 right{1.0f, 0.0f, 0.0f};
+    byte_mem::Vec3 up{0.0f, 1.0f, 0.0f};
+    byte_mem::Vec3 fwd{0.0f, 0.0f, 1.0f};
+    byte_mem::Vec3 pos{};
+};
+
+static bool ExtractBasisFromUnityW2C(const float m[16], CamBasis3D& out) {
+    out = {};
+    const byte_mem::Vec3 r{  m[0],  m[4],  m[8]  };
+    const byte_mem::Vec3 u{  m[1],  m[5],  m[9]  };
+    const byte_mem::Vec3 f{ -m[2], -m[6], -m[10] };
+    const float rl = std::sqrt(r.x*r.x + r.y*r.y + r.z*r.z);
+    const float ul = std::sqrt(u.x*u.x + u.y*u.y + u.z*u.z);
+    const float fl = std::sqrt(f.x*f.x + f.y*f.y + f.z*f.z);
+    if (!std::isfinite(rl) || !std::isfinite(ul) || !std::isfinite(fl)) return false;
+    if (rl < 0.85f || rl > 1.15f || ul < 0.85f || ul > 1.15f || fl < 0.85f || fl > 1.15f) return false;
+    const float tx = m[12], ty = m[13], tz = m[14];
+    if (!std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz)) return false;
+    byte_mem::Vec3 p{
+        -(r.x * tx + u.x * ty - f.x * tz),
+        -(r.y * tx + u.y * ty - f.y * tz),
+        -(r.z * tx + u.z * ty - f.z * tz)
+    };
+    if (!IsPlausibleWorldCoord(p)) return false;
+    out.right = byte_mem::Vec3{ r.x / rl, r.y / rl, r.z / rl };
+    out.up    = byte_mem::Vec3{ u.x / ul, u.y / ul, u.z / ul };
+    out.fwd   = byte_mem::Vec3{ f.x / fl, f.y / fl, f.z / fl };
+    out.pos   = p;
+    out.valid = true;
+    return true;
+}
+
 static bool ReadNativeCameraVP(const byte_mem::Client& cli, uint64_t native_cam,
                                uint64_t w2c_off, uint64_t proj_off, uint64_t prev_vp_off,
-                               float out_vp[16], int& out_src) {
+                               float out_vp[16], int& out_src, CamBasis3D* out_basis = nullptr) {
+    if (out_basis) out_basis->valid = false;
     if (!byte_mem::Client::IsLikelyUserPtr(native_cam)) return false;
     float w2c[16]{}, proj[16]{};
     if (cli.ReadRaw(native_cam + w2c_off, w2c, sizeof(w2c)) &&
@@ -1023,6 +1064,7 @@ static bool ReadNativeCameraVP(const byte_mem::Client& cli, uint64_t native_cam,
         if (IsPlausibleVPMatrix(vp)) {
             std::memcpy(out_vp, vp, sizeof(vp));
             out_src = 1;
+            if (out_basis) ExtractBasisFromUnityW2C(w2c, *out_basis);
             return true;
         }
     }
@@ -1090,58 +1132,59 @@ static bool ReadUnity6000TransformPos(const byte_mem::Client& cli, uint64_t mana
     return true;
 }
 
-// Build proportional 3D humanoid skeleton from live head + root (augmented by camera right vector)
-static void BuildHumanoidSkeleton3D(const byte_mem::Vec3& head, const byte_mem::Vec3& root,
-                                    const byte_mem::Vec3& cam_pos, EnemySnap& e) {
-    const float h = std::clamp(head.y - root.y, 0.9f, 2.2f);
-    // Compute horizontal right vector orthogonal to target->cam direction
+// Build anatomically calibrated 3D humanoid skeleton from live head_center + box_top + feet root
+// Calibrated to Critical Ops Unity 6000 standing eye_h=1.47m -> head_center=1.53m, crown=1.69m
+static void BuildHumanoidSkeleton3D(const byte_mem::Vec3& head_ctr, const byte_mem::Vec3& box_top,
+                                    const byte_mem::Vec3& root, const byte_mem::Vec3& cam_pos,
+                                    BoneSeg3D out_segs[kMaxSkelSegs], int& out_cnt) {
+    const float h = std::clamp(box_top.y - root.y, 1.05f, 2.05f);
     float fx = cam_pos.x - root.x;
     float fz = cam_pos.z - root.z;
     const float flen = std::sqrt(fx * fx + fz * fz);
     float rx = 1.0f, rz = 0.0f;
     if (flen > 0.05f) { rx = -fz / flen; rz = fx / flen; }
 
-    const float shW = h * 0.145f;
-    const float elW = h * 0.185f;
-    const float haW = h * 0.210f;
-    const float hpW = h * 0.085f;
-    const float knW = h * 0.095f;
-    const float ftW = h * 0.105f;
+    const float shW = h * 0.130f;
+    const float elW = h * 0.155f;
+    const float haW = h * 0.135f;
+    const float hpW = h * 0.075f;
+    const float knW = h * 0.080f;
+    const float ftW = h * 0.085f;
 
     auto pt = [&](float frac_y, float side) -> byte_mem::Vec3 {
-        const float bx = root.x + (head.x - root.x) * frac_y;
-        const float bz = root.z + (head.z - root.z) * frac_y;
+        const float bx = root.x + (head_ctr.x - root.x) * frac_y;
+        const float bz = root.z + (head_ctr.z - root.z) * frac_y;
         return byte_mem::Vec3{ bx + rx * side, root.y + h * frac_y, bz + rz * side };
     };
 
-    const byte_mem::Vec3 neck  = pt(0.86f, 0.0f);
-    const byte_mem::Vec3 chest = pt(0.72f, 0.0f);
-    const byte_mem::Vec3 hips  = pt(0.50f, 0.0f);
-    const byte_mem::Vec3 lSh   = pt(0.82f, -shW);
-    const byte_mem::Vec3 rSh   = pt(0.82f, +shW);
-    const byte_mem::Vec3 lEl   = pt(0.65f, -elW);
-    const byte_mem::Vec3 rEl   = pt(0.65f, +elW);
-    const byte_mem::Vec3 lHa   = pt(0.50f, -haW);
-    const byte_mem::Vec3 rHa   = pt(0.50f, +haW);
-    const byte_mem::Vec3 lHp   = pt(0.49f, -hpW);
-    const byte_mem::Vec3 rHp   = pt(0.49f, +hpW);
-    const byte_mem::Vec3 lKn   = pt(0.26f, -knW);
-    const byte_mem::Vec3 rKn   = pt(0.26f, +knW);
+    const byte_mem::Vec3 neck  = pt(0.84f, 0.0f);
+    const byte_mem::Vec3 chest = pt(0.69f, 0.0f);
+    const byte_mem::Vec3 hips  = pt(0.52f, 0.0f);
+    const byte_mem::Vec3 lSh   = pt(0.80f, -shW);
+    const byte_mem::Vec3 rSh   = pt(0.80f, +shW);
+    const byte_mem::Vec3 lEl   = pt(0.64f, -elW);
+    const byte_mem::Vec3 rEl   = pt(0.64f, +elW);
+    const byte_mem::Vec3 lHa   = pt(0.54f, -haW);
+    const byte_mem::Vec3 rHa   = pt(0.54f, +haW);
+    const byte_mem::Vec3 lHp   = pt(0.50f, -hpW);
+    const byte_mem::Vec3 rHp   = pt(0.50f, +hpW);
+    const byte_mem::Vec3 lKn   = pt(0.27f, -knW);
+    const byte_mem::Vec3 rKn   = pt(0.27f, +knW);
     const byte_mem::Vec3 lFt   = pt(0.02f, -ftW);
     const byte_mem::Vec3 rFt   = pt(0.02f, +ftW);
 
     int n = 0;
     auto seg = [&](const byte_mem::Vec3& a, const byte_mem::Vec3& b) {
-        if (n < kMaxSkelSegs) e.skel[n++] = BoneSeg3D{ a, b };
+        if (n < kMaxSkelSegs) out_segs[n++] = BoneSeg3D{ a, b };
     };
-    seg(head, neck);
+    seg(head_ctr, neck);
     seg(neck, chest);
     seg(chest, hips);
     seg(neck, lSh); seg(lSh, lEl); seg(lEl, lHa);
     seg(neck, rSh); seg(rSh, rEl); seg(rEl, rHa);
     seg(hips, lHp); seg(lHp, lKn); seg(lKn, lFt);
     seg(hips, rHp); seg(rHp, rKn); seg(rKn, rFt);
-    e.skel_cnt = n;
+    out_cnt = n;
 }
 
 static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
@@ -1159,15 +1202,6 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
                  static_cast<unsigned long long>(ws.ms_klass),
                  static_cast<unsigned long long>(ws.ms_static_fields),
                  static_cast<unsigned long long>(ws.master_inst));
-    std::fprintf(f, "MasterFields : +10=%llx +28=%llx +30=%llx +38=%llx +40=%llx +48=%llx +50=%llx +58=%llx\n",
-                 static_cast<unsigned long long>(ws.master_dump[0]),
-                 static_cast<unsigned long long>(ws.master_dump[1]),
-                 static_cast<unsigned long long>(ws.master_dump[2]),
-                 static_cast<unsigned long long>(ws.master_dump[3]),
-                 static_cast<unsigned long long>(ws.master_dump[4]),
-                 static_cast<unsigned long long>(ws.master_dump[5]),
-                 static_cast<unsigned long long>(ws.master_dump[6]),
-                 static_cast<unsigned long long>(ws.master_dump[7]));
     std::fprintf(f, "CamMgrGOT    : p1=0x%016llx p2=0x%016llx name='%s'\n",
                  static_cast<unsigned long long>(ws.cm_p1),
                  static_cast<unsigned long long>(ws.cm_p2), ws.cm_name);
@@ -1175,20 +1209,26 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
                  static_cast<unsigned long long>(ws.cm_klass),
                  static_cast<unsigned long long>(ws.cam_mgr),
                  static_cast<unsigned long long>(ws.cam_static_fields));
-    std::fprintf(f, "NativeCam    : 0x%016llx (vp_src=%d has_vp=%d vp=[%.2f,%.2f,%.2f,%.2f])\n",
+    std::fprintf(f, "NativeCam    : 0x%016llx (vp_src=%d has_vp=%d w2c=%d camYaw=%.2f camPitchUp=%.2f)\n",
                  static_cast<unsigned long long>(ws.native_cam), ws.vp_source, ws.has_vp ? 1 : 0,
-                 ws.vp[0], ws.vp[5], ws.vp[11], ws.vp[15]);
-    std::fprintf(f, "CharDictMgr  : 0x%016llx (LocalChar=0x%016llx pid=%d team=%d)\n",
+                 ws.has_w2c ? 1 : 0, ws.cam_world_yaw, ws.cam_world_pitch_up);
+    std::fprintf(f, "CharDictMgr  : 0x%016llx (LocalChar=0x%016llx lvm=%d lcls=0x%llx ecls=0x%llx pid=%d)\n",
                  static_cast<unsigned long long>(ws.char_dict_mgr),
-                 static_cast<unsigned long long>(ws.local_char), ws.local_pid, ws.local_team);
+                 static_cast<unsigned long long>(ws.local_char), ws.local_from_lvm ? 1 : 0,
+                 static_cast<unsigned long long>(ws.local_char_cls),
+                 static_cast<unsigned long long>(ws.enemy_char_cls), ws.local_pid);
+    std::fprintf(f, "LookAngles   : curPitch=%.2f curYaw=%.2f cal=%d ySgn=%.0f pSgn=%.0f\n",
+                 ws.local_cur_pitch, ws.local_cur_yaw, ws.look_cal_ok ? 1 : 0,
+                 ws.look_yaw_sign, ws.look_pitch_sign);
     std::fprintf(f, "Profile INI  : %s (%s)\n", ws.ini_loaded ? "LOADED" : "DEFAULTS", ws.ini_ver.c_str());
     std::fprintf(f, "AA COW       : %s (drv=%d slots=%d)\n", ws.aa_diag.c_str(), ws.drv_has_cow ? 1 : 0, ws.aa_patched_cnt);
     std::fprintf(f, "Entities     : %zu (dict_raw=%d drop_inact=%d drop_team=%d drop_pos=%d drop_dist=%d)\n",
                  ws.enemies.size(), ws.raw_dict_cnt, ws.drop_inactive, ws.drop_team, ws.drop_pos, ws.drop_dist);
     for (size_t i = 0; i < ws.enemies.size(); ++i) {
         const auto& e = ws.enemies[i];
-        std::fprintf(f, "  [%zu] id=%d team=%d dist=%.1fm head=(%.2f,%.2f,%.2f) root=(%.2f,%.2f,%.2f)\n",
-                     i, e.player_id, e.team_id, e.dist, e.head.x, e.head.y, e.head.z, e.root.x, e.root.y, e.root.z);
+        std::fprintf(f, "  [%zu] id=%d t91=%u eyeH=%.2f dist=%.1fm head=(%.2f,%.2f,%.2f) root=(%.2f,%.2f,%.2f)\n",
+                     i, e.player_id, static_cast<unsigned>(e.team_flag91), e.eye_h, e.dist,
+                     e.head.x, e.head.y, e.head.z, e.root.x, e.root.y, e.root.z);
     }
     std::fclose(f);
     SetToast("Saved diag log");
@@ -1314,7 +1354,7 @@ struct CopsNativeAimAssistState {
             std::clamp(cfg.aa_cone_radius, 3.0f, 22.0f),
             std::clamp(cfg.aa_pull_mult,   0.5f, 8.0f),
             std::clamp(cfg.aa_friction_str, 0.2f, 2.0f),
-            std::clamp(cfg.aa_max_friction, 0.20f, 0.80f), // Crisp cap <=0.80f (no mud!)
+            std::clamp(cfg.aa_max_friction, 0.20f, 0.80f),
             std::clamp(cfg.aa_lock_ret,    0.5f, 4.0f)
         };
 
@@ -1369,16 +1409,115 @@ static float WrapDeg180(float a) {
     return a;
 }
 
+struct LookAngleCalibrator {
+    uint64_t tracked_local = 0;
+    std::chrono::steady_clock::time_point settle_until{};
+    bool has_prev = false;
+    float prev_cam_yaw = 0.0f;
+    float prev_cam_pitch_up = 0.0f;
+    float prev_cur_yaw = 0.0f;
+    float prev_cur_pitch = 0.0f;
+    float yaw_sign = 1.0f;
+    float pitch_sign = -1.0f;
+    int yaw_votes = 0;
+    int pitch_votes = 0;
+    bool verified_live = false;
+    bool wrote_last_tick = false;
+
+    void Reset() {
+        tracked_local = 0;
+        has_prev = false;
+        yaw_votes = 0;
+        pitch_votes = 0;
+        verified_live = false;
+        wrote_last_tick = false;
+    }
+
+    bool UpdateAndValidate(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, WorldSnapshot& ws) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!ws.has_w2c || !byte_mem::Client::IsLikelyUserPtr(ws.local_char)) {
+            Reset();
+            return false;
+        }
+        if (ws.local_char_cls == 0 ||
+            (!ws.local_from_lvm && ws.enemy_char_cls != 0 && ws.local_char_cls == ws.enemy_char_cls)) {
+            Reset();
+            return false;
+        }
+        if (ws.local_char != tracked_local) {
+            tracked_local = ws.local_char;
+            settle_until = now + std::chrono::milliseconds(350);
+            has_prev = false;
+            yaw_votes = 0;
+            pitch_votes = 0;
+            verified_live = false;
+            wrote_last_tick = false;
+        }
+
+        float cur_pitch = 0.0f, cur_yaw = 0.0f;
+        if (!cli.Read<float>(ws.local_char + co.local_pitch_deg, cur_pitch) ||
+            !cli.Read<float>(ws.local_char + co.local_yaw_deg,   cur_yaw)) {
+            return false;
+        }
+        if (!std::isfinite(cur_pitch) || !std::isfinite(cur_yaw) ||
+            std::fabs(cur_pitch) > 86.0f || std::fabs(cur_yaw) > 720.0f) {
+            return false;
+        }
+        ws.local_cur_pitch = cur_pitch;
+        ws.local_cur_yaw   = cur_yaw;
+
+        if (has_prev && !wrote_last_tick) {
+            const float d_cam_y = WrapDeg180(ws.cam_world_yaw - prev_cam_yaw);
+            const float d_cur_y = WrapDeg180(cur_yaw - prev_cur_yaw);
+            if (std::fabs(d_cam_y) > 0.6f && std::fabs(d_cam_y) < 35.0f &&
+                std::fabs(d_cur_y) > 0.3f && std::fabs(d_cur_y) < 35.0f) {
+                const float ratio = std::fabs(d_cur_y / d_cam_y);
+                if (ratio > 0.5f && ratio < 2.0f) {
+                    yaw_votes += (d_cam_y * d_cur_y > 0.0f) ? 1 : -1;
+                    yaw_votes = std::clamp(yaw_votes, -8, 8);
+                    yaw_sign = (yaw_votes >= 0) ? 1.0f : -1.0f;
+                    if (std::abs(yaw_votes) >= 2) verified_live = true;
+                }
+            }
+            const float d_cam_p = ws.cam_world_pitch_up - prev_cam_pitch_up;
+            const float d_cur_p = cur_pitch - prev_cur_pitch;
+            if (std::fabs(d_cam_p) > 0.4f && std::fabs(d_cam_p) < 25.0f &&
+                std::fabs(d_cur_p) > 0.2f && std::fabs(d_cur_p) < 25.0f) {
+                const float ratio = std::fabs(d_cur_p / d_cam_p);
+                if (ratio > 0.5f && ratio < 2.0f) {
+                    pitch_votes += (d_cam_p * d_cur_p > 0.0f) ? 1 : -1;
+                    pitch_votes = std::clamp(pitch_votes, -8, 8);
+                    pitch_sign = (pitch_votes >= 0) ? 1.0f : -1.0f;
+                }
+            }
+        }
+        wrote_last_tick   = false;
+        prev_cam_yaw      = ws.cam_world_yaw;
+        prev_cam_pitch_up = ws.cam_world_pitch_up;
+        prev_cur_yaw      = cur_yaw;
+        prev_cur_pitch    = cur_pitch;
+        has_prev          = true;
+
+        ws.look_cal_ok     = verified_live;
+        ws.look_yaw_sign   = yaw_sign;
+        ws.look_pitch_sign = pitch_sign;
+        return (now >= settle_until) && verified_live;
+    }
+};
+
 static bool TickCopsSoftAimlock(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
-                                const OverlayConfig& cfg, const WorldSnapshot& ws, bool is_touching) {
+                                const OverlayConfig& cfg, const WorldSnapshot& ws,
+                                LookAngleCalibrator& cal, bool is_touching, bool cal_ready) {
     static uint64_t last_target_pawn = 0;
     static std::chrono::steady_clock::time_point dwell_until{};
-    if (!cfg.aim_lock_enabled || !ws.has_vp || ws.enemies.empty()) { last_target_pawn = 0; return false; }
+    if (!cfg.aim_lock_enabled || !cal_ready || !ws.has_vp || !ws.has_w2c || ws.enemies.empty()) {
+        last_target_pawn = 0;
+        return false;
+    }
     if (cfg.aim_touch_only && !is_touching) { last_target_pawn = 0; return false; }
     if (!byte_mem::Client::IsLikelyUserPtr(ws.local_char)) { last_target_pawn = 0; return false; }
 
-    const byte_mem::Vec3 eye = ws.has_cam_pos ? ws.cam_pos :
-                               (ws.has_local_pos ? byte_mem::Vec3{ ws.local_pos.x, ws.local_pos.y + 1.55f, ws.local_pos.z } : byte_mem::Vec3{});
+    const byte_mem::Vec3 eye = ws.cam_pos;
     if (!IsPlausibleWorldCoord(eye)) return false;
 
     const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
@@ -1386,7 +1525,7 @@ static bool TickCopsSoftAimlock(const byte_mem::Client& cli, const RuntimeCopsOf
     if (sw <= 10.0f || sh <= 10.0f) return false;
     const float S = std::clamp(std::min(sw, sh) / 720.0f, 0.85f, 1.55f);
     const float cx = sw * 0.5f, cy = sh * 0.5f;
-    const float max_r = std::clamp(cfg.fov_radius * S, 30.0f, std::max(sw, sh) * 0.6f);
+    const float max_r = std::clamp(cfg.fov_radius * S, 28.0f, std::max(sw, sh) * 0.42f);
     const float max_r2 = max_r * max_r;
 
     const EnemySnap* best = nullptr;
@@ -1397,7 +1536,7 @@ static bool TickCopsSoftAimlock(const byte_mem::Client& cli, const RuntimeCopsOf
         if (e.is_bot && !cfg.esp_ffa_all) continue;
         byte_mem::Vec3 aim_pt = e.head;
         if (cfg.aim_target_bone == 1) {
-            aim_pt = byte_mem::Vec3{ (e.head.x + e.root.x) * 0.5f, e.head.y - 0.34f, (e.head.z + e.root.z) * 0.5f };
+            aim_pt = byte_mem::Vec3{ (e.head.x + e.root.x) * 0.5f, e.root.y + e.eye_h * 0.72f, (e.head.z + e.root.z) * 0.5f };
         }
         float sx = 0, sy = 0;
         if (!WorldToScreenVP(ws.vp, aim_pt, sw, sh, sx, sy)) continue;
@@ -1407,89 +1546,72 @@ static bool TickCopsSoftAimlock(const byte_mem::Client& cli, const RuntimeCopsOf
     }
     if (!best) { last_target_pawn = 0; return false; }
 
-    // Snappy 30ms target-switch dwell
     const auto now_tp = std::chrono::steady_clock::now();
     if (best->pawn != last_target_pawn) {
         last_target_pawn = best->pawn;
-        dwell_until = now_tp + std::chrono::milliseconds(30);
+        dwell_until = now_tp + std::chrono::milliseconds(35);
         return false;
     }
     if (now_tp < dwell_until) return false;
 
-    // Micro velocity lead (~40ms) for strafing targets
     const float spd2 = best->vel.x * best->vel.x + best->vel.y * best->vel.y + best->vel.z * best->vel.z;
     if (spd2 > 0.25f && spd2 < 144.0f) {
-        best_pt.x += best->vel.x * 0.040f;
-        best_pt.y += best->vel.y * 0.040f;
-        best_pt.z += best->vel.z * 0.040f;
+        best_pt.x += best->vel.x * 0.035f;
+        best_pt.y += best->vel.y * 0.035f;
+        best_pt.z += best->vel.z * 0.035f;
     }
 
     const float dx = best_pt.x - eye.x;
     const float dy = best_pt.y - eye.y;
     const float dz = best_pt.z - eye.z;
     const float horiz = std::sqrt(dx * dx + dz * dz);
-    if (!std::isfinite(horiz) || horiz < 0.1f) return false;
+    if (!std::isfinite(horiz) || horiz < 0.2f) return false;
 
-    float tgt_yaw   = std::atan2(dx, dz) * kRad2Deg;
-    float tgt_pitch = std::clamp(-std::atan2(dy, horiz) * kRad2Deg, -85.0f, 85.0f);
+    const float tgt_world_yaw      = std::atan2(dx, dz) * kRad2Deg;
+    const float tgt_world_pitch_up = std::atan2(dy, horiz) * kRad2Deg;
+    const float err_yaw_deg        = WrapDeg180(tgt_world_yaw - ws.cam_world_yaw);
+    const float err_pitch_up_deg   = tgt_world_pitch_up - ws.cam_world_pitch_up;
+    const float ang_deg            = std::sqrt(err_yaw_deg * err_yaw_deg + err_pitch_up_deg * err_pitch_up_deg);
+    if (!std::isfinite(ang_deg) || ang_deg < 0.05f || ang_deg > 28.0f) return false;
 
-    // Live recoil compensation inside Aimlock when Recoil Control is enabled
-    if (cfg.recoil_enabled && cfg.recoil_reduce > 0.05f) {
-        uint64_t rec_obj = 0;
-        if (cli.Read<uint64_t>(ws.local_char + co.local_weapon_recoil, rec_obj)) {
-            rec_obj = byte_mem::Client::UntagUserPtr(rec_obj);
-            float rv[2]{};
-            if (byte_mem::Client::IsLikelyUserPtr(rec_obj) &&
-                cli.ReadRaw(rec_obj + co.recoil_vec2, rv, sizeof(rv)) &&
-                std::isfinite(rv[0]) && std::isfinite(rv[1]) &&
-                std::fabs(rv[0]) < 45.0f && std::fabs(rv[1]) < 45.0f) {
-                tgt_yaw   -= rv[0] * cfg.recoil_reduce * 0.65f;
-                tgt_pitch  = std::clamp(tgt_pitch - rv[1] * cfg.recoil_reduce * 0.65f, -85.0f, 85.0f);
-            }
-        }
-    }
-
-    float cur_pitch = 0.0f, cur_yaw = 0.0f;
-    if (!cli.Read<float>(ws.local_char + co.local_pitch_deg, cur_pitch) ||
-        !cli.Read<float>(ws.local_char + co.local_yaw_deg,   cur_yaw)) return false;
-    if (!std::isfinite(cur_pitch) || !std::isfinite(cur_yaw)) return false;
-    if (std::fabs(cur_pitch) > 95.0f || std::fabs(cur_yaw) > 720.0f) return false;
-
-    const float dyaw   = WrapDeg180(tgt_yaw - WrapDeg180(cur_yaw));
-    const float dpitch = tgt_pitch - cur_pitch;
-    const float ang_deg = std::sqrt(dyaw * dyaw + dpitch * dpitch);
-    if (ang_deg < 0.05f || ang_deg > 75.0f) return false;
-
-    const float inner_boost = (ang_deg < 6.0f) ? (1.0f + (6.0f - ang_deg) * 0.06f) : 1.0f;
+    const float inner_boost = (ang_deg < 5.0f) ? (1.0f + (5.0f - ang_deg) * 0.06f) : 1.0f;
     static std::mt19937 jrng(static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
     static std::uniform_real_distribution<float> jdist(0.95f, 1.05f);
-    const float gain = std::clamp(cfg.aim_smooth * inner_boost * jdist(jrng), 0.03f, 0.92f);
+    const float gain = std::clamp(cfg.aim_smooth * inner_boost * jdist(jrng), 0.03f, 0.85f);
 
-    const float next_pitch = std::clamp(cur_pitch + dpitch * gain, -85.0f, 85.0f);
-    const float next_yaw   = cur_yaw + dyaw * gain;
+    const float step_yaw   = std::clamp(cal.yaw_sign   * err_yaw_deg      * gain, -8.0f, 8.0f);
+    const float step_pitch = std::clamp(cal.pitch_sign * err_pitch_up_deg * gain, -6.0f, 6.0f);
+    const float next_pitch = std::clamp(ws.local_cur_pitch + step_pitch, -85.0f, 85.0f);
+    const float next_yaw   = ws.local_cur_yaw + step_yaw;
 
     const bool w1 = cli.WriteRaw(ws.local_char + co.local_pitch_deg, &next_pitch, sizeof(next_pitch));
     const bool w2 = cli.WriteRaw(ws.local_char + co.local_yaw_deg,   &next_yaw,   sizeof(next_yaw));
+    if (w1 || w2) cal.wrote_last_tick = true;
     return w1 && w2;
 }
 
-static bool TickCopsRecoilDampener(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
-                                   const OverlayConfig& cfg, const WorldSnapshot& ws) {
-    if (!cfg.recoil_enabled || cfg.recoil_reduce <= 0.01f) return false;
-    if (!byte_mem::Client::IsLikelyUserPtr(ws.local_char)) return false;
-    uint64_t rec_obj = 0;
-    if (!cli.Read<uint64_t>(ws.local_char + co.local_weapon_recoil, rec_obj)) return false;
-    rec_obj = byte_mem::Client::UntagUserPtr(rec_obj);
-    if (!byte_mem::Client::IsLikelyUserPtr(rec_obj)) return false;
-    float rv[2]{};
-    if (!cli.ReadRaw(rec_obj + co.recoil_vec2, rv, sizeof(rv))) return false;
-    if (!std::isfinite(rv[0]) || !std::isfinite(rv[1])) return false;
-    if (std::fabs(rv[0]) < 1e-4f && std::fabs(rv[1]) < 1e-4f) return false;
-    if (std::fabs(rv[0]) > 60.0f || std::fabs(rv[1]) > 60.0f) return false;
-    const float keep = std::clamp(1.0f - cfg.recoil_reduce, 0.0f, 1.0f);
-    rv[0] *= keep;
-    rv[1] *= keep;
-    return cli.WriteRaw(rec_obj + co.recoil_vec2, rv, sizeof(rv));
+static bool TickCopsSafeRecoilControl(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
+                                      const OverlayConfig& cfg, const WorldSnapshot& ws,
+                                      LookAngleCalibrator& cal, bool is_touching, bool cal_ready) {
+    static float last_pitch_up = 0.0f;
+    static bool has_last = false;
+    if (!cfg.recoil_enabled || cfg.recoil_reduce <= 0.01f || !cal_ready || !ws.has_w2c || !is_touching) {
+        has_last = false;
+        return false;
+    }
+    if (!has_last) {
+        last_pitch_up = ws.cam_world_pitch_up;
+        has_last = true;
+        return false;
+    }
+    const float kick_up = ws.cam_world_pitch_up - last_pitch_up;
+    last_pitch_up = ws.cam_world_pitch_up;
+    if (kick_up <= 0.20f || kick_up >= 3.5f) return false;
+    const float pull_down_deg = std::clamp(kick_up * cfg.recoil_reduce, 0.0f, 2.2f);
+    const float next_pitch = std::clamp(ws.local_cur_pitch - cal.pitch_sign * pull_down_deg, -85.0f, 85.0f);
+    const bool ok = cli.WriteRaw(ws.local_char + co.local_pitch_deg, &next_pitch, sizeof(next_pitch));
+    if (ok) cal.wrote_last_tick = true;
+    return ok;
 }
 
 // =========================================================================
@@ -1548,6 +1670,7 @@ static void ReaderThreadMain() {
     std::unordered_map<uint64_t, VelTrack> vel_map;
     uint32_t frame_seq = 0;
     CopsNativeAimAssistState aa_state{};
+    LookAngleCalibrator look_cal{};
 
     while (g_eng.running.load(std::memory_order_relaxed)) {
         const auto loop_start = std::chrono::steady_clock::now();
@@ -1617,6 +1740,7 @@ static void ReaderThreadMain() {
             const int32_t np = FindCopsPidAuto(co, found_pkg);
             if (np != cached_pid) {
                 aa_state.ClearForDeadProcess();
+                look_cal.Reset();
                 cached_pid = np;
                 cached_pkg = found_pkg;
                 cached_il2cpp = 0;
@@ -1655,7 +1779,7 @@ static void ReaderThreadMain() {
         ws.aa_patched_cnt   = aa_state.patched_cnt;
         ws.aa_diag          = aa_state.diag;
 
-        // 2. Resolve CameraManager & MasterSingleton TypeInfo (v1.2 unaligned-name GOT-aware!)
+        // 2. Resolve CameraManager & MasterSingleton TypeInfo (unaligned-name GOT-aware)
         uint64_t cm_sf = 0;
         const uint64_t cm_klass = ResolveIl2CppTypeInfo(
             cli, cached_il2cpp, cached_il2cpp_end, co.rva_camera_manager_ti, co.il2cpp_static_fields,
@@ -1693,16 +1817,6 @@ static void ReaderThreadMain() {
         }
 
         if (ws.master_inst != 0) {
-            if (dump_req) {
-                const uint64_t doffs[8] = { 0x10ULL, 0x28ULL, 0x30ULL, 0x38ULL, 0x40ULL, 0x48ULL, 0x50ULL, 0x58ULL };
-                for (int di = 0; di < 8; ++di) {
-                    uint64_t v = 0;
-                    if (cli.Read<uint64_t>(ws.master_inst + doffs[di], v))
-                        ws.master_dump[di] = byte_mem::Client::UntagUserPtr(v);
-                }
-            }
-
-            // CameraManager* (+0x38, with class-match fallback across +0x28..+0x68)
             uint64_t cm = 0, cm_c = 0;
             if (cli.Read<uint64_t>(ws.master_inst + co.master_cam_mgr, cm)) {
                 cm = byte_mem::Client::UntagUserPtr(cm);
@@ -1726,7 +1840,6 @@ static void ReaderThreadMain() {
                 }
             }
 
-            // CharacterDictMgr* (+0x48, with PlayerView Dictionary structural fallback across +0x28..+0x68)
             auto has_pv_dict = [&](uint64_t obj) -> bool {
                 uint64_t d = 0, earr = 0; int32_t dcnt = 0, alen = 0;
                 if (!cli.Read<uint64_t>(obj + co.char_mgr_pv_dict, d)) return false;
@@ -1759,7 +1872,7 @@ static void ReaderThreadMain() {
             }
         }
 
-        // 3. Native UnityEngine.Camera* -> 3-Tier Live VP
+        // 3. Native UnityEngine.Camera* -> Live VP + Exact Camera Basis (W2C)
 
         if (ws.cam_mgr != 0) {
             uint64_t managed_cam = 0, native_cam = 0;
@@ -1789,9 +1902,10 @@ static void ReaderThreadMain() {
             }
         }
 
+        CamBasis3D cam_basis{};
         if (ws.native_cam != 0) {
             if (ReadNativeCameraVP(cli, ws.native_cam, co.native_cam_w2c, co.native_cam_proj,
-                                   co.native_cam_prev_vp, ws.vp, ws.vp_source)) {
+                                   co.native_cam_prev_vp, ws.vp, ws.vp_source, &cam_basis)) {
                 ws.has_vp = true;
             }
         }
@@ -1809,11 +1923,20 @@ static void ReaderThreadMain() {
             }
         }
 
-        if (ws.has_vp) {
-            if (SolveCameraWorldPosFromVP(ws.vp, ws.cam_pos)) {
-                ws.has_cam_pos = true;
-            }
-            const float fx = ws.vp[2], fz = ws.vp[10];
+        if (cam_basis.valid) {
+            ws.has_w2c = true;
+            ws.cam_right = cam_basis.right;
+            ws.cam_up    = cam_basis.up;
+            ws.cam_fwd3  = cam_basis.fwd;
+            ws.cam_pos   = cam_basis.pos;
+            ws.has_cam_pos = true;
+            ws.cam_world_yaw      = std::atan2(cam_basis.fwd.x, cam_basis.fwd.z) * kRad2Deg;
+            ws.cam_world_pitch_up = std::asin(std::clamp(cam_basis.fwd.y, -1.0f, 1.0f)) * kRad2Deg;
+            const float fl = std::hypot(cam_basis.fwd.x, cam_basis.fwd.z);
+            if (fl > 1e-4f) { ws.cam_fwd_x = cam_basis.fwd.x / fl; ws.cam_fwd_z = cam_basis.fwd.z / fl; }
+        } else if (ws.has_vp) {
+            if (SolveCameraWorldPosFromVP(ws.vp, ws.cam_pos)) ws.has_cam_pos = true;
+            const float fx = ws.vp[3], fz = ws.vp[11];
             const float fl = std::sqrt(fx * fx + fz * fz);
             if (fl > 1e-4f) { ws.cam_fwd_x = fx / fl; ws.cam_fwd_z = fz / fl; }
         }
@@ -1828,7 +1951,10 @@ static void ReaderThreadMain() {
                 if (byte_mem::Client::IsLikelyUserPtr(lvm) &&
                     cli.Read<uint64_t>(lvm + co.local_vm_char, lchar)) {
                     lchar = byte_mem::Client::UntagUserPtr(lchar);
-                    if (byte_mem::Client::IsLikelyUserPtr(lchar)) ws.local_char = lchar;
+                    if (byte_mem::Client::IsLikelyUserPtr(lchar)) {
+                        ws.local_char = lchar;
+                        ws.local_from_lvm = true;
+                    }
                 }
             }
 
@@ -1864,6 +1990,9 @@ static void ReaderThreadMain() {
                                     }
                                 }
                                 if (ws.local_char != 0) {
+                                    uint64_t lcls = 0;
+                                    if (cli.Read<uint64_t>(ws.local_char, lcls))
+                                        ws.local_char_cls = byte_mem::Client::UntagUserPtr(lcls);
                                     cli.Read<int32_t>(ws.local_char + co.char_team_slot, ws.local_team);
                                     byte_mem::Vec3 lp{};
                                     uint64_t ltr = 0;
@@ -1903,15 +2032,21 @@ static void ReaderThreadMain() {
                                     if (!byte_mem::Client::IsLikelyUserPtr(bc)) { ++ws.drop_inactive; continue; }
                                     if (bc == ws.local_char) continue;
 
+                                    if (ws.enemy_char_cls == 0) {
+                                        uint64_t ecls = 0;
+                                        if (cli.Read<uint64_t>(bc, ecls))
+                                            ws.enemy_char_cls = byte_mem::Client::UntagUserPtr(ecls);
+                                    }
+
                                     int32_t pid = de.key, team = -1;
                                     cli.Read<int32_t>(bc + co.char_player_id, pid);
                                     cli.Read<int32_t>(bc + co.char_team_slot, team);
                                     if (pid == ws.local_pid) continue;
 
-                                    const bool same_team = (ws.local_team >= 0 && team >= 0 && team == ws.local_team);
+                                    bool same_team = (team91 != 0);
+                                    if (cfg.esp_invert_team) same_team = !same_team;
                                     if (same_team && !cfg.esp_ffa_all) { ++ws.drop_team; continue; }
 
-                                    // Multi-source Unity 6000 world position envelope (root + head)
                                     std::vector<byte_mem::Vec3> pts;
                                     pts.reserve(8);
                                     auto try_tr = [&](uint64_t holder, uint64_t off) {
@@ -1939,18 +2074,17 @@ static void ReaderThreadMain() {
                                     }
                                     if (pts.empty()) { ++ws.drop_pos; continue; }
 
-                                    // Anchor root = lowest Y point, head = highest Y point (with standard 1.72m fallback)
-                                    byte_mem::Vec3 root_p = pts[0], head_p = pts[0];
+                                    byte_mem::Vec3 root_p = pts[0], eye_p = pts[0];
                                     for (size_t k = 1; k < pts.size(); ++k) {
                                         if (Vec3Dist(pts[k], pts[0]) > 3.5f) continue;
                                         if (pts[k].y < root_p.y) root_p = pts[k];
-                                        if (pts[k].y > head_p.y) head_p = pts[k];
+                                        if (pts[k].y > eye_p.y)  eye_p  = pts[k];
                                     }
-                                    if ((head_p.y - root_p.y) < 0.75f) {
-                                        head_p = byte_mem::Vec3{ root_p.x, root_p.y + 1.68f, root_p.z };
-                                    } else if ((head_p.y - root_p.y) > 2.25f) {
-                                        head_p = byte_mem::Vec3{ root_p.x, root_p.y + 1.72f, root_p.z };
-                                    }
+                                    float eye_h = eye_p.y - root_p.y;
+                                    if (eye_h < 0.70f || eye_h > 1.95f) eye_h = 1.47f;
+                                    const float crown_extra = (eye_h >= 1.25f) ? 0.22f : 0.18f;
+                                    const byte_mem::Vec3 head_p{ eye_p.x, root_p.y + eye_h + 0.06f, eye_p.z };
+                                    const byte_mem::Vec3 top_p { eye_p.x, root_p.y + eye_h + crown_extra, eye_p.z };
 
                                     const byte_mem::Vec3 ref_eye = ws.has_cam_pos ? ws.cam_pos : ws.local_pos;
                                     const bool has_ref = IsPlausibleWorldCoord(ref_eye);
@@ -1960,13 +2094,16 @@ static void ReaderThreadMain() {
                                     EnemySnap e{};
                                     e.pawn = bc;
                                     e.player_view = pv;
-                                    e.is_bot = same_team; // Ally tint when FFA/ShowAll enabled
+                                    e.is_bot = same_team;
                                     e.player_id = pid;
                                     e.team_id = team;
+                                    e.team_flag91 = team91;
                                     e.hp = 100.0f;
                                     e.max_hp = 100.0f;
                                     e.head = head_p;
+                                    e.box_top = top_p;
                                     e.root = root_p;
+                                    e.eye_h = eye_h;
                                     e.dist = dist_m;
                                     char nbuf[32];
                                     std::snprintf(nbuf, sizeof(nbuf), same_team ? "ALLY #%d" : "OP #%d", pid);
@@ -1995,9 +2132,7 @@ static void ReaderThreadMain() {
                                     vt.last_seen = frame_seq;
                                     e.vel = vt.vel;
 
-                                    if (cfg.esp_skeleton) {
-                                        BuildHumanoidSkeleton3D(head_p, root_p, ref_eye, e);
-                                    }
+                                    /* Skeleton built at 120Hz render time against live_cam_pos for zero skew/lag */
                                     ws.enemies.push_back(std::move(e));
                                 }
                             }
@@ -2015,14 +2150,15 @@ static void ReaderThreadMain() {
             }
         }
 
-        // 5. External Soft Aimlock & Recoil Dampener (strictly opt-in)
+        // 5. Passive Look-Angle Calibration + Crash-Proof Soft Aimlock & Safe Pitch Recoil
+        const bool cal_ready = look_cal.UpdateAndValidate(cli, co, ws);
         bool is_touching = false;
         { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); is_touching = g_eng.touch_active; }
         if (cfg.aim_lock_enabled) {
-            ws.aim_lock_locked = TickCopsSoftAimlock(cli, co, cfg, ws, is_touching);
+            ws.aim_lock_locked = TickCopsSoftAimlock(cli, co, cfg, ws, look_cal, is_touching, cal_ready);
         }
-        if (cfg.recoil_enabled) {
-            ws.recoil_active = TickCopsRecoilDampener(cli, co, cfg, ws);
+        if (cfg.recoil_enabled && !ws.aim_lock_locked) {
+            ws.recoil_active = TickCopsSafeRecoilControl(cli, co, cfg, ws, look_cal, is_touching, cal_ready);
         }
 
         ws.status = ws.has_vp ? (ws.enemies.empty() ? "In-Game (0 targets)" : "Active (Live VP)")
@@ -2659,6 +2795,7 @@ static void DrawOffscreenEnemyArrow(ImDrawList* draw, float sW, float sH, float 
 }
 
 static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bool has_live_vp,
+                            const byte_mem::Vec3& live_cam_pos,
                             const OverlayConfig& cfg, float sw, float sh, float S, float animTime) {
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
     const ImU32 accent = ThemeAccentCol(cfg.theme_id);
@@ -2728,26 +2865,34 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
             if (!in_front) continue;
             if (hx < -sw * 0.6f || hx > sw * 1.6f || hy < -sh * 0.6f || hy > sh * 1.6f) continue;
 
+            float tx_top = hx, ty_top = hy;
+            const bool top_ok = WorldToScreenVP(live_vp, e.box_top, sw, sh, tx_top, ty_top);
+            const float topY = top_ok ? std::min(ty_top, hy) : hy;
+            const float botY = std::max(ry, topY + 8.0f * uiScale);
             const float lineFade = std::clamp(1.0f - (e.dist - 140.0f) / 280.0f, 0.72f, 1.0f);
-            const float bH = std::clamp(std::fabs(ry - hy) * 1.12f, 12.0f * uiScale, sh * 0.72f);
-            const float bW = std::max(6.0f, bH * 0.56f);
-            const float x0 = rx - bW * 0.5f;
-            const float y0 = std::min(hy, ry) - bH * 0.06f;
+            const float bH = std::clamp(botY - topY, 12.0f * uiScale, sh * 0.78f);
+            const float bW = std::max(6.0f, bH * 0.50f);
+            const float midX = (tx_top + rx) * 0.5f;
+            const float x0 = midX - bW * 0.5f;
+            const float y0 = topY;
 
             if (cfg.esp_line) {
                 const float sy = (cfg.esp_line_target == 0) ? (76.0f * uiScale) : (cfg.esp_line_target == 1 ? sh * 0.5f : sh);
                 bg->AddLine(ImVec2(sw * 0.5f, sy), ImVec2(hx, hy), WithAlphaU32(baseCol, 0.58f * lineFade), 1.25f * uiScale);
             }
 
-            if (cfg.esp_skeleton && e.skel_cnt > 0) {
+            if (cfg.esp_skeleton) {
+                BoneSeg3D skel_segs[kMaxSkelSegs]{};
+                int skel_cnt = 0;
+                BuildHumanoidSkeleton3D(e.head, e.box_top, e.root, live_cam_pos, skel_segs, skel_cnt);
                 const float sThick = std::clamp(cfg.skel_thick * uiScale, 1.1f, 3.4f);
-                const float headR  = std::clamp(bH * 0.105f, 2.8f, 5.8f * uiScale);
-                const ImU32 sCol   = WithAlphaU32(baseCol, 0.92f * lineFade);
+                const float headR  = std::clamp(bH * 0.085f, 2.6f, 7.5f * uiScale);
+                const ImU32 sCol   = WithAlphaU32(baseCol, 0.94f * lineFade);
                 bg->AddCircle(ImVec2(hx, hy), headR, sCol, 14, sThick);
-                for (int si = 0; si < e.skel_cnt; ++si) {
+                for (int si = 0; si < skel_cnt; ++si) {
                     float ax = 0, ay = 0, bx = 0, by = 0;
-                    if (WorldToScreenVP(live_vp, e.skel[si].a, sw, sh, ax, ay) &&
-                        WorldToScreenVP(live_vp, e.skel[si].b, sw, sh, bx, by)) {
+                    if (WorldToScreenVP(live_vp, skel_segs[si].a, sw, sh, ax, ay) &&
+                        WorldToScreenVP(live_vp, skel_segs[si].b, sw, sh, bx, by)) {
                         bg->AddLine(ImVec2(ax, ay), ImVec2(bx, by), sCol, sThick);
                     }
                 }
@@ -3189,7 +3334,8 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawToggleRow(ld, "##v_skel", "3D Skeleton",      cfg.esp_skeleton,   lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
                 DrawToggleRow(ld, "##v_nm",   "Operator Tag",     cfg.esp_name,       lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
                 DrawToggleRow(ld, "##v_dist", "Distance",         cfg.esp_distance,   lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
-                DrawToggleRow(ld, "##v_ffa",  "FFA / Show All",   cfg.esp_ffa_all,    lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_ffa",  "FFA / Show All",   cfg.esp_ffa_all,     lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_inv",  "Invert Team Flag", cfg.esp_invert_team, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
             } else if (cfg.active_page == 2) {
                 DrawUiText(ld, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Native 5-Getter COW Assist", true);
                 ImGui::Dummy(ImVec2(1, 20.0f * S));
@@ -3359,8 +3505,14 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawSliderRow(rd, "##v_st", "Skeleton Width",   cfg.skel_thick, 1.0f, 3.5f, "%.1fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 DrawSliderRow(rd, "##v_fv", "FOV Circle Size",  cfg.fov_radius, 40.0f, 320.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
             } else if (cfg.active_page == 2) {
-                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Soft Aimlock (Pitch/Yaw)", true);
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Safe Aimlock (Auto-Cal)", true);
                 ImGui::Dummy(ImVec2(1, 20.0f * S));
+                char calbuf[64];
+                std::snprintf(calbuf, sizeof(calbuf), ws.look_cal_ok ? "Cal: LOCKED (Y=%.0f P=%.0f)" : "Cal: Swipe once in-match",
+                              ws.look_yaw_sign, ws.look_pitch_sign);
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 12.2f * S,
+                           ws.look_cal_ok ? IM_COL32(58, 218, 128, 255) : muted, calbuf, true);
+                ImGui::Dummy(ImVec2(1, 18.0f * S));
                 DrawToggleRow(rd, "##al_en",  "Enable Soft Aimlock", cfg.aim_lock_enabled, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
                 DrawToggleRow(rd, "##al_tch", "Only While Touching", cfg.aim_touch_only,   rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
@@ -3370,22 +3522,22 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                 }
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
-                DrawSliderRow(rd, "##al_sm", "Lock Strength",   cfg.aim_smooth, 0.05f, 0.90f, "%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
-                DrawSliderRow(rd, "##al_fv", "Lock FOV Radius", cfg.fov_radius, 40.0f, 320.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##al_sm", "Lock Strength",   cfg.aim_smooth, 0.05f, 0.85f, "%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##al_fv", "Lock FOV Radius", cfg.fov_radius, 35.0f, 320.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
-                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Recoil Dampener", true);
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Safe Pitch Recoil", true);
                 ImGui::Dummy(ImVec2(1, 20.0f * S));
-                DrawToggleRow(rd, "##rc_en", "Enable Recoil Control", cfg.recoil_enabled, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
-                DrawSliderRow(rd, "##rc_rd", "Recoil Reduction",      cfg.recoil_reduce, 0.0f, 1.0f, "%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##rc_en", "Enable Pitch Recoil", cfg.recoil_enabled, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##rc_rd", "Recoil Reduction",    cfg.recoil_reduce, 0.0f, 1.0f, "%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
-                if (DrawPillBtn(rd, "##cb_on", "One-Tap: Lock + Recoil + AA", rw, 40.0f * S, S,
+                if (DrawPillBtn(rd, "##cb_on", "One-Tap: Safe Lock + Recoil", rw, 40.0f * S, S,
                                 WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
-                    cfg.aim_lock_enabled = true; cfg.aim_touch_only = true; cfg.aim_smooth = 0.48f;
-                    cfg.recoil_enabled = true; cfg.recoil_reduce = 0.75f;
-                    cfg.aa_native_enabled = true; cfg.aa_cone_radius = 9.5f; cfg.aa_pull_mult = 3.8f;
-                    cfg.aa_friction_str = 0.55f; cfg.aa_max_friction = 0.48f; cfg.aa_lock_ret = 1.80f;
+                    cfg.aim_lock_enabled = true; cfg.aim_touch_only = true; cfg.aim_smooth = 0.42f;
+                    cfg.fov_radius = 95.0f;
+                    cfg.recoil_enabled = true; cfg.recoil_reduce = 0.55f;
+                    cfg.aa_native_enabled = false;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
-                    SetToast("Combat Combo ON (Lock+Recoil+AA)");
+                    SetToast("Safe Lock + Pitch Recoil ON");
                 }
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
                 if (DrawPillBtn(rd, "##cb_off", "Restore All Combat (OFF)", rw, 40.0f * S, S,
@@ -3565,34 +3717,37 @@ static void RenderThreadMain() {
         WorldSnapshot ws{};
         { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); ws = g_eng.snap; }
 
-        // 0ms Render-Time VP Refresh
+        // 0ms Render-Time VP + Camera Position Refresh
         float live_vp[16]{};
         bool has_live_vp = ws.has_vp;
+        byte_mem::Vec3 live_cam_pos = ws.has_cam_pos ? ws.cam_pos : ws.local_pos;
         if (has_live_vp) std::memcpy(live_vp, ws.vp, sizeof(live_vp));
         if (cfg.esp_enabled && ws.cops_pid > 0 && cam_cli.IsOpen()) {
             if (cam_cli_pid != ws.cops_pid) { cam_cli.SetTargetPid(ws.cops_pid); cam_cli_pid = ws.cops_pid; }
             if ((ws.vp_source == 1 || ws.vp_source == 2) && byte_mem::Client::IsLikelyUserPtr(ws.native_cam)) {
                 int dummy_src = 0;
                 float fresh[16]{};
+                CamBasis3D fresh_basis{};
                 if (ReadNativeCameraVP(cam_cli, ws.native_cam,
                                        g_eng.active_w2c_off.load(std::memory_order_relaxed),
                                        g_eng.active_proj_off.load(std::memory_order_relaxed),
                                        g_eng.active_prev_vp_off.load(std::memory_order_relaxed),
-                                       fresh, dummy_src)) {
+                                       fresh, dummy_src, &fresh_basis)) {
                     std::memcpy(live_vp, fresh, sizeof(live_vp));
                     has_live_vp = true;
+                    if (fresh_basis.valid) live_cam_pos = fresh_basis.pos;
                 }
             } else if (ws.vp_source == 3 && byte_mem::Client::IsLikelyUserPtr(ws.cam_static_fields)) {
                 float fresh[16]{};
                 if (cam_cli.ReadRaw(ws.cam_static_fields + ws.vp_static_off, fresh, sizeof(fresh)) &&
                     IsPlausibleVPMatrix(fresh)) {
-                    std::memcpy(live_vp, fresh, sizeof(live_vp));
+                    std::memcpy(live_vp, fresh, sizeof(fresh));
                     has_live_vp = true;
                 }
             }
         }
 
-        // 120Hz Micro-Extrapolation
+        // 120Hz Micro-Extrapolation (updates head, box_top, and root in lockstep!)
         if (cfg.esp_enabled && !ws.enemies.empty() && ws.snap_tp.time_since_epoch().count() > 0) {
             const float render_dt = std::clamp(std::chrono::duration<float>(now_tp - ws.snap_tp).count(), 0.0f, 0.040f);
             if (render_dt > 0.001f) {
@@ -3600,12 +3755,9 @@ static void RenderThreadMain() {
                     const float spd2 = e.vel.x * e.vel.x + e.vel.y * e.vel.y + e.vel.z * e.vel.z;
                     if (spd2 < 0.04f || spd2 > 225.0f) continue;
                     const float dx = e.vel.x * render_dt, dy = e.vel.y * render_dt, dz = e.vel.z * render_dt;
-                    e.head.x += dx; e.head.y += dy; e.head.z += dz;
-                    e.root.x += dx; e.root.y += dy; e.root.z += dz;
-                    for (int si = 0; si < e.skel_cnt; ++si) {
-                        e.skel[si].a.x += dx; e.skel[si].a.y += dy; e.skel[si].a.z += dz;
-                        e.skel[si].b.x += dx; e.skel[si].b.y += dy; e.skel[si].b.z += dz;
-                    }
+                    e.head.x    += dx; e.head.y    += dy; e.head.z    += dz;
+                    e.box_top.x += dx; e.box_top.y += dy; e.box_top.z += dz;
+                    e.root.x    += dx; e.root.y    += dy; e.root.z    += dz;
                 }
             }
         }
@@ -3617,7 +3769,7 @@ static void RenderThreadMain() {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui::NewFrame();
 
-        DrawEspAndRadar(ws, live_vp, has_live_vp, cfg, sw, sh, S, animTime);
+        DrawEspAndRadar(ws, live_vp, has_live_vp, live_cam_pos, cfg, sw, sh, S, animTime);
         DrawDynamicIslandAndMenu(cfg, ws, sw, sh, S);
         if (cfg.show_touch_dot && t_active) {
             ImGui::GetForegroundDrawList()->AddCircleFilled(ImVec2(t_x, t_y), 8.0f * S, IM_COL32(255, 92, 92, 220), 16);
