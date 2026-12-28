@@ -189,17 +189,17 @@ struct OverlayConfig {
 
     // Native 5-Getter COW AimAssistConfigTouch (Strictly OFF on boot; auto-restores on OFF/Panic/Exit!)
     bool aa_native_enabled = false;
-    float aa_cone_radius   = 8.5f;  // Vanilla 3.0f  (3.0 .. 22.0)
-    float aa_pull_mult     = 3.2f;  // Vanilla 0.5f  (0.5 .. 8.0)
+    float aa_cone_radius   = 9.5f;  // Vanilla 3.0f  (3.0 .. 22.0)
+    float aa_pull_mult     = 3.8f;  // Vanilla 0.5f  (0.5 .. 8.0)
     float aa_friction_str  = 0.55f; // Vanilla 0.3f  (0.2 .. 2.0) — crisp, not muddy
     float aa_max_friction  = 0.48f; // Vanilla 0.5f  (0.20 .. 0.80) — keeps swipe snappy
-    float aa_lock_ret      = 1.60f; // Vanilla 0.5f  (0.5 .. 4.0)
+    float aa_lock_ret      = 1.80f; // Vanilla 0.5f  (0.5 .. 4.0)
 
     // External Soft Aimlock (Pitch/Yaw Euler Pull on LocalPlayerCharacter +0x274/+0x278 — OFF on boot!)
     bool aim_lock_enabled = false;
     bool aim_touch_only   = true;   // Passive safety filter: only pulls while screen is touched
     int aim_target_bone   = 0;      // 0=Head, 1=Chest
-    float aim_smooth      = 0.38f;  // Blend factor per tick (0.05 .. 0.90)
+    float aim_smooth      = 0.42f;  // Blend factor per tick (0.05 .. 0.90)
 
     // External Recoil Dampener (WeaponRecoilState +0x48 — OFF on boot!)
     bool recoil_enabled   = false;
@@ -247,9 +247,13 @@ struct WorldSnapshot {
     uint64_t il2cpp_base = 0;
     uint64_t il2cpp_end = 0;
     uint64_t unity_base = 0;
+    uint64_t ms_p1 = 0, ms_p2 = 0;
     uint64_t ms_klass = 0;
     uint64_t ms_static_fields = 0;
+    char     ms_name[24]{};
+    uint64_t cm_p1 = 0, cm_p2 = 0;
     uint64_t cm_klass = 0;
+    char     cm_name[24]{};
     uint64_t master_inst = 0;
     uint64_t cam_mgr = 0;
     uint64_t char_dict_mgr = 0;
@@ -560,14 +564,14 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.aa_native_enabled = false;
     c.aim_lock_enabled  = false;
     c.recoil_enabled    = false;
-    c.aa_cone_radius    = std::clamp(gf("aa_cone", 8.5f), 3.0f, 22.0f);
-    c.aa_pull_mult      = std::clamp(gf("aa_pull", 3.2f), 0.5f, 8.0f);
+    c.aa_cone_radius    = std::clamp(gf("aa_cone", 9.5f), 3.0f, 22.0f);
+    c.aa_pull_mult      = std::clamp(gf("aa_pull", 3.8f), 0.5f, 8.0f);
     c.aa_friction_str   = std::clamp(gf("aa_fric", 0.55f), 0.2f, 2.0f);
     c.aa_max_friction   = std::clamp(gf("aa_max_fric", 0.48f), 0.20f, 0.80f);
-    c.aa_lock_ret       = std::clamp(gf("aa_lock", 1.60f), 0.5f, 4.0f);
+    c.aa_lock_ret       = std::clamp(gf("aa_lock", 1.80f), 0.5f, 4.0f);
     c.aim_touch_only    = gi("aim_touch_only", 1) != 0;
     c.aim_target_bone   = std::clamp(gi("aim_target_bone", 0), 0, 1);
-    c.aim_smooth        = std::clamp(gf("aim_smooth", 0.38f), 0.05f, 0.90f);
+    c.aim_smooth        = std::clamp(gf("aim_smooth", 0.42f), 0.05f, 0.90f);
     c.recoil_reduce     = std::clamp(gf("recoil_reduce", 0.65f), 0.0f, 1.0f);
 
     c.radar_enabled = gi("radar_enabled", 0) != 0;
@@ -845,49 +849,92 @@ static uint64_t FindRealModuleBase(int32_t pid, const char* mod_name, uint64_t* 
     return best_base;
 }
 
-// Auto-detecting IL2CPP TypeInfo resolver: handles BOTH PIC GOT slots (Il2CppClass*** -> .bss -> Il2CppClass*)
-// and direct TypeInfo* slots (Il2CppClass** -> Il2CppClass*) by validating Il2CppClass::name (+0x10) & static_fields (+0xB8).
+// Unaligned user-pointer validator for byte-packed C-strings (e.g. Il2CppClass::name in global-metadata.dat)
+static inline bool IsLikelyAnyPtr(uint64_t addr) {
+    const uint64_t u = byte_mem::Client::UntagUserPtr(addr);
+    return u >= 0x10000000ULL && u < 0x0001000000000000ULL;
+}
+
+// Auto-detecting IL2CPP TypeInfo resolver (v1.2):
+//   - Handles PIC GOT indirection (slot -> &TypeInfo_in_bss -> Il2CppClass*) AND direct .bss TypeInfo* slots
+//   - Uses IsLikelyAnyPtr (NO 8-byte alignment check!) on Il2CppClass::name (+0x10), fixing 87.5% false drops
+//   - Falls back to structural check (image* + static_fields*) if class name is obfuscated/non-ASCII
 static uint64_t ResolveIl2CppTypeInfo(const byte_mem::Client& cli, uint64_t il2cpp_base, uint64_t il2cpp_end,
-                                      uint64_t slot_rva, uint64_t static_fields_off, uint64_t& out_static_fields) {
+                                      uint64_t slot_rva, uint64_t static_fields_off,
+                                      uint64_t& out_static_fields,
+                                      uint64_t* out_p1 = nullptr, uint64_t* out_p2 = nullptr,
+                                      char out_name[24] = nullptr) {
     out_static_fields = 0;
+    if (out_p1) *out_p1 = 0;
+    if (out_p2) *out_p2 = 0;
+    if (out_name) out_name[0] = '\0';
     if (il2cpp_base == 0 || slot_rva == 0) return 0;
+
     uint64_t p1 = 0;
     if (!cli.Read<uint64_t>(il2cpp_base + slot_rva, p1)) return 0;
     p1 = byte_mem::Client::UntagUserPtr(p1);
+    if (out_p1) *out_p1 = p1;
     if (!byte_mem::Client::IsLikelyUserPtr(p1)) return 0;
 
-    auto check_klass = [&](uint64_t cls, uint64_t& sf_out) -> bool {
+    const uint64_t mod_hi = (il2cpp_end > il2cpp_base) ? (il2cpp_end + (64ULL << 20)) : (il2cpp_base + (128ULL << 20));
+    const bool p1_in_mod = (p1 >= il2cpp_base && p1 < mod_hi);
+
+    auto check_klass = [&](uint64_t cls, bool allow_structural, uint64_t& sf_out, char name_buf[24]) -> bool {
+        sf_out = 0;
+        name_buf[0] = '\0';
         if (!byte_mem::Client::IsLikelyUserPtr(cls)) return false;
-        uint64_t name_ptr = 0, sf = 0;
-        if (!cli.Read<uint64_t>(cls + 0x10ULL, name_ptr)) return false;
+        // An Il2CppClass* instance lives on the heap, never inside the ELF image
+        if (cls >= il2cpp_base && cls < mod_hi) return false;
+
+        uint64_t img_ptr = 0, name_ptr = 0, sf = 0;
+        cli.Read<uint64_t>(cls + 0x00ULL, img_ptr);
+        cli.Read<uint64_t>(cls + 0x10ULL, name_ptr);
+        cli.Read<uint64_t>(cls + static_fields_off, sf);
+        img_ptr  = byte_mem::Client::UntagUserPtr(img_ptr);
         name_ptr = byte_mem::Client::UntagUserPtr(name_ptr);
-        if (!byte_mem::Client::IsLikelyUserPtr(name_ptr)) return false;
-        char nb[8]{};
-        if (!cli.ReadRaw(name_ptr, nb, sizeof(nb))) return false;
-        if (nb[0] < 0x21 || nb[0] > 0x7E || nb[1] < 0x20 || nb[1] > 0x7E) return false;
-        if (cli.Read<uint64_t>(cls + static_fields_off, sf)) {
-            sf = byte_mem::Client::UntagUserPtr(sf);
-            if (byte_mem::Client::IsLikelyUserPtr(sf)) sf_out = sf;
+        sf       = byte_mem::Client::UntagUserPtr(sf);
+        if (byte_mem::Client::IsLikelyUserPtr(sf)) sf_out = sf;
+
+        // Primary check: printable C-string at Il2CppClass::name (+0x10) — UNALIGNED!
+        if (IsLikelyAnyPtr(name_ptr)) {
+            char nb[24]{};
+            if (cli.ReadRaw(name_ptr, nb, 23)) {
+                nb[23] = '\0';
+                if (nb[0] >= 0x21 && nb[0] <= 0x7E && nb[1] >= 0x20 && nb[1] <= 0x7E) {
+                    int n = 0;
+                    while (n < 23 && nb[n] >= 0x20 && nb[n] <= 0x7E) { name_buf[n] = nb[n]; ++n; }
+                    name_buf[n] = '\0';
+                    return true;
+                }
+            }
         }
-        return true;
+        // Secondary structural check (handles non-ASCII / moved name offset): valid image* + valid static_fields*
+        if (allow_structural && byte_mem::Client::IsLikelyUserPtr(img_ptr) && sf_out != 0) {
+            return true;
+        }
+        return false;
     };
 
     // Case A (PIC GOT indirection — standard on Android ARM64 Unity 6000): p1 -> .bss TypeInfo* -> Il2CppClass*
     uint64_t p2 = 0;
     if (cli.Read<uint64_t>(p1, p2)) {
         p2 = byte_mem::Client::UntagUserPtr(p2);
+        if (out_p2) *out_p2 = p2;
         uint64_t sf = 0;
-        if (check_klass(p2, sf)) {
+        char nb[24]{};
+        if (check_klass(p2, p1_in_mod, sf, nb)) {
             out_static_fields = sf;
+            if (out_name) std::memcpy(out_name, nb, 24);
             return p2;
         }
     }
-    // Case B (Direct .bss TypeInfo* slot): p1 is already Il2CppClass* (must sit outside module image)
-    const uint64_t mod_hi = (il2cpp_end > il2cpp_base) ? (il2cpp_end + (64ULL << 20)) : (il2cpp_base + (128ULL << 20));
-    if (!(p1 >= il2cpp_base && p1 < mod_hi)) {
+    // Case B (Direct .bss TypeInfo* slot): p1 is already Il2CppClass*
+    if (!p1_in_mod) {
         uint64_t sf = 0;
-        if (check_klass(p1, sf)) {
+        char nb[24]{};
+        if (check_klass(p1, true, sf, nb)) {
             out_static_fields = sf;
+            if (out_name) std::memcpy(out_name, nb, 24);
             return p1;
         }
     }
@@ -1105,6 +1152,9 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
     std::fprintf(f, "PID          : %d (%s)\n", ws.cops_pid, ws.pkg_name.c_str());
     std::fprintf(f, "mod_a        : 0x%016llx\n", static_cast<unsigned long long>(ws.il2cpp_base));
     std::fprintf(f, "mod_b        : 0x%016llx\n", static_cast<unsigned long long>(ws.unity_base));
+    std::fprintf(f, "MasterGOT    : p1=0x%016llx p2=0x%016llx name='%s'\n",
+                 static_cast<unsigned long long>(ws.ms_p1),
+                 static_cast<unsigned long long>(ws.ms_p2), ws.ms_name);
     std::fprintf(f, "MasterCls/SF : cls=0x%016llx sf=0x%016llx inst=0x%016llx\n",
                  static_cast<unsigned long long>(ws.ms_klass),
                  static_cast<unsigned long long>(ws.ms_static_fields),
@@ -1118,12 +1168,16 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
                  static_cast<unsigned long long>(ws.master_dump[5]),
                  static_cast<unsigned long long>(ws.master_dump[6]),
                  static_cast<unsigned long long>(ws.master_dump[7]));
+    std::fprintf(f, "CamMgrGOT    : p1=0x%016llx p2=0x%016llx name='%s'\n",
+                 static_cast<unsigned long long>(ws.cm_p1),
+                 static_cast<unsigned long long>(ws.cm_p2), ws.cm_name);
     std::fprintf(f, "CameraMgr    : cls=0x%016llx inst=0x%016llx sf=0x%016llx\n",
                  static_cast<unsigned long long>(ws.cm_klass),
                  static_cast<unsigned long long>(ws.cam_mgr),
                  static_cast<unsigned long long>(ws.cam_static_fields));
-    std::fprintf(f, "NativeCam    : 0x%016llx (vp_src=%d has_vp=%d)\n",
-                 static_cast<unsigned long long>(ws.native_cam), ws.vp_source, ws.has_vp ? 1 : 0);
+    std::fprintf(f, "NativeCam    : 0x%016llx (vp_src=%d has_vp=%d vp=[%.2f,%.2f,%.2f,%.2f])\n",
+                 static_cast<unsigned long long>(ws.native_cam), ws.vp_source, ws.has_vp ? 1 : 0,
+                 ws.vp[0], ws.vp[5], ws.vp[11], ws.vp[15]);
     std::fprintf(f, "CharDictMgr  : 0x%016llx (LocalChar=0x%016llx pid=%d team=%d)\n",
                  static_cast<unsigned long long>(ws.char_dict_mgr),
                  static_cast<unsigned long long>(ws.local_char), ws.local_pid, ws.local_team);
@@ -1199,7 +1253,6 @@ struct CopsNativeAimAssistState {
                (w[3] == 0xD65F03C0U);
     }
 
-    // Verify target starts with a valid ARM64 function prologue (sub sp, sp, #imm OR stp pre-index on sp)
     static bool IsArm64Prologue(const uint8_t bytes[16]) {
         uint32_t w0 = 0;
         std::memcpy(&w0, bytes, 4);
@@ -1278,7 +1331,7 @@ struct CopsNativeAimAssistState {
                 uint8_t cur[16]{};
                 if (!cli.ReadTextPatch(va, cur, sizeof(cur))) continue;
                 const bool ours = IsOurStub(cur);
-                if (!ours && !IsArm64Prologue(cur)) continue; // Refuse to patch shifted/invalid RVAs!
+                if (!ours && !IsArm64Prologue(cur)) continue;
                 if (!ours) std::memcpy(s.orig_bytes, cur, sizeof(cur));
                 s.va = va;
                 s.rva = rvas[i];
@@ -1354,7 +1407,7 @@ static bool TickCopsSoftAimlock(const byte_mem::Client& cli, const RuntimeCopsOf
     }
     if (!best) { last_target_pawn = 0; return false; }
 
-    // Short 30ms target-switch dwell so switching targets in gunfights feels snappy
+    // Snappy 30ms target-switch dwell
     const auto now_tp = std::chrono::steady_clock::now();
     if (best->pawn != last_target_pawn) {
         last_target_pawn = best->pawn;
@@ -1380,7 +1433,7 @@ static bool TickCopsSoftAimlock(const byte_mem::Client& cli, const RuntimeCopsOf
     float tgt_yaw   = std::atan2(dx, dz) * kRad2Deg;
     float tgt_pitch = std::clamp(-std::atan2(dy, horiz) * kRad2Deg, -85.0f, 85.0f);
 
-    // Optional live recoil compensation inside Aimlock when Recoil Control is enabled
+    // Live recoil compensation inside Aimlock when Recoil Control is enabled
     if (cfg.recoil_enabled && cfg.recoil_reduce > 0.05f) {
         uint64_t rec_obj = 0;
         if (cli.Read<uint64_t>(ws.local_char + co.local_weapon_recoil, rec_obj)) {
@@ -1407,14 +1460,13 @@ static bool TickCopsSoftAimlock(const byte_mem::Client& cli, const RuntimeCopsOf
     const float ang_deg = std::sqrt(dyaw * dyaw + dpitch * dpitch);
     if (ang_deg < 0.05f || ang_deg > 75.0f) return false;
 
-    // Accelerating lock curve: strong snap inside inner 6 deg instead of weakening to mud!
     const float inner_boost = (ang_deg < 6.0f) ? (1.0f + (6.0f - ang_deg) * 0.06f) : 1.0f;
     static std::mt19937 jrng(static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
     static std::uniform_real_distribution<float> jdist(0.95f, 1.05f);
     const float gain = std::clamp(cfg.aim_smooth * inner_boost * jdist(jrng), 0.03f, 0.92f);
 
     const float next_pitch = std::clamp(cur_pitch + dpitch * gain, -85.0f, 85.0f);
-    const float next_yaw   = WrapDeg180(cur_yaw + dyaw * gain);
+    const float next_yaw   = cur_yaw + dyaw * gain;
 
     const bool w1 = cli.WriteRaw(ws.local_char + co.local_pitch_deg, &next_pitch, sizeof(next_pitch));
     const bool w2 = cli.WriteRaw(ws.local_char + co.local_yaw_deg,   &next_yaw,   sizeof(next_yaw));
@@ -1603,16 +1655,18 @@ static void ReaderThreadMain() {
         ws.aa_patched_cnt   = aa_state.patched_cnt;
         ws.aa_diag          = aa_state.diag;
 
-        // 2. Resolve CameraManager & MasterSingleton TypeInfo (GOT double-deref aware!)
+        // 2. Resolve CameraManager & MasterSingleton TypeInfo (v1.2 unaligned-name GOT-aware!)
         uint64_t cm_sf = 0;
         const uint64_t cm_klass = ResolveIl2CppTypeInfo(
-            cli, cached_il2cpp, cached_il2cpp_end, co.rva_camera_manager_ti, co.il2cpp_static_fields, cm_sf);
+            cli, cached_il2cpp, cached_il2cpp_end, co.rva_camera_manager_ti, co.il2cpp_static_fields,
+            cm_sf, &ws.cm_p1, &ws.cm_p2, ws.cm_name);
         ws.cm_klass = cm_klass;
         ws.cam_static_fields = cm_sf;
 
         uint64_t ms_sf = 0;
         const uint64_t ms_klass = ResolveIl2CppTypeInfo(
-            cli, cached_il2cpp, cached_il2cpp_end, co.rva_master_singleton_ti, co.il2cpp_static_fields, ms_sf);
+            cli, cached_il2cpp, cached_il2cpp_end, co.rva_master_singleton_ti, co.il2cpp_static_fields,
+            ms_sf, &ws.ms_p1, &ws.ms_p2, ws.ms_name);
         ws.ms_klass = ms_klass;
         ws.ms_static_fields = ms_sf;
 
@@ -1622,9 +1676,8 @@ static void ReaderThreadMain() {
                 master = byte_mem::Client::UntagUserPtr(master);
                 if (byte_mem::Client::IsLikelyUserPtr(master)) ws.master_inst = master;
             }
-            // Fallback: scan static_fields +0x00..+0x28 for an instance whose klass == ms_klass
             if (ws.master_inst == 0 && ms_klass != 0) {
-                for (uint64_t soff = 0x00ULL; soff <= 0x28ULL; soff += 8ULL) {
+                for (uint64_t soff = 0x00ULL; soff <= 0x30ULL; soff += 8ULL) {
                     uint64_t cand = 0, ccls = 0;
                     if (cli.Read<uint64_t>(ms_sf + soff, cand)) {
                         cand = byte_mem::Client::UntagUserPtr(cand);
@@ -1649,7 +1702,7 @@ static void ReaderThreadMain() {
                 }
             }
 
-            // CameraManager* (+0x38, with class-match fallback across +0x28..+0x60)
+            // CameraManager* (+0x38, with class-match fallback across +0x28..+0x68)
             uint64_t cm = 0, cm_c = 0;
             if (cli.Read<uint64_t>(ws.master_inst + co.master_cam_mgr, cm)) {
                 cm = byte_mem::Client::UntagUserPtr(cm);
@@ -1851,12 +1904,9 @@ static void ReaderThreadMain() {
                                     if (bc == ws.local_char) continue;
 
                                     int32_t pid = de.key, team = -1;
-                                    uint8_t active100 = 1;
                                     cli.Read<int32_t>(bc + co.char_player_id, pid);
                                     cli.Read<int32_t>(bc + co.char_team_slot, team);
-                                    cli.Read<uint8_t>(bc + co.char_active_100, active100);
                                     if (pid == ws.local_pid) continue;
-                                    if (active100 == 0) { ++ws.drop_inactive; continue; }
 
                                     const bool same_team = (ws.local_team >= 0 && team >= 0 && team == ws.local_team);
                                     if (same_team && !cfg.esp_ffa_all) { ++ws.drop_team; continue; }
@@ -1903,8 +1953,9 @@ static void ReaderThreadMain() {
                                     }
 
                                     const byte_mem::Vec3 ref_eye = ws.has_cam_pos ? ws.cam_pos : ws.local_pos;
-                                    const float dist_m = IsPlausibleWorldCoord(ref_eye) ? Vec3Dist(ref_eye, head_p) : 0.0f;
-                                    if (dist_m > cfg.max_dist || dist_m < 0.4f) { ++ws.drop_dist; continue; }
+                                    const bool has_ref = IsPlausibleWorldCoord(ref_eye);
+                                    const float dist_m = has_ref ? Vec3Dist(ref_eye, head_p) : 10.0f;
+                                    if (has_ref && (dist_m > cfg.max_dist || dist_m < 0.4f)) { ++ws.drop_dist; continue; }
 
                                     EnemySnap e{};
                                     e.pawn = bc;
@@ -3327,6 +3378,16 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawToggleRow(rd, "##rc_en", "Enable Recoil Control", cfg.recoil_enabled, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
                 DrawSliderRow(rd, "##rc_rd", "Recoil Reduction",      cfg.recoil_reduce, 0.0f, 1.0f, "%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
+                if (DrawPillBtn(rd, "##cb_on", "One-Tap: Lock + Recoil + AA", rw, 40.0f * S, S,
+                                WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
+                    cfg.aim_lock_enabled = true; cfg.aim_touch_only = true; cfg.aim_smooth = 0.48f;
+                    cfg.recoil_enabled = true; cfg.recoil_reduce = 0.75f;
+                    cfg.aa_native_enabled = true; cfg.aa_cone_radius = 9.5f; cfg.aa_pull_mult = 3.8f;
+                    cfg.aa_friction_str = 0.55f; cfg.aa_max_friction = 0.48f; cfg.aa_lock_ret = 1.80f;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    SetToast("Combat Combo ON (Lock+Recoil+AA)");
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
                 if (DrawPillBtn(rd, "##cb_off", "Restore All Combat (OFF)", rw, 40.0f * S, S,
                                 IM_COL32(214, 54, 70, 255), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
                     cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false; cfg.recoil_enabled = false;
