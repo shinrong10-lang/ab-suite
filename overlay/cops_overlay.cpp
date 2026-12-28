@@ -142,12 +142,6 @@ struct RuntimeCopsOffsets {
     uint64_t local_pitch_deg         = cops::kLocalPitchDegOff;
     uint64_t local_yaw_deg           = cops::kLocalYawDegOff;
 
-    // Native AimAssistConfigTouch_O9E7E7ABA9 Getter RVAs in libil2cpp.so
-    uint64_t rva_aa_cone_radius      = cops::kRvaAaConeRadius;
-    uint64_t rva_aa_pull_mult        = cops::kRvaAaPullMult;
-    uint64_t rva_aa_friction_str     = cops::kRvaAaFrictionStr;
-    uint64_t rva_aa_max_friction     = cops::kRvaAaMaxFriction;
-    uint64_t rva_aa_lock_retention   = cops::kRvaAaLockRetention;
 };
 
 struct OverlayConfig {
@@ -189,14 +183,6 @@ struct OverlayConfig {
     int crosshair_type = 0;      // 0=Circle, 1=Plus, 2=Cross
     float fov_radius = 85.0f;
 
-    // Native 5-Getter COW AimAssistConfigTouch (Strictly OFF on boot; auto-restores on OFF/Panic/Exit!)
-    bool aa_native_enabled = false;
-    float aa_cone_radius   = 9.5f;  // Vanilla 3.0f  (3.0 .. 22.0)
-    float aa_pull_mult     = 3.8f;  // Vanilla 0.5f  (0.5 .. 8.0)
-    float aa_friction_str  = 0.55f; // Vanilla 0.3f  (0.2 .. 2.0)
-    float aa_max_friction  = 0.48f; // Vanilla 0.5f  (0.20 .. 0.80)
-    float aa_lock_ret      = 1.80f; // Vanilla 0.5f  (0.5 .. 4.0)
-
     // External Soft Aimlock (Camera-relative Pitch/Yaw on verified LocalPlayerCharacter — OFF on boot!)
     bool aim_lock_enabled = false;
     bool aim_touch_only   = true;   // Only pulls while touching aim/fire side (ignores left movement joystick!)
@@ -209,11 +195,10 @@ struct OverlayConfig {
     bool recoil_enabled   = false;
     float recoil_reduce   = 0.60f;  // 0.0 .. 1.0 (fraction of upward pitch kick damped)
 
-    // COW Silent Aim (runtime hook is never restored from persisted config)
+    // COW Silent Aim (UserCmd +0x00 Fire-gated trampoline — strictly OFF on boot!)
     bool  sa_enabled     = false;
     bool  sa_vis_only    = true;
-    int   sa_gate_mode   = 0;      // 0 = UserCmd fire byte, 1 = right-touch gate
-    int   sa_btn_off     = 0;
+    int   sa_gate_mode   = 0;      // 0 = Fire Button (UserCmd +0x00), 1 = Right-Touch gate
     int   sa_target_bone = 0;      // 0 = Head, 1 = Chest
     float sa_fov_radius  = 75.0f;
     float sa_max_deg     = 10.0f;
@@ -323,17 +308,13 @@ struct WorldSnapshot {
     int drop_team = 0;
     int drop_pos = 0;
     int drop_dist = 0;
-    bool aa_native_active = false;
     bool drv_has_cow = false;
-    int aa_patched_cnt = 0;
-    std::string aa_diag = "VANILLA";
     bool aim_lock_locked = false;
     bool recoil_active = false;
     bool     sa_active = false;
     bool     sa_has_tgt = false;
     uint32_t sa_hits = 0;
     uint32_t sa_injs = 0;
-    uint64_t sa_cmd_lo = 0;
     std::string sa_diag = "VANILLA";
     int team_det_src = 0;       // 0=none, 1=Sub0, 2=Sub1, 3=Sub2, 4=CharState, 5=RuntimeDecoded
     int team_det_off = -1;
@@ -539,11 +520,9 @@ static RuntimeCopsOffsets LoadCopsOffsetsIni(const char* path) {
         else if (k == "kRecoilVec2Off"              && uv) { o.recoil_vec2 = uv; ++loaded; }
         else if (k == "kLocalPitchDegOff"           && uv) { o.local_pitch_deg = uv; ++loaded; }
         else if (k == "kLocalYawDegOff"             && uv) { o.local_yaw_deg = uv; ++loaded; }
-        else if (k == "kRvaAaConeRadius"            && uv) { o.rva_aa_cone_radius = uv; ++loaded; }
-        else if (k == "kRvaAaPullMult"              && uv) { o.rva_aa_pull_mult = uv; ++loaded; }
-        else if (k == "kRvaAaFrictionStr"           && uv) { o.rva_aa_friction_str = uv; ++loaded; }
-        else if (k == "kRvaAaMaxFriction"           && uv) { o.rva_aa_max_friction = uv; ++loaded; }
-        else if (k == "kRvaAaLockRetention"         && uv) { o.rva_aa_lock_retention = uv; ++loaded; }
+        else if (k == "kRvaAaConeRadius" || k == "kRvaAaPullMult" ||
+                 k == "kRvaAaFrictionStr" || k == "kRvaAaMaxFriction" ||
+                 k == "kRvaAaLockRetention") { /* legacy key ignored */ }
     }
     o.ini_loaded = (loaded >= 4);
     return o;
@@ -569,13 +548,11 @@ static void SaveConfigToFile(const OverlayConfig& c) {
                  c.threat_dist_m, c.max_dist);
     std::fprintf(f, "crosshair_fov=%d\ncrosshair_type=%d\nfov_radius=%.1f\n",
                  c.crosshair_fov ? 1 : 0, c.crosshair_type, c.fov_radius);
-    std::fprintf(f, "aa_cone=%.2f\naa_pull=%.2f\naa_fric=%.2f\naa_max_fric=%.2f\naa_lock=%.2f\n",
-                 c.aa_cone_radius, c.aa_pull_mult, c.aa_friction_str, c.aa_max_friction, c.aa_lock_ret);
     std::fprintf(f, "aim_touch_only=%d\naim_right_only=%d\naim_vis_only=%d\naim_target_bone=%d\naim_smooth=%.2f\nrecoil_reduce=%.2f\n",
                  c.aim_touch_only ? 1 : 0, c.aim_right_only ? 1 : 0, c.aim_vis_only ? 1 : 0,
                  c.aim_target_bone, c.aim_smooth, c.recoil_reduce);
-    std::fprintf(f, "sa_vis_only=%d\nsa_gate_mode=%d\nsa_btn_off=%d\nsa_bone=%d\nsa_fov=%.1f\nsa_max_deg=%.1f\n",
-                 c.sa_vis_only ? 1 : 0, c.sa_gate_mode, c.sa_btn_off, c.sa_target_bone,
+    std::fprintf(f, "sa_vis_only=%d\nsa_gate_mode=%d\nsa_bone=%d\nsa_fov=%.1f\nsa_max_deg=%.1f\n",
+                 c.sa_vis_only ? 1 : 0, c.sa_gate_mode, c.sa_target_bone,
                  c.sa_fov_radius, c.sa_max_deg);
     std::fprintf(f, "radar_enabled=%d\nradar_rotate=%d\nradar_range=%.1f\nradar_size=%.1f\n",
                  c.radar_enabled ? 1 : 0, c.radar_rotate ? 1 : 0, c.radar_range, c.radar_size);
@@ -633,24 +610,17 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.fov_radius = std::clamp(gf("fov_radius", 85.0f), 35.0f, 320.0f);
 
     // Strict All-OFF Combat boot (load tuning sliders only, NEVER auto-enable combat writes on boot!)
-    c.aa_native_enabled = false;
     c.aim_lock_enabled  = false;
     c.recoil_enabled    = false;
-    c.aa_cone_radius    = std::clamp(gf("aa_cone", 9.5f), 3.0f, 22.0f);
-    c.aa_pull_mult      = std::clamp(gf("aa_pull", 3.8f), 0.5f, 8.0f);
-    c.aa_friction_str   = std::clamp(gf("aa_fric", 0.55f), 0.2f, 2.0f);
-    c.aa_max_friction   = std::clamp(gf("aa_max_fric", 0.48f), 0.20f, 0.80f);
-    c.aa_lock_ret       = std::clamp(gf("aa_lock", 1.80f), 0.5f, 4.0f);
+    c.sa_enabled        = false;
     c.aim_touch_only    = gi("aim_touch_only", 1) != 0;
     c.aim_right_only    = gi("aim_right_only", 1) != 0;
-    c.aim_vis_only       = gi("aim_vis_only", 1) != 0;
+    c.aim_vis_only      = gi("aim_vis_only", 1) != 0;
     c.aim_target_bone   = std::clamp(gi("aim_target_bone", 0), 0, 1);
     c.aim_smooth        = std::clamp(gf("aim_smooth", 0.44f), 0.05f, 0.90f);
     c.recoil_reduce     = std::clamp(gf("recoil_reduce", 0.60f), 0.0f, 1.0f);
-    c.sa_enabled        = false; // Never restore a live text hook from persisted config.
     c.sa_vis_only       = gi("sa_vis_only", 1) != 0;
     c.sa_gate_mode      = std::clamp(gi("sa_gate_mode", 0), 0, 1);
-    c.sa_btn_off        = std::clamp(gi("sa_btn_off", 0), 0, 15);
     c.sa_target_bone    = std::clamp(gi("sa_bone", 0), 0, 1);
     c.sa_fov_radius     = std::clamp(gf("sa_fov", 75.0f), 25.0f, 220.0f);
     c.sa_max_deg        = std::clamp(gf("sa_max_deg", 10.0f), 3.0f, 18.0f);
@@ -1141,8 +1111,19 @@ static bool ReadNativeCameraVP(const byte_mem::Client& cli, uint64_t native_cam,
     if (out_basis) out_basis->valid = false;
     if (!byte_mem::Client::IsLikelyUserPtr(native_cam)) return false;
     float w2c[16]{}, proj[16]{};
-    if (cli.ReadRaw(native_cam + w2c_off, w2c, sizeof(w2c)) &&
-        cli.ReadRaw(native_cam + proj_off, proj, sizeof(proj))) {
+    bool got_mats = false;
+    if (proj_off == w2c_off + sizeof(w2c)) {
+        float packed[32]{};
+        if (cli.ReadRaw(native_cam + w2c_off, packed, sizeof(packed))) {
+            std::memcpy(w2c,  packed,      sizeof(w2c));
+            std::memcpy(proj, packed + 16, sizeof(proj));
+            got_mats = true;
+        }
+    } else {
+        got_mats = cli.ReadRaw(native_cam + w2c_off, w2c, sizeof(w2c)) &&
+                   cli.ReadRaw(native_cam + proj_off, proj, sizeof(proj));
+    }
+    if (got_mats) {
         float vp[16]{};
         MulMat4ColMajor(proj, w2c, vp);
         if (IsPlausibleVPMatrix(vp)) {
@@ -1788,9 +1769,9 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         }
         if (!anc_ok) continue;
 
-        std::vector<byte_mem::UnityMatrix34> mats(static_cast<size_t>(win_n));
+        byte_mem::UnityMatrix34 mats[kWinLen]{};
         if (!cli.ReadRaw(p_matrices + static_cast<uint64_t>(my_idx) * co.tr_matrix_stride,
-                         mats.data(), static_cast<uint32_t>(win_n * co.tr_matrix_stride))) continue;
+                         mats, static_cast<uint32_t>(win_n * co.tr_matrix_stride))) continue;
 
         byte_mem::Vec3 wpos[kWinLen]{};
         Quat4          wrot[kWinLen]{};
@@ -2900,10 +2881,8 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws, const WorldSnapshot* last
                  ws.local_cur_pitch, ws.local_cur_yaw, ws.look_cal_ok ? 1 : 0,
                  ws.look_yaw_sign, ws.look_pitch_sign);
     std::fprintf(f, "Profile INI  : %s (%s)\n", ws.ini_loaded ? "LOADED" : "DEFAULTS", ws.ini_ver.c_str());
-    std::fprintf(f, "AA COW       : %s (drv=%d slots=%d)\n", ws.aa_diag.c_str(), ws.drv_has_cow ? 1 : 0, ws.aa_patched_cnt);
-    std::fprintf(f, "SilentAim    : %s (tgt=%d hits=%u inj=%u cmdLo=0x%016llx)\n",
-                 ws.sa_diag.c_str(), ws.sa_has_tgt ? 1 : 0, ws.sa_hits, ws.sa_injs,
-                 static_cast<unsigned long long>(ws.sa_cmd_lo));
+    std::fprintf(f, "SilentAim    : %s (drv=%d tgt=%d hits=%u inj=%u)\n",
+                 ws.sa_diag.c_str(), ws.drv_has_cow ? 1 : 0, ws.sa_has_tgt ? 1 : 0, ws.sa_hits, ws.sa_injs);
     std::fprintf(f, "TeamAuto     : locked=%d src=%d off=0x%X kind=%d localVal=0x%llX\n",
                  ws.team_det_locked ? 1 : 0, ws.team_det_src,
                  ws.team_det_off >= 0 ? ws.team_det_off : 0,
@@ -2955,173 +2934,7 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws, const WorldSnapshot* last
 }
 
 // =========================================================================
-// Native 5-Getter COW AimAssistConfigTouch Manager (libil2cpp.so)
-//   - All 5 Stage-9 verified 104-byte float getters patched with 16-byte ARM64 stub
-//   - Strictly OFF on boot; auto-restores all 5 vanilla 16-byte buffers on OFF/Panic/Exit
-//   - Hard-clamps MaxFriction <= 0.85f so aim never freezes!
-// =========================================================================
-#ifdef BYTE_NO_TEXT_PATCH
-
-struct CopsNativeAimAssistState {
-    bool patched = false;
-    int drv_has_cow = 0;
-    int patched_cnt = 0;
-    std::string diag = "DISABLED (RO BUILD)";
-    void ClearForDeadProcess() { patched = false; patched_cnt = 0; diag = "DISABLED (RO BUILD)"; }
-    void Restore(const byte_mem::Client&) { patched = false; patched_cnt = 0; diag = "DISABLED (RO BUILD)"; }
-    void Tick(const byte_mem::Client&, const RuntimeCopsOffsets&, const OverlayConfig&, int32_t, uint64_t) {
-        patched = false; patched_cnt = 0; diag = "DISABLED (RO BUILD)";
-    }
-};
-
-#else
-
-struct CopsNativeAimAssistState {
-    struct Slot {
-        bool active = false;
-        uint64_t va = 0;
-        uint64_t rva = 0;
-        float applied_val = 0.0f;
-        uint8_t orig_bytes[16]{};
-    };
-
-    bool patched = false;
-    int32_t patched_pid = -1;
-    int drv_has_cow = -1;
-    bool warned_no_cow = false;
-    int patched_cnt = 0;
-    Slot slots[5]{};
-    std::string diag = "VANILLA";
-
-    static void EncodeReturnFloatStub(float val, uint32_t out_insns[4]) {
-        uint32_t bits = 0;
-        std::memcpy(&bits, &val, sizeof(bits));
-        const uint32_t lo16 = bits & 0xFFFFU;
-        const uint32_t hi16 = (bits >> 16) & 0xFFFFU;
-        out_insns[0] = 0x52800000U | (lo16 << 5); // movz w0, #lo16
-        out_insns[1] = 0x72A00000U | (hi16 << 5); // movk w0, #hi16, lsl #16
-        out_insns[2] = 0x1E270000U;               // fmov s0, w0
-        out_insns[3] = 0xD65F03C0U;               // ret
-    }
-
-    static bool IsOurStub(const uint8_t bytes[16]) {
-        uint32_t w[4]{};
-        std::memcpy(w, bytes, 16);
-        return ((w[0] & 0xFFE0001FU) == 0x52800000U) &&
-               ((w[1] & 0xFFE0001FU) == 0x72A00000U) &&
-               (w[2] == 0x1E270000U) &&
-               (w[3] == 0xD65F03C0U);
-    }
-
-    static bool IsArm64Prologue(const uint8_t bytes[16]) {
-        uint32_t w0 = 0;
-        std::memcpy(&w0, bytes, 4);
-        const bool is_sub_sp = ((w0 & 0xFF0003FFU) == 0xD10003FFU);
-        const bool is_stp_sp = ((w0 & 0xFFC003E0U) == 0xA98003E0U) || ((w0 & 0xFFC003E0U) == 0x6D8003E0U);
-        const bool is_str_sp = ((w0 & 0xFFE00FE0U) == 0xF8000FE0U);
-        return is_sub_sp || is_stp_sp || is_str_sp;
-    }
-
-    void ClearForDeadProcess() {
-        patched = false;
-        patched_pid = -1;
-        patched_cnt = 0;
-        for (auto& s : slots) { s = Slot{}; }
-        diag = "VANILLA";
-    }
-
-    void Restore(const byte_mem::Client& cli) {
-        if (!patched && patched_cnt == 0) return;
-        if (cli.IsOpen() && cli.TargetPid() == patched_pid) {
-            for (auto& s : slots) {
-                if (s.active && s.va != 0) {
-                    cli.WriteTextPatch(s.va, s.orig_bytes, sizeof(s.orig_bytes));
-                }
-            }
-        }
-        ClearForDeadProcess();
-    }
-
-    void Tick(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, const OverlayConfig& cfg,
-              int32_t pid, uint64_t il2cpp_base) {
-        if (drv_has_cow < 0 && cli.IsOpen()) drv_has_cow = cli.HasTextPatch() ? 1 : 0;
-        if ((patched || patched_cnt > 0) && pid != patched_pid) ClearForDeadProcess();
-
-        if (!cfg.aa_native_enabled) {
-            warned_no_cow = false;
-            if (patched || patched_cnt > 0) Restore(cli);
-            else diag = (drv_has_cow == 0) ? "DRV UPDATE" : "VANILLA";
-            return;
-        }
-        if (pid <= 0 || il2cpp_base == 0 || !cli.IsOpen()) { diag = "WAITING"; return; }
-        if (drv_has_cow != 1) {
-            diag = "DRV UPDATE";
-            if (!warned_no_cow) {
-                warned_no_cow = true;
-                SetToast("Driver COW support required", 3000);
-            }
-            return;
-        }
-
-        const uint64_t rvas[5] = {
-            co.rva_aa_cone_radius,
-            co.rva_aa_pull_mult,
-            co.rva_aa_friction_str,
-            co.rva_aa_max_friction,
-            co.rva_aa_lock_retention
-        };
-        const float vals[5] = {
-            std::clamp(cfg.aa_cone_radius, 3.0f, 22.0f),
-            std::clamp(cfg.aa_pull_mult,   0.5f, 8.0f),
-            std::clamp(cfg.aa_friction_str, 0.2f, 2.0f),
-            std::clamp(cfg.aa_max_friction, 0.20f, 0.80f),
-            std::clamp(cfg.aa_lock_ret,    0.5f, 4.0f)
-        };
-
-        int ok_cnt = 0;
-        for (int i = 0; i < 5; ++i) {
-            if (rvas[i] == 0) continue;
-            Slot& s = slots[i];
-            if (s.active && std::fabs(s.applied_val - vals[i]) < 0.005f) {
-                ++ok_cnt;
-                continue;
-            }
-            const uint64_t va = il2cpp_base + rvas[i];
-            if (!s.active) {
-                uint8_t cur[16]{};
-                if (!cli.ReadTextPatch(va, cur, sizeof(cur))) continue;
-                const bool ours = IsOurStub(cur);
-                if (!ours && !IsArm64Prologue(cur)) continue;
-                if (!ours) std::memcpy(s.orig_bytes, cur, sizeof(cur));
-                s.va = va;
-                s.rva = rvas[i];
-            }
-            uint32_t stub[4]{};
-            EncodeReturnFloatStub(vals[i], stub);
-            if (!cli.WriteTextPatch(s.va, stub, sizeof(stub))) continue;
-            uint32_t ver[4]{};
-            if (!cli.ReadTextPatch(s.va, ver, sizeof(ver)) || std::memcmp(stub, ver, sizeof(stub)) != 0) continue;
-            s.active = true;
-            s.applied_val = vals[i];
-            ++ok_cnt;
-        }
-
-        patched_pid = pid;
-        patched_cnt = ok_cnt;
-        patched = (ok_cnt > 0);
-        char db[64];
-        std::snprintf(db, sizeof(db), patched ? "ACTIVE (%d/5) Cone=%.1f Pull=%.1f" : "PATCH FAIL",
-                      ok_cnt, vals[0], vals[1]);
-        diag = db;
-    }
-};
-
-#endif /* BYTE_NO_TEXT_PATCH */
-
-// =========================================================================
-// External Soft Aimlock (Critical Ops Euler Pitch/Yaw on LocalPlayerCharacter)
-//   - Pitch @ +0x274 [-85, +85] (negative = UP), Yaw @ +0x278 [-180, +180] (positive = RIGHT)
-//   - Layer 4 humanization: touch-only filter, 140ms dwell timer, ease-out gain, +/-7% micro-jitter
+// External Angle Wrap Utility
 // =========================================================================
 static float WrapDeg180(float a) {
     while (a >  180.0f) a -= 360.0f;
@@ -3130,57 +2943,87 @@ static float WrapDeg180(float a) {
 }
 
 // =========================================================================
-// COW Silent Aim Manager (libil2cpp.so 1.90.2.f3485)
-// IMPORTANT: RVAs and register assumptions are build-specific and not validated by this source.
+// COW Silent Aim Manager (libil2cpp.so 1.90.2.f3485 — Hardcoded Fire +0x00)
+//   Hook : 0x01ECE560 (bl 0x2B878A8 [0x9432E4D2] -> bl 0x031C4B00 [0x944BD968])
+//   Cave : 0x031C4B00 (68B / 17-insn leaf trampoline in 560B zeroed R-X cave)
+//   Data : 0x03984F00 (24B control block in 1968B zeroed resident .bss cave)
 // =========================================================================
 #ifdef BYTE_NO_TEXT_PATCH
 struct CopsSilentAimState {
     bool patched = false;
     bool has_tgt = false;
+    int drv_has_cow = 0;
     uint32_t hits = 0, injs = 0;
-    uint64_t cmd_lo = 0;
     std::string diag = "DISABLED (RO BUILD)";
-    void ClearForDeadProcess() { patched = has_tgt = false; hits = injs = 0; cmd_lo = 0; diag = "DISABLED (RO BUILD)"; }
+    void ClearForDeadProcess() { patched = has_tgt = false; hits = injs = 0; diag = "DISABLED (RO BUILD)"; }
     void Restore(const byte_mem::Client&) { ClearForDeadProcess(); }
-    void Tick(const byte_mem::Client&, const OverlayConfig&, const WorldSnapshot&, bool, bool) {}
+    void Tick(const byte_mem::Client&, const OverlayConfig&, const WorldSnapshot&, bool, bool, bool) {}
 };
 #else
 struct CopsSilentAimState {
     static constexpr uint64_t kHookRva = 0x01ECE560ULL;
     static constexpr uint64_t kCaveRva = 0x031C4B00ULL;
     static constexpr uint64_t kDataRva = 0x03984F00ULL;
-    static constexpr uint32_t kOrigBl = 0x9432E4D2U;
-    static constexpr uint32_t kHookBl = 0x944BD968U;
-    struct alignas(8) CtrlBlock {
-        uint32_t active;
-        float pitch;
-        float yaw;
-        uint32_t btn_off;
-        uint32_t hit_cnt;
-        uint32_t inj_cnt;
-        uint64_t last_cmd_lo;
-    };
-    static_assert(sizeof(CtrlBlock) == 32, "CtrlBlock must be 32 bytes");
-    bool patched = false, has_tgt = false;
-    int32_t patched_pid = -1;
-    uint64_t hook_va = 0, cave_va = 0, data_va = 0;
-    uint32_t orig_insn = kOrigBl, hits = 0, injs = 0;
-    uint64_t cmd_lo = 0;
-    std::string diag = "VANILLA";
+    static constexpr uint32_t kOrigBl  = 0x9432E4D2U; // bl 0x2B878A8 (1-insn ret)
+    static constexpr uint32_t kHookBl  = 0x944BD968U; // bl 0x031C4B00
 
-    static void BuildTrampoline(uint32_t out[20]) {
-        static constexpr uint32_t code[20] = {
-            0x90003E08U, 0x913C0108U, 0xB9401109U, 0x11000529U, 0xB9001109U,
-            0xF94002AAU, 0xF9000D0AU, 0xB9400109U, 0x34000169U, 0x7100093FU,
-            0x54000080U, 0xB9400D0AU, 0x386A6AAAU, 0x340000CAU, 0xBD400500U,
-            0xBD400901U, 0xB9401509U, 0x11000529U, 0xB9001509U, 0xD65F03C0U
+    struct alignas(8) CtrlBlock {
+        uint32_t active;  // +0x00: 0=off, 1=Fire byte (UserCmd +0x00), 2=Right-Touch force
+        float    pitch;   // +0x04: silent Pitch [-85..+85]
+        float    yaw;     // +0x08: silent Yaw
+        uint32_t hit_cnt; // +0x0C: incremented by game thread on every CmdPack call
+        uint32_t inj_cnt; // +0x10: incremented by game thread on every silent override
+        uint32_t pad;     // +0x14
+    };
+    static_assert(sizeof(CtrlBlock) == 24, "CtrlBlock must be 24 bytes");
+
+    bool     patched     = false;
+    bool     has_tgt     = false;
+    int      drv_has_cow = -1;
+    int32_t  patched_pid = -1;
+    uint64_t hook_va     = 0;
+    uint64_t cave_va     = 0;
+    uint64_t data_va     = 0;
+    uint32_t orig_insn   = kOrigBl;
+    uint32_t hits        = 0;
+    uint32_t injs        = 0;
+    uint32_t last_sent_active = 0xFFFFFFFFU;
+    std::string diag     = "VANILLA";
+
+    static void BuildTrampoline(uint32_t out[17]) {
+        // Verified AArch64 leaf stub @ 0x031C4B00 -> CtrlBlock @ 0x03984F00
+        // Hardcodes confirmed Fire button byte at [x21, #0x00]; only clobbers caller-saved x8/x9/x10.
+        static constexpr uint32_t kCode[17] = {
+            0x90003E08U, // [ 0] adrp x8, 0x03984000
+            0x913C0108U, // [ 1] add  x8, x8, #0xF00       ; x8 = &CtrlBlock
+            0xB9400D09U, // [ 2] ldr  w9, [x8, #0xC]       ; hit_cnt++
+            0x11000529U, // [ 3] add  w9, w9, #1
+            0xB9000D09U, // [ 4] str  w9, [x8, #0xC]
+            0xB9400109U, // [ 5] ldr  w9, [x8, #0x0]       ; w9 = active
+            0x34000149U, // [ 6] cbz  w9, 0x031C4B40       ; active==0 -> ret
+            0x7100093FU, // [ 7] cmp  w9, #2               ; active==2 -> skip fire check
+            0x54000060U, // [ 8] b.eq 0x031C4B2C           ; -> inject
+            0x394002AAU, // [ 9] ldrb w10, [x21, #0x0]     ; confirmed Fire byte @ UserCmd+0x00
+            0x340000CAU, // [10] cbz  w10, 0x031C4B40      ; not firing -> ret
+            0xBD400500U, // [11] ldr  s0, [x8, #0x4]       ; inject: s0 = silent_pitch
+            0xBD400901U, // [12] ldr  s1, [x8, #0x8]       ;         s1 = silent_yaw
+            0xB9401109U, // [13] ldr  w9, [x8, #0x10]      ; inj_cnt++
+            0x11000529U, // [14] add  w9, w9, #1
+            0xB9001109U, // [15] str  w9, [x8, #0x10]
+            0xD65F03C0U, // [16] ret
         };
-        std::memcpy(out, code, sizeof(code));
+        std::memcpy(out, kCode, sizeof(kCode));
     }
+
     void ClearForDeadProcess() {
-        patched = has_tgt = false; patched_pid = -1;
-        hook_va = cave_va = data_va = 0; hits = injs = 0; cmd_lo = 0; diag = "VANILLA";
+        patched = has_tgt = false;
+        patched_pid = -1;
+        hook_va = cave_va = data_va = 0;
+        hits = injs = 0;
+        last_sent_active = 0xFFFFFFFFU;
+        diag = "VANILLA";
     }
+
     void Restore(const byte_mem::Client& cli) {
         if (!patched) return;
         if (cli.IsOpen() && cli.TargetPid() == patched_pid) {
@@ -3191,16 +3034,21 @@ struct CopsSilentAimState {
         }
         ClearForDeadProcess();
     }
+
     bool Install(const byte_mem::Client& cli, int32_t pid, uint64_t base) {
+        if (drv_has_cow < 0 && cli.IsOpen()) drv_has_cow = cli.HasTextPatch() ? 1 : 0;
         if (patched && patched_pid == pid) return true;
-        if (!cli.IsOpen() || !cli.HasTextPatch() || pid <= 0 || base == 0) { diag = "DRV/PID WAIT"; return false; }
+        if (!cli.IsOpen() || drv_has_cow != 1 || pid <= 0 || base == 0) {
+            diag = (drv_has_cow == 0) ? "DRV UPDATE" : "DRV/PID WAIT";
+            return false;
+        }
         const uint64_t hva = base + kHookRva, cva = base + kCaveRva, dva = base + kDataRva;
         uint32_t cur = 0;
         if (!cli.ReadTextPatch(hva, &cur, sizeof(cur))) { diag = "READ FAIL"; return false; }
         if (cur != kOrigBl && cur != kHookBl) { diag = "SIG MISMATCH"; return false; }
-        CtrlBlock zero{};
-        if (!cli.WriteRaw(dva, &zero, sizeof(zero))) { diag = "BSS WRITE FAIL"; return false; }
-        uint32_t tramp[20]{}, verify[20]{};
+        uint64_t zbuf[4]{};
+        if (!cli.WriteRaw(dva, zbuf, sizeof(zbuf))) { diag = "BSS WRITE FAIL"; return false; }
+        uint32_t tramp[17]{}, verify[17]{};
         BuildTrampoline(tramp);
         if (!cli.WriteTextPatch(cva, tramp, sizeof(tramp)) ||
             !cli.ReadTextPatch(cva, verify, sizeof(verify)) || std::memcmp(tramp, verify, sizeof(tramp)) != 0) {
@@ -3213,21 +3061,39 @@ struct CopsSilentAimState {
             diag = "HOOK PATCH FAIL"; return false;
         }
         patched = true; patched_pid = pid; hook_va = hva; cave_va = cva; data_va = dva;
-        orig_insn = kOrigBl; diag = "ARMED"; return true;
+        orig_insn = kOrigBl; last_sent_active = 0; diag = "ARMED";
+        return true;
     }
+
     void Tick(const byte_mem::Client& cli, const OverlayConfig& cfg, const WorldSnapshot& ws,
-              bool right_touch, bool cal_ready) {
+              bool right_touch, bool cal_ready, bool read_telemetry) {
+        if (drv_has_cow < 0 && cli.IsOpen()) drv_has_cow = cli.HasTextPatch() ? 1 : 0;
         if (patched && ws.cops_pid != patched_pid) ClearForDeadProcess();
-        if (!cfg.sa_enabled) { if (patched) Restore(cli); else diag = "VANILLA"; has_tgt = false; return; }
+        if (!cfg.sa_enabled) {
+            if (patched) Restore(cli);
+            else diag = (drv_has_cow == 0) ? "DRV UPDATE" : "VANILLA";
+            has_tgt = false;
+            return;
+        }
         if (!Install(cli, ws.cops_pid, ws.il2cpp_base)) { has_tgt = false; return; }
-        CtrlBlock cur{};
-        if (cli.ReadRaw(data_va, &cur, sizeof(cur))) { hits = cur.hit_cnt; injs = cur.inj_cnt; cmd_lo = cur.last_cmd_lo; }
-        struct CtrlInput { uint32_t active; float pitch; float yaw; uint32_t btn_off; } input{};
-        input.pitch = ws.local_cur_pitch; input.yaw = ws.local_cur_yaw;
-        input.btn_off = static_cast<uint32_t>(std::clamp(cfg.sa_btn_off, 0, 31));
+
+        // Only read back hit/inj counters when menu or diag dump wants them (0 wasted read syscalls in combat!)
+        if (read_telemetry) {
+            uint32_t cnts[2]{};
+            if (cli.ReadRaw(data_va + 0x0CULL, cnts, sizeof(cnts))) {
+                hits = cnts[0];
+                injs = cnts[1];
+            }
+        }
+
+        struct CtrlInput { uint32_t active; float pitch; float yaw; } input{};
+        input.active = 0U;
+        input.pitch  = ws.local_cur_pitch;
+        input.yaw    = ws.local_cur_yaw;
         has_tgt = false;
-        const bool gate_ok = cfg.sa_gate_mode == 0 || right_touch;
-        const bool vis_ok = !cfg.sa_vis_only || ws.aa_has_vis_target;
+
+        const bool gate_ok = (cfg.sa_gate_mode == 0) || right_touch;
+        const bool vis_ok  = !cfg.sa_vis_only || ws.aa_has_vis_target;
         if (cal_ready && gate_ok && vis_ok && ws.has_vp && ws.has_w2c && !ws.enemies.empty() && IsPlausibleWorldCoord(ws.cam_pos)) {
             const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
             const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
@@ -3236,14 +3102,18 @@ struct CopsSilentAimState {
                 const float cx = sw * 0.5f, cy = sh * 0.5f;
                 const float radius = std::clamp(cfg.sa_fov_radius * scale, 20.0f, std::max(sw, sh) * 0.35f);
                 const float radius2 = radius * radius;
-                const EnemySnap* best = nullptr; byte_mem::Vec3 point{}; float best_score = FLT_MAX;
+                const EnemySnap* best = nullptr;
+                byte_mem::Vec3 point{};
+                float best_score = FLT_MAX;
                 for (const auto& enemy : ws.enemies) {
                     if (enemy.is_bot && !cfg.esp_ffa_all) continue;
                     byte_mem::Vec3 candidate = enemy.head;
-                    if (cfg.sa_target_bone == 1) candidate = byte_mem::Vec3{
-                        (enemy.head.x + enemy.root.x) * 0.5f,
-                        enemy.root.y + enemy.eye_h * 0.72f,
-                        (enemy.head.z + enemy.root.z) * 0.5f };
+                    if (cfg.sa_target_bone == 1) {
+                        candidate = byte_mem::Vec3{
+                            (enemy.head.x + enemy.root.x) * 0.5f,
+                            enemy.root.y + enemy.eye_h * 0.72f,
+                            (enemy.head.z + enemy.root.z) * 0.5f };
+                    }
                     float sx = 0.0f, sy = 0.0f;
                     if (!WorldToScreenVP(ws.vp, candidate, sw, sh, sx, sy)) continue;
                     const float dxs = sx - cx, dys = sy - cy, d2 = dxs * dxs + dys * dys;
@@ -3260,20 +3130,27 @@ struct CopsSilentAimState {
                         const float err_pitch = std::atan2(dy, horizontal) * kRad2Deg - ws.cam_world_pitch_up;
                         const float angle = std::hypot(err_yaw, err_pitch);
                         if (std::isfinite(angle) && angle <= std::clamp(cfg.sa_max_deg, 3.0f, 18.0f)) {
-                            input.pitch = std::clamp(ws.local_cur_pitch - err_pitch, -85.0f, 85.0f);
-                            input.yaw = ws.local_cur_yaw + err_yaw;
-                            input.active = cfg.sa_gate_mode == 0 ? 1U : 2U;
+                            input.pitch  = std::clamp(ws.local_cur_pitch - err_pitch, -85.0f, 85.0f);
+                            input.yaw    = ws.local_cur_yaw + err_yaw;
+                            input.active = (cfg.sa_gate_mode == 0) ? 1U : 2U;
                             has_tgt = true;
                         }
                     }
                 }
             }
         }
-        cli.WriteRaw(data_va, &input, sizeof(input));
-        char status[96];
-        std::snprintf(status, sizeof(status), "%s h=%u i=%u cmd=%04llX", has_tgt ? "LOCK" : "ARMED", hits, injs,
-                      static_cast<unsigned long long>(cmd_lo & 0xFFFFULL));
-        diag = status;
+
+        // Skip redundant idle writes when already disarmed (0 syscalls when no target in FOV!)
+        if (input.active != 0U || last_sent_active != 0U) {
+            if (cli.WriteRaw(data_va, &input, sizeof(input))) {
+                last_sent_active = input.active;
+            }
+        }
+        if (read_telemetry) {
+            char status[80];
+            std::snprintf(status, sizeof(status), "%s | hits=%u inj=%u", has_tgt ? "LOCK" : "ARMED", hits, injs);
+            diag = status;
+        }
     }
 };
 #endif /* BYTE_NO_TEXT_PATCH */
@@ -3314,9 +3191,15 @@ struct LookAngleCalibrator {
         }
 
         float cur_pitch = 0.0f, cur_yaw = 0.0f;
-        if (!cli.Read<float>(ws.local_char + co.local_pitch_deg, cur_pitch) ||
-            !cli.Read<float>(ws.local_char + co.local_yaw_deg,   cur_yaw)) {
-            return false;
+        if (co.local_yaw_deg == co.local_pitch_deg + 4ULL) {
+            float py[2]{};
+            if (!cli.ReadRaw(ws.local_char + co.local_pitch_deg, py, sizeof(py))) return false;
+            cur_pitch = py[0]; cur_yaw = py[1];
+        } else {
+            if (!cli.Read<float>(ws.local_char + co.local_pitch_deg, cur_pitch) ||
+                !cli.Read<float>(ws.local_char + co.local_yaw_deg,   cur_yaw)) {
+                return false;
+            }
         }
         if (!std::isfinite(cur_pitch) || !std::isfinite(cur_yaw) ||
             std::fabs(cur_pitch) > 86.0f || std::fabs(cur_yaw) > 720.0f) {
@@ -3547,8 +3430,13 @@ static void ReaderThreadMain() {
     };
     std::unordered_map<uint64_t, VelTrack> vel_map;
     uint32_t frame_seq = 0;
-    CopsNativeAimAssistState aa_state{};
     CopsSilentAimState sa_state{};
+    // Per-PID cached IL2CPP TypeInfo (static_fields & Il2CppClass* never relocate for a live PID!)
+    uint64_t ti_cache_base = 0;
+    uint64_t cached_cm_klass = 0, cached_cm_sf = 0, cached_cm_p1 = 0, cached_cm_p2 = 0;
+    char     cached_cm_name[24]{};
+    uint64_t cached_ms_klass = 0, cached_ms_sf = 0, cached_ms_p1 = 0, cached_ms_p2 = 0;
+    char     cached_ms_name[24]{};
     LookAngleCalibrator look_cal{};
     TeamAutoDetector team_det{};
     CopsRuntimeIl2CppChain rt_chain{};
@@ -3577,6 +3465,8 @@ static void ReaderThreadMain() {
 
         if (g_eng.reload_ini_req.exchange(false, std::memory_order_acq_rel)) {
             co = LoadCopsOffsetsIni(kCopsOffsetsIniPath().c_str());
+            ti_cache_base = 0;
+            cached_cm_klass = cached_cm_sf = cached_ms_klass = cached_ms_sf = 0;
             g_eng.active_w2c_off.store(co.native_cam_w2c, std::memory_order_relaxed);
             g_eng.active_proj_off.store(co.native_cam_proj, std::memory_order_relaxed);
             g_eng.active_prev_vp_off.store(co.native_cam_prev_vp, std::memory_order_relaxed);
@@ -3585,7 +3475,6 @@ static void ReaderThreadMain() {
 
         const bool dump_req = g_eng.dump_probe_req.exchange(false, std::memory_order_acq_rel);
         const bool want_read = cfg.esp_enabled || cfg.radar_enabled || cfg.esp_threat_warn ||
-                               cfg.aa_native_enabled || aa_state.patched ||
                                cfg.aim_lock_enabled || cfg.recoil_enabled || cfg.sa_enabled || sa_state.patched || dump_req;
         const bool want_telem = cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2);
 
@@ -3625,8 +3514,9 @@ static void ReaderThreadMain() {
             std::string found_pkg;
             const int32_t np = FindCopsPidAuto(co, found_pkg);
             if (np != cached_pid) {
-                aa_state.ClearForDeadProcess();
                 sa_state.ClearForDeadProcess();
+                ti_cache_base = 0;
+                cached_cm_klass = cached_cm_sf = cached_ms_klass = cached_ms_sf = 0;
                 look_cal.Reset();
                 team_det.Reset();
                 rt_chain.initialized = false;
@@ -3668,27 +3558,24 @@ static void ReaderThreadMain() {
 
         rt_chain.EnsureInit(cli, cached_il2cpp);
 
-        // 1. Native 5-Getter COW AimAssistConfigTouch Manager
-        aa_state.Tick(cli, co, cfg, cached_pid, cached_il2cpp);
-        ws.aa_native_active = aa_state.patched;
-        ws.drv_has_cow      = (aa_state.drv_has_cow == 1);
-        ws.aa_patched_cnt   = aa_state.patched_cnt;
-        ws.aa_diag          = aa_state.diag;
-
-        // 2. Resolve CameraManager & MasterSingleton TypeInfo (unaligned-name GOT-aware)
-        uint64_t cm_sf = 0;
-        const uint64_t cm_klass = ResolveIl2CppTypeInfo(
-            cli, cached_il2cpp, cached_il2cpp_end, co.rva_camera_manager_ti, co.il2cpp_static_fields,
-            cm_sf, &ws.cm_p1, &ws.cm_p2, ws.cm_name);
-        ws.cm_klass = cm_klass;
-        ws.cam_static_fields = cm_sf;
-
-        uint64_t ms_sf = 0;
-        const uint64_t ms_klass = ResolveIl2CppTypeInfo(
-            cli, cached_il2cpp, cached_il2cpp_end, co.rva_master_singleton_ti, co.il2cpp_static_fields,
-            ms_sf, &ws.ms_p1, &ws.ms_p2, ws.ms_name);
-        ws.ms_klass = ms_klass;
-        ws.ms_static_fields = ms_sf;
+        // 1. Resolve CameraManager & MasterSingleton TypeInfo (cached per PID — saves ~14 syscalls/tick!)
+        if (ti_cache_base != cached_il2cpp || cached_cm_sf == 0 || cached_ms_sf == 0 || dump_req) {
+            ti_cache_base = cached_il2cpp;
+            cached_cm_klass = ResolveIl2CppTypeInfo(
+                cli, cached_il2cpp, cached_il2cpp_end, co.rva_camera_manager_ti, co.il2cpp_static_fields,
+                cached_cm_sf, &cached_cm_p1, &cached_cm_p2, cached_cm_name);
+            cached_ms_klass = ResolveIl2CppTypeInfo(
+                cli, cached_il2cpp, cached_il2cpp_end, co.rva_master_singleton_ti, co.il2cpp_static_fields,
+                cached_ms_sf, &cached_ms_p1, &cached_ms_p2, cached_ms_name);
+        }
+        const uint64_t cm_klass = cached_cm_klass;
+        const uint64_t cm_sf    = cached_cm_sf;
+        const uint64_t ms_klass = cached_ms_klass;
+        const uint64_t ms_sf    = cached_ms_sf;
+        ws.cm_klass = cm_klass; ws.cam_static_fields = cm_sf;
+        ws.cm_p1 = cached_cm_p1; ws.cm_p2 = cached_cm_p2; std::memcpy(ws.cm_name, cached_cm_name, 24);
+        ws.ms_klass = ms_klass; ws.ms_static_fields = ms_sf;
+        ws.ms_p1 = cached_ms_p1; ws.ms_p2 = cached_ms_p2; std::memcpy(ws.ms_name, cached_ms_name, 24);
 
         if (ms_sf != 0) {
             uint64_t master = 0;
@@ -3867,13 +3754,14 @@ static void ReaderThreadMain() {
                             cli.Read<int32_t>(entries_arr + 0x18ULL, arr_len) && arr_len > 0) {
                             const int32_t lim = std::min<int32_t>(arr_len, 64);
                             ws.raw_dict_cnt = lim;
-                            std::vector<CopsDictEntry> entries(static_cast<size_t>(lim));
-                            if (cli.ReadRaw(entries_arr + 0x20ULL, entries.data(),
-                                            static_cast<uint32_t>(entries.size() * sizeof(CopsDictEntry)))) {
+                            CopsDictEntry entries[64]{};
+                            if (cli.ReadRaw(entries_arr + 0x20ULL, entries,
+                                            static_cast<uint32_t>(static_cast<size_t>(lim) * sizeof(CopsDictEntry)))) {
 
                                 // First pass: resolve local_char & local_team if needed
                                 if (ws.local_char == 0) {
-                                    for (const auto& de : entries) {
+                                    for (int32_t ei = 0; ei < lim; ++ei) {
+                                        const auto& de = entries[ei];
                                         if (de.hash_code < 0 || !byte_mem::Client::IsLikelyUserPtr(de.value)) continue;
                                         if (de.key == ws.local_pid) {
                                             uint64_t bc = 0;
@@ -3973,7 +3861,8 @@ static void ReaderThreadMain() {
                                 int32_t local_acc = -1;
                                 if (need_full_scan) {
                                     uint64_t local_pv = 0, local_model = 0;
-                                    for (const auto& de : entries) {
+                                    for (int32_t ei = 0; ei < lim; ++ei) {
+                                        const auto& de = entries[ei];
                                         if (de.hash_code < 0) continue;
                                         const uint64_t pv = byte_mem::Client::UntagUserPtr(de.value);
                                         if (!byte_mem::Client::IsLikelyUserPtr(pv)) continue;
@@ -4014,7 +3903,8 @@ static void ReaderThreadMain() {
                                 const bool pv_ptrs_packed  = (co.pv_model_mecanim == co.pv_base_char + 8ULL);
                                 const bool bc_ids_packed   = (co.char_player_id == 0xB8ULL && co.char_team_slot == 0xBCULL);
 
-                                for (const auto& de : entries) {
+                                for (int32_t ei = 0; ei < lim; ++ei) {
+                                    const auto& de = entries[ei];
                                     if (de.hash_code < 0) continue;
                                     const uint64_t pv = byte_mem::Client::UntagUserPtr(de.value);
                                     if (!byte_mem::Client::IsLikelyUserPtr(pv)) continue;
@@ -4459,9 +4349,12 @@ static void ReaderThreadMain() {
                 ws.aa_ctrl = aac;
                 uint64_t tgt = 0;
                 uint32_t nd_bits = 0, lt_bits = 0;
-                cli.Read<uint64_t>(aac + 0x10ULL, tgt);
-                cli.Read<uint32_t>(aac + 0x30ULL, nd_bits);
-                cli.Read<uint32_t>(aac + 0x34ULL, lt_bits);
+                uint8_t aac_blk[40]{};
+                if (cli.ReadRaw(aac + 0x10ULL, aac_blk, sizeof(aac_blk))) {
+                    std::memcpy(&tgt,     aac_blk + 0x00, 8);
+                    std::memcpy(&nd_bits, aac_blk + 0x20, 4);
+                    std::memcpy(&lt_bits, aac_blk + 0x24, 4);
+                }
                 tgt = byte_mem::Client::UntagUserPtr(tgt);
                 float norm_d = 1.0f, lost_t = 99.0f;
                 if (is_clean_float_bits(nd_bits)) std::memcpy(&norm_d, &nd_bits, 4);
@@ -4499,13 +4392,14 @@ static void ReaderThreadMain() {
             is_touching = g_eng.touch_active;
             is_right_touch = g_eng.right_touch_active;
         }
-        sa_state.Tick(cli, cfg, ws, is_right_touch, cal_ready);
-        ws.sa_active = sa_state.patched;
-        ws.sa_has_tgt = sa_state.has_tgt;
-        ws.sa_hits = sa_state.hits;
-        ws.sa_injs = sa_state.injs;
-        ws.sa_cmd_lo = sa_state.cmd_lo;
-        ws.sa_diag = sa_state.diag;
+        const bool want_sa_telem = dump_req || (cfg.menu_open && cfg.active_page == 2);
+        sa_state.Tick(cli, cfg, ws, is_right_touch, cal_ready, want_sa_telem);
+        ws.drv_has_cow = (sa_state.drv_has_cow == 1);
+        ws.sa_active   = sa_state.patched;
+        ws.sa_has_tgt  = sa_state.has_tgt;
+        ws.sa_hits     = sa_state.hits;
+        ws.sa_injs     = sa_state.injs;
+        ws.sa_diag     = sa_state.diag;
         if (cfg.aim_lock_enabled && !cfg.sa_enabled) {
             ws.aim_lock_locked = TickCopsSoftAimlock(cli, co, cfg, ws, look_cal, is_touching, is_right_touch, cal_ready);
         }
@@ -4546,7 +4440,6 @@ static void ReaderThreadMain() {
 
     // Automatic vanilla restoration on exit!
     sa_state.Restore(cli);
-    aa_state.Restore(cli);
 }
 
 // =========================================================================
@@ -5648,7 +5541,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.9", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.0", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
@@ -5711,7 +5604,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 if (DrawPillBtn(ld, "##p_alloff", "Panic: All OFF (Restore Vanilla)", lw, 44.0f * S, S,
                                 trackBg, ink, border, &g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.radar_enabled = false; cfg.esp_threat_warn = false;
-                    cfg.crosshair_fov = false; cfg.aa_native_enabled = false;
+                    cfg.crosshair_fov = false;
                     cfg.aim_lock_enabled = false; cfg.recoil_enabled = false; cfg.sa_enabled = false;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                     SetToast("All OFF + Vanilla Restored");
@@ -5727,41 +5620,43 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawToggleRow(ld, "##v_ffa",  "FFA / Show All",   cfg.esp_ffa_all,     lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
                 DrawToggleRow(ld, "##v_inv",  "Invert Team Flag", cfg.esp_invert_team, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
             } else if (cfg.active_page == 2) {
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Native 5-Getter COW Assist", true);
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "COW Silent Aim (Fire +0x00)", true);
                 ImGui::Dummy(ImVec2(1, 20.0f * S));
-                char aabuf[96];
-                std::snprintf(aabuf, sizeof(aabuf), "Status: %s", ws.aa_diag.c_str());
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.2f * S,
-                           ws.aa_native_active ? IM_COL32(58, 218, 128, 255) : muted, aabuf, true);
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.0f * S,
+                           ws.sa_active ? IM_COL32(58, 218, 128, 255) : muted, ws.sa_diag.c_str(), true);
                 ImGui::Dummy(ImVec2(1, 18.0f * S));
-                DrawToggleRow(ld, "##aa_nat",  "Enable Native COW AA", cfg.aa_native_enabled, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
-                DrawSliderRow(ld, "##aa_cn",   "Cone Radius",          cfg.aa_cone_radius,  3.0f, 22.0f, "%.1f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
-                DrawSliderRow(ld, "##aa_pl",   "Pull Multiplier",      cfg.aa_pull_mult,    0.5f,  8.0f, "%.2f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
-                DrawSliderRow(ld, "##aa_fr",   "Friction Strength",    cfg.aa_friction_str, 0.2f,  2.0f, "%.2f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
-                DrawSliderRow(ld, "##aa_mf",   "Max Friction (<=0.80)",cfg.aa_max_friction, 0.20f, 0.80f,"%.2f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
-                DrawSliderRow(ld, "##aa_lk",   "Lock Retention",       cfg.aa_lock_ret,     0.5f,  4.0f, "%.2fs",lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##sa_en",  "Enable Silent Aim",     cfg.sa_enabled,  lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##sa_vis", "Visible Only (LOS)",    cfg.sa_vis_only, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
-                const float pw3 = (lw - 10.0f * S) / 3.0f;
+                if (DrawPillBtn(ld, "##sa_gt", cfg.sa_gate_mode == 0 ? "Gate: Fire Button" : "Gate: Right Touch",
+                                lw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
+                    cfg.sa_gate_mode = (cfg.sa_gate_mode == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                if (DrawPillBtn(ld, "##sa_bn", cfg.sa_target_bone == 0 ? "Target Bone: Head" : "Target Bone: Chest",
+                                lw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
+                    cfg.sa_target_bone = (cfg.sa_target_bone == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                DrawSliderRow(ld, "##sa_fv", "SA FOV Radius", cfg.sa_fov_radius, 25.0f, 220.0f, "%.0fpx",  lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                DrawSliderRow(ld, "##sa_dg", "SA Max Angle",  cfg.sa_max_deg,     3.0f,  18.0f, "%.1fdeg", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                const float pw2 = (lw - 8.0f * S) * 0.5f;
                 const ImVec2 ap0 = ImGui::GetCursorScreenPos();
-                if (DrawPillBtn(ld, "##aa_p1", "Legit", pw3, 36.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
-                    cfg.aa_cone_radius = 6.0f; cfg.aa_pull_mult = 1.8f; cfg.aa_friction_str = 0.40f;
-                    cfg.aa_max_friction = 0.38f; cfg.aa_lock_ret = 1.00f;
+                if (DrawPillBtn(ld, "##sa_p1", "Tight Legit", pw2, 36.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
+                    cfg.sa_vis_only = true; cfg.sa_gate_mode = 0; cfg.sa_target_bone = 0;
+                    cfg.sa_fov_radius = 65.0f; cfg.sa_max_deg = 8.0f;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
-                    SetToast("AA Preset: Legit Crisp");
+                    SetToast("SA Preset: Tight Legit");
                 }
-                ImGui::SetCursorScreenPos(ImVec2(ap0.x + pw3 + 5.0f * S, ap0.y));
-                if (DrawPillBtn(ld, "##aa_p2", "Snappy", pw3, 36.0f * S, S, WithAlphaU32(accent, op), IM_COL32(255,255,255,255), 0, &g_eng.scroll_l)) {
-                    cfg.aa_cone_radius = 9.5f; cfg.aa_pull_mult = 3.8f; cfg.aa_friction_str = 0.55f;
-                    cfg.aa_max_friction = 0.48f; cfg.aa_lock_ret = 1.80f;
+                ImGui::SetCursorScreenPos(ImVec2(ap0.x + pw2 + 8.0f * S, ap0.y));
+                if (DrawPillBtn(ld, "##sa_p2", "Snappy Wide", pw2, 36.0f * S, S, WithAlphaU32(accent, op), IM_COL32(255,255,255,255), 0, &g_eng.scroll_l)) {
+                    cfg.sa_vis_only = true; cfg.sa_gate_mode = 0; cfg.sa_target_bone = 0;
+                    cfg.sa_fov_radius = 120.0f; cfg.sa_max_deg = 14.0f;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
-                    SetToast("AA Preset: Snappy Pull");
-                }
-                ImGui::SetCursorScreenPos(ImVec2(ap0.x + (pw3 + 5.0f * S) * 2.0f, ap0.y));
-                if (DrawPillBtn(ld, "##aa_p3", "Magnet", pw3, 36.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
-                    cfg.aa_cone_radius = 16.0f; cfg.aa_pull_mult = 6.5f; cfg.aa_friction_str = 0.70f;
-                    cfg.aa_max_friction = 0.58f; cfg.aa_lock_ret = 2.80f;
-                    g_eng.cfg_dirty.store(true, std::memory_order_release);
-                    SetToast("AA Preset: High Magnet");
+                    SetToast("SA Preset: Snappy Wide");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(ap0.x, ap0.y + 42.0f * S));
             } else if (cfg.active_page == 3) {
@@ -5902,36 +5797,6 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawSliderRow(rd, "##v_st", "Skeleton Width",   cfg.skel_thick, 1.0f, 3.5f, "%.1fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 DrawSliderRow(rd, "##v_fv", "FOV Circle Size",  cfg.fov_radius, 40.0f, 320.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
             } else if (cfg.active_page == 2) {
-                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "COW Silent Aim (UserCmd)", true);
-                ImGui::Dummy(ImVec2(1, 20.0f * S));
-                DrawUiText(rd, ImGui::GetCursorScreenPos(), 11.8f * S,
-                           ws.sa_active ? IM_COL32(58, 218, 128, 255) : muted, ws.sa_diag.c_str(), true);
-                ImGui::Dummy(ImVec2(1, 18.0f * S));
-                DrawToggleRow(rd, "##sa_en",  "Enable Silent Aim",      cfg.sa_enabled,  rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
-                DrawToggleRow(rd, "##sa_vis", "SA Visible Only (LOS)",  cfg.sa_vis_only, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
-                ImGui::Dummy(ImVec2(1, 6.0f * S));
-                if (DrawPillBtn(rd, "##sa_gt", cfg.sa_gate_mode == 0 ? "Gate: Fire Button" : "Gate: Right Touch",
-                                rw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
-                    cfg.sa_gate_mode = (cfg.sa_gate_mode == 0) ? 1 : 0;
-                    g_eng.cfg_dirty.store(true, std::memory_order_release);
-                }
-                ImGui::Dummy(ImVec2(1, 6.0f * S));
-                char sa_btn_label[40];
-                std::snprintf(sa_btn_label, sizeof(sa_btn_label), "Fire Byte Offset: +0x%02X", cfg.sa_btn_off);
-                if (DrawPillBtn(rd, "##sa_bo", sa_btn_label, rw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
-                    cfg.sa_btn_off = (cfg.sa_btn_off + 1) % 10;
-                    g_eng.cfg_dirty.store(true, std::memory_order_release);
-                }
-                ImGui::Dummy(ImVec2(1, 6.0f * S));
-                if (DrawPillBtn(rd, "##sa_bn", cfg.sa_target_bone == 0 ? "SA Bone: Head" : "SA Bone: Chest",
-                                rw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
-                    cfg.sa_target_bone = (cfg.sa_target_bone == 0) ? 1 : 0;
-                    g_eng.cfg_dirty.store(true, std::memory_order_release);
-                }
-                ImGui::Dummy(ImVec2(1, 6.0f * S));
-                DrawSliderRow(rd, "##sa_fv", "SA FOV Radius", cfg.sa_fov_radius, 25.0f, 220.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
-                DrawSliderRow(rd, "##sa_dg", "SA Max Angle",  cfg.sa_max_deg,     3.0f,  18.0f, "%.1fdeg", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
-                ImGui::Dummy(ImVec2(1, 10.0f * S));
                 DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Safe Aimlock (Auto-Cal)", true);
                 ImGui::Dummy(ImVec2(1, 20.0f * S));
                 char calbuf[96];
@@ -5961,22 +5826,19 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawToggleRow(rd, "##rc_en", "Enable Pitch Recoil", cfg.recoil_enabled, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
                 DrawSliderRow(rd, "##rc_rd", "Recoil Reduction",    cfg.recoil_reduce, 0.0f, 1.0f, "%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
-                if (DrawPillBtn(rd, "##cb_on", "One-Tap: Safe Lock + Recoil", rw, 40.0f * S, S,
+                if (DrawPillBtn(rd, "##cb_on", "One-Tap: Silent Aim + Recoil", rw, 40.0f * S, S,
                                 WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
-                    cfg.aa_native_enabled = true;
-                    cfg.aa_cone_radius = 9.5f; cfg.aa_pull_mult = 3.8f; cfg.aa_friction_str = 0.55f;
-                    cfg.aa_max_friction = 0.48f; cfg.aa_lock_ret = 0.70f;
-                    cfg.aim_lock_enabled = true; cfg.aim_vis_only = true; cfg.aim_touch_only = true;
-                    cfg.aim_right_only = true; cfg.aim_smooth = 0.42f;
-                    cfg.fov_radius = 85.0f;
+                    cfg.sa_enabled = true; cfg.sa_vis_only = true; cfg.sa_gate_mode = 0;
+                    cfg.sa_target_bone = 0; cfg.sa_fov_radius = 85.0f; cfg.sa_max_deg = 10.0f;
+                    cfg.aim_lock_enabled = false;
                     cfg.recoil_enabled = true; cfg.recoil_reduce = 0.60f;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
-                    SetToast("Native AA + Vis-Lock + Recoil ON");
+                    SetToast("Silent Aim + Recoil ON");
                 }
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
                 if (DrawPillBtn(rd, "##cb_off", "Restore All Combat (OFF)", rw, 40.0f * S, S,
                                 IM_COL32(214, 54, 70, 255), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
-                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false; cfg.recoil_enabled = false; cfg.sa_enabled = false;
+                    cfg.aim_lock_enabled = false; cfg.recoil_enabled = false; cfg.sa_enabled = false;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                     SetToast("Restoring Vanilla C-OPS Combat...");
                 }
