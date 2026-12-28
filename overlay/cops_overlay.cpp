@@ -2894,6 +2894,8 @@ static void ReaderThreadMain() {
     LookAngleCalibrator look_cal{};
     TeamAutoDetector team_det{};
     CopsRuntimeIl2CppChain rt_chain{};
+    int32_t cached_local_team = -1;
+    uint64_t cached_team_master = 0;
 
     while (g_eng.running.load(std::memory_order_relaxed)) {
         const auto loop_start = std::chrono::steady_clock::now();
@@ -2966,6 +2968,8 @@ static void ReaderThreadMain() {
                 look_cal.Reset();
                 team_det.Reset();
                 rt_chain.initialized = false;
+                cached_local_team = -1;
+                cached_team_master = 0;
                 cached_pid = np;
                 cached_pkg = found_pkg;
                 cached_il2cpp = 0;
@@ -3312,10 +3316,12 @@ static void ReaderThreadMain() {
                                     local_samp.model = byte_mem::Client::IsLikelyUserPtr(local_model) ? local_model : 0;
                                     local_samp.pos = ws.has_local_pos ? ws.local_pos : ws.cam_pos;
                                     local_samp.has_pos = ws.has_local_pos || ws.has_cam_pos;
-                                    local_samp.team_wrap = rt_chain.FollowTeamGetter(cli, local_pinfo);
-                                    local_samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, local_samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
-                                    float lhp = 100.0f; bool lalive = true;
-                                    ReadCopsCharStateHpAlive(cli, rt_chain, ws.local_char, eff_local_pid, lhp, lalive, &local_samp.cstate);
+                                    if (dump_req) {
+                                        local_samp.team_wrap = rt_chain.FollowTeamGetter(cli, local_pinfo);
+                                        local_samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, local_samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
+                                        float lhp = 100.0f; bool lalive = true;
+                                        ReadCopsCharStateHpAlive(cli, rt_chain, ws.local_char, eff_local_pid, lhp, lalive, &local_samp.cstate);
+                                    }
                                 }
 
                                 for (const auto& de : entries) {
@@ -3350,10 +3356,12 @@ static void ReaderThreadMain() {
                                     if (eff_local_pid > 0 && pid == eff_local_pid) continue;
 
                                     float char_hp = 100.0f;
-                                    bool char_alive = true;
                                     uint64_t cstate = 0;
-                                    ReadCopsCharStateHpAlive(cli, rt_chain, bc, pid, char_hp, char_alive, &cstate);
-                                    (void)char_alive;
+                                    if (dump_req) {
+                                        bool char_alive = true;
+                                        ReadCopsCharStateHpAlive(cli, rt_chain, bc, pid, char_hp, char_alive, &cstate);
+                                        (void)char_alive;
+                                    }
 
                                     ActiveCharRaw acr{};
                                     acr.pv = pv; acr.bc = bc; acr.model = model;
@@ -3368,20 +3376,42 @@ static void ReaderThreadMain() {
                                         acr.samp.has_pos = true;
                                         if (local_samp.has_pos) acr.samp.dist_to_local = Vec3Dist(local_samp.pos, acr.samp.pos);
                                     }
-                                    acr.samp.team_wrap = rt_chain.FollowTeamGetter(cli, acr.pinfo);
-                                    acr.samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, acr.samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
+                                    if (dump_req) {
+                                        acr.samp.team_wrap = rt_chain.FollowTeamGetter(cli, acr.pinfo);
+                                        acr.samp.tw_target = rt_chain.ResolveTeamDelegateTarget(cli, acr.samp.team_wrap, cached_il2cpp, cached_il2cpp_end);
+                                    }
 
                                     det_others.push_back(acr.samp);
                                     raw_chars.push_back(acr);
                                 }
 
-                                // Strict Invariant TeamAutoDetector v2 (ONLY Sub0/Sub1/Sub2/CharState — NEVER dynamic BaseChar!)
-                                team_det.Update(cli, rt_chain, ws.master_inst, ws.local_char, local_samp, det_others);
-                                ws.team_det_locked    = team_det.IsLocked();
-                                ws.team_det_src       = team_det.locked_src;
-                                ws.team_det_off       = team_det.locked_off;
-                                ws.team_det_kind      = team_det.locked_kind;
-                                ws.team_det_local_val = team_det.locked_local_val;
+                                // Tier-0 Deterministic Team ID: verified BaseCharacter + co.char_team_slot (+0xBC, e.g. 0x4610 vs 0x4611)
+                                if (ws.master_inst != 0 && ws.master_inst != cached_team_master) {
+                                    cached_team_master = ws.master_inst;
+                                    cached_local_team = -1;
+                                }
+                                const bool is_true_local = ws.local_from_lvm &&
+                                    (ws.enemy_char_cls == 0 || ws.local_char_cls != ws.enemy_char_cls);
+                                if (ws.local_team > 0 && (is_true_local || cached_local_team <= 0)) {
+                                    cached_local_team = ws.local_team;
+                                }
+
+                                bool use_direct_slot_team = (cached_local_team > 0);
+                                if (use_direct_slot_team) {
+                                    ws.team_det_locked    = true;
+                                    ws.team_det_src       = 9;
+                                    ws.team_det_off       = static_cast<int>(co.char_team_slot);
+                                    ws.team_det_kind      = 0;
+                                    ws.team_det_local_val = static_cast<int64_t>(cached_local_team);
+                                } else {
+                                    // Fallback only if +0xBC is zero/unpopulated
+                                    team_det.Update(cli, rt_chain, ws.master_inst, ws.local_char, local_samp, det_others);
+                                    ws.team_det_locked    = team_det.IsLocked();
+                                    ws.team_det_src       = team_det.locked_src;
+                                    ws.team_det_off       = team_det.locked_off;
+                                    ws.team_det_kind      = team_det.locked_kind;
+                                    ws.team_det_local_val = team_det.locked_local_val;
+                                }
 
                                 if (dump_req) {
                                     ws.diag_rt_code = rt_chain.diag_str;
@@ -3417,7 +3447,12 @@ static void ReaderThreadMain() {
 
                                     int64_t det_team = -1;
                                     bool same_team = false;
-                                    if (team_det.ReadEntityTeam(cli, rt_chain, rc.samp, det_team, same_team)) {
+                                    if (use_direct_slot_team && rc.team_slot > 0) {
+                                        det_team = static_cast<int64_t>(rc.team_slot);
+                                        same_team = (rc.team_slot == cached_local_team);
+                                        if (cfg.esp_invert_team) same_team = !same_team;
+                                        if (same_team && !cfg.esp_ffa_all) { ++ws.drop_team; continue; }
+                                    } else if (!use_direct_slot_team && team_det.ReadEntityTeam(cli, rt_chain, rc.samp, det_team, same_team)) {
                                         if (cfg.esp_invert_team) same_team = !same_team;
                                         if (same_team && !cfg.esp_ffa_all) { ++ws.drop_team; continue; }
                                     }
@@ -4741,7 +4776,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.1", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.2", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
