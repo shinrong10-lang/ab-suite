@@ -1285,35 +1285,59 @@ static bool IsPlausibleMatrix4x4(const float m[16]) {
     return (r3 > 0.05f || c3 > 0.05f);
 }
 
+static uint64_t ResolveTypeInfoGotAware(const byte_mem::Client& cli, uint64_t il2cpp_base,
+                                        uint64_t slot_rva, uint64_t sf_off, uint64_t& out_sf) {
+    out_sf = 0;
+    uint64_t p1 = 0;
+    if (!cli.Read<uint64_t>(il2cpp_base + slot_rva, p1) || !IsValidPtr(p1)) return 0;
+    p1 = byte_mem::Client::UntagUserPtr(p1);
+    auto check = [&](uint64_t cls, uint64_t& sf) -> bool {
+        if (!IsValidPtr(cls)) return false;
+        uint64_t np = 0, s = 0;
+        if (!cli.Read<uint64_t>(cls + 0x10ULL, np) || !IsValidPtr(np)) return false;
+        char nb[8]{};
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(np), nb, sizeof(nb))) return false;
+        if (nb[0] < 0x21 || nb[0] > 0x7E || nb[1] < 0x20 || nb[1] > 0x7E) return false;
+        if (cli.Read<uint64_t>(cls + sf_off, s) && IsValidPtr(s)) sf = byte_mem::Client::UntagUserPtr(s);
+        return true;
+    };
+    uint64_t p2 = 0;
+    if (cli.Read<uint64_t>(p1, p2) && IsValidPtr(p2)) {
+        p2 = byte_mem::Client::UntagUserPtr(p2);
+        uint64_t sf = 0;
+        if (check(p2, sf)) { out_sf = sf; return p2; }
+    }
+    uint64_t sf = 0;
+    if (check(p1, sf)) { out_sf = sf; return p1; }
+    return 0;
+}
+
 static void VerifyLivePointers(const byte_mem::Client& cli,
                                uint64_t il2cpp_base,
                                uint64_t unity_base,
                                DiscoveredCopsOffsets& out,
                                DualLog& log) {
-    // 1. CameraManager static_fields Matrix4x4 (+0x00 / +0x40 / +0x80)
-    uint64_t cam_klass = 0;
-    if (cli.Read<uint64_t>(il2cpp_base + out.rva_camera_manager_ti.val, cam_klass) && IsValidPtr(cam_klass)) {
-        cam_klass = byte_mem::Client::UntagUserPtr(cam_klass);
-        uint64_t sf = 0;
-        if (cli.Read<uint64_t>(cam_klass + out.il2cpp_static_fields_off.val, sf) && IsValidPtr(sf)) {
-            sf = byte_mem::Client::UntagUserPtr(sf);
-            float m80[16] = {};
-            if (cli.ReadRaw(sf + out.cam_mgr_static_mat80_off.val, m80, sizeof(m80)) && IsPlausibleMatrix4x4(m80)) {
-                out.live_cam_matrix_verified = true;
-                out.cam_mgr_static_mat80_off.verified = true;
-                log.Printf("[LIVE] CameraManager static Mat80 ACTIVE (m00=%.3f m11=%.3f m32=%.3f m33=%.3f)\n",
-                           m80[0], m80[5], m80[14], m80[15]);
-            }
+    // 1. CameraManager static_fields Matrix4x4 (+0x00 / +0x40 / +0x80) — GOT double-deref aware!
+    uint64_t sf = 0;
+    const uint64_t cam_klass = ResolveTypeInfoGotAware(
+        cli, il2cpp_base, out.rva_camera_manager_ti.val, out.il2cpp_static_fields_off.val, sf);
+    if (cam_klass != 0 && sf != 0) {
+        float m80[16] = {};
+        if (cli.ReadRaw(sf + out.cam_mgr_static_mat80_off.val, m80, sizeof(m80)) && IsPlausibleMatrix4x4(m80)) {
+            out.live_cam_matrix_verified = true;
+            out.cam_mgr_static_mat80_off.verified = true;
+            log.Printf("[LIVE] CameraManager static Mat80 ACTIVE (m00=%.3f m11=%.3f m32=%.3f m33=%.3f)\n",
+                       m80[0], m80[5], m80[14], m80[15]);
         }
     }
 
     // 2. MasterSingleton -> static_fields + 0x10 -> instance -> CameraManager (+0x38) & CharacterDictMgr (+0x48)
-    uint64_t ms_klass = 0;
-    if (cli.Read<uint64_t>(il2cpp_base + out.rva_master_singleton_ti.val, ms_klass) && IsValidPtr(ms_klass)) {
-        ms_klass = byte_mem::Client::UntagUserPtr(ms_klass);
-        uint64_t ms_sf = 0, ms_inst = 0;
-        if (cli.Read<uint64_t>(ms_klass + out.il2cpp_static_fields_off.val, ms_sf) && IsValidPtr(ms_sf) &&
-            cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(ms_sf) + out.master_static_inst_off.val, ms_inst) && IsValidPtr(ms_inst)) {
+    uint64_t ms_sf = 0;
+    const uint64_t ms_klass = ResolveTypeInfoGotAware(
+        cli, il2cpp_base, out.rva_master_singleton_ti.val, out.il2cpp_static_fields_off.val, ms_sf);
+    if (ms_klass != 0 && ms_sf != 0) {
+        uint64_t ms_inst = 0;
+        if (cli.Read<uint64_t>(ms_sf + out.master_static_inst_off.val, ms_inst) && IsValidPtr(ms_inst)) {
             ms_inst = byte_mem::Client::UntagUserPtr(ms_inst);
             out.live_master_verified = true;
             out.rva_master_singleton_ti.verified = true;
