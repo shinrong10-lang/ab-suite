@@ -1,4 +1,4 @@
-name: Build BYTE Unified Single-SH Suite (AB v3.17 + CODM Stage 3.8 / Layer-4 Stealth + GKI 6.1 Kernel v4.2)
+name: Build BYTE Unified Single-SH Suite (AB v3.47 + CODM Stage 3.8 + C-OPS v1.0 / Layer-4 Stealth + GKI 6.1 Kernel v4.2)
 
 on:
   workflow_dispatch:
@@ -19,6 +19,10 @@ on:
         description: "Disable CODM COW .text Aim Assist patch (0=enabled, 1=read-only zero .text writes)"
         required: true
         default: "0"
+      cops_no_text_patch:
+        description: "Disable Critical Ops COW .text Aim Assist patch (0=enabled, 1=read-only zero .text writes)"
+        required: true
+        default: "0"
 
 jobs:
   build_ko:
@@ -34,8 +38,6 @@ jobs:
           make BYTE_HIDE_MODULE=${{ github.event.inputs.hide_module || '1' }} \
                BYTE_SILENT_LOG=${{ github.event.inputs.silent_log || '1' }}
           ls -lh byte_mem.ko
-          # Layer 3 + 4: strip DWARF debug info from the .ko. .modinfo and .symtab
-          # stay intact so MODPOST and insmod still read the module metadata.
           LLVM_STRIP=$(command -v llvm-strip 2>/dev/null || ls -1 /usr/bin/llvm-strip* 2>/dev/null | head -n 1)
           if [ -n "$LLVM_STRIP" ] && [ -x "$LLVM_STRIP" ]; then
             "$LLVM_STRIP" --strip-debug byte_mem.ko
@@ -54,7 +56,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build AB & CODM Auto-Offset Updaters (ARM64 NDK hardened, Layer-4 client)
+      - name: Build AB, CODM & Critical Ops Auto-Offset Updaters (ARM64 NDK hardened, Layer-4 client)
         run: |
           set -e
           mkdir -p out_updaters
@@ -68,6 +70,12 @@ jobs:
             -Iinclude -Iclient client/ab_auto_update.cpp -o out_updaters/ab_auto_update
           "$CXX" $COMMON_FLAGS \
             -Iinclude -Iclient -Ioverlay client/codm_auto_update.cpp -o out_updaters/codm_auto_update
+          if [ -f client/cops_auto_update.cpp ]; then
+            "$CXX" $COMMON_FLAGS \
+              -Iinclude -Iclient client/cops_auto_update.cpp -o out_updaters/cops_auto_update
+            "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id out_updaters/cops_auto_update
+            chmod 755 out_updaters/cops_auto_update
+          fi
           "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id \
             out_updaters/ab_auto_update out_updaters/codm_auto_update
           chmod 755 out_updaters/ab_auto_update out_updaters/codm_auto_update
@@ -84,7 +92,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Fetch Dear ImGui v1.91.5
         run: git clone --depth 1 --branch v1.91.5 https://github.com/ocornut/imgui.git third_party/imgui
-      - name: Build AB Overlay (.sys_compat.so), CODM Overlay (.sys_compositor.so), DEX (.sys_compositor.dex), Skills (.sys_skills.ini)
+      - name: Build AB (.sys_compat.so), CODM (.sys_compositor.so), C-OPS (.sys_surface.so), DEX (.sys_compositor.dex)
         run: |
           set -e
           mkdir -p out_overlays build_java
@@ -94,7 +102,7 @@ jobs:
 
           SO_FLAGS="-std=c++17 -O2 -Wall -Wextra -Werror -fvisibility=hidden -ffunction-sections -fdata-sections -Wl,--gc-sections -shared -fPIC -static-libstdc++ -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 -DIMGUI_IMPL_OPENGL_ES3"
 
-          # 1. Arena Breakout Global Overlay v3.17 (Layer-4 Stealth, 100% Read-Only)
+          # 1. Arena Breakout Global Overlay (Layer-4 Stealth, 100% Read-Only)
           "$CXX" $SO_FLAGS \
             -Iinclude -Iclient -Ioverlay -Ithird_party/imgui -Ithird_party/imgui/backends \
             overlay/ab_overlay.cpp \
@@ -129,7 +137,27 @@ jobs:
             [ -f overlay/byte_skills.ini ] && cp overlay/byte_skills.ini out_overlays/.sys_skills.ini
           fi
 
-          # 3. Shared SurfaceControl DEX Host — DisplayCompositorHost
+          # 3. Critical Ops Overlay v1.0 (Layer-4 Stealth, Unity 6000 ARM64, optional BYTE_NO_TEXT_PATCH)
+          if [ -f overlay/cops_overlay.cpp ]; then
+            COPS_EXTRA=""
+            if [ "${{ github.event.inputs.cops_no_text_patch || '0' }}" = "1" ]; then
+              COPS_EXTRA="-DBYTE_NO_TEXT_PATCH"
+              echo "[*] Building Critical Ops overlay with BYTE_NO_TEXT_PATCH (zero .text writes)"
+            fi
+            "$CXX" $SO_FLAGS $COPS_EXTRA \
+              -Iinclude -Iclient -Ioverlay -Ithird_party/imgui -Ithird_party/imgui/backends \
+              overlay/cops_overlay.cpp \
+              overlay/StudioFonts.cpp \
+              third_party/imgui/imgui.cpp \
+              third_party/imgui/imgui_draw.cpp \
+              third_party/imgui/imgui_tables.cpp \
+              third_party/imgui/imgui_widgets.cpp \
+              third_party/imgui/backends/imgui_impl_opengl3.cpp \
+              -lEGL -lGLESv3 -landroid -llog -o out_overlays/.sys_surface.so
+            "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id out_overlays/.sys_surface.so
+          fi
+
+          # 4. Shared SurfaceControl DEX Host — DisplayCompositorHost
           ANDROID_JAR=$(ls -1 "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -n 1)
           D8_BIN=$(ls -1 "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -n 1)
           javac -source 11 -target 11 -cp "$ANDROID_JAR" -d build_java overlay/DisplayCompositorHost.java
@@ -140,10 +168,6 @@ jobs:
         with:
           name: part_overlays
           path: out_overlays/
-          # Layer-2/4 stealth uses dot-prefixed payload names
-          # (.sys_compat.so, .sys_compositor.so, .sys_compositor.dex,
-          # .sys_skills.ini). upload-artifact@v4 skips hidden files unless
-          # include-hidden-files is explicitly set.
           include-hidden-files: true
 
   pack_single_sh:
@@ -168,8 +192,8 @@ jobs:
           set -euo pipefail
           ls -lah stage_bundle/
 
-          # 1. Verify all expected payload artifacts arrived (catches missing hidden files)
-          for req in byte_mem.ko .sys_compat.so .sys_compositor.so .sys_compositor.dex ab_auto_update codm_auto_update; do
+          # 1. Verify all expected payload artifacts arrived
+          for req in byte_mem.ko .sys_compat.so .sys_compositor.so .sys_surface.so .sys_compositor.dex ab_auto_update codm_auto_update cops_auto_update; do
             if [ ! -s "stage_bundle/$req" ]; then
               echo "[FAIL] Missing or empty required artifact: stage_bundle/$req" >&2
               exit 1
@@ -191,13 +215,14 @@ jobs:
           }
 
           # 2. Scan overlay .so binaries (must have 0 brand, game, engine, or path leaks)
-          for so in stage_bundle/.sys_compat.so stage_bundle/.sys_compositor.so; do
+          for so in stage_bundle/.sys_compat.so stage_bundle/.sys_compositor.so stage_bundle/.sys_surface.so; do
             scan_file "$so" \
               "byte_kmem" "ByteOverlayHost" "BYTE Engineering" "BYTE CODM" "BYTE UE4" \
-              "Streamproof" "ab_offsets.ini" "codm_offsets.ini" "byte_probe.txt" "byte_skills.ini" \
+              "Streamproof" "ab_offsets.ini" "codm_offsets.ini" "cops_offsets.ini" "byte_probe.txt" "byte_skills.ini" \
               "com.proximabeta.mf.uamo" "libUE4.so" \
               "com.garena.game.codm" "com.activision.callofduty.shooter" "libunity.so" \
-              "/dev/diag_ipc0" "/dev/input" ".dc_a_off.dat" ".dc_c_off.dat"
+              "com.criticalforceentertainment.criticalops" "libil2cpp.so" "Critical Ops" \
+              "/dev/diag_ipc0" "/dev/input" ".dc_a_off.dat" ".dc_c_off.dat" ".dc_co_off.dat"
           done
 
           # 3. Scan Java DEX host
@@ -216,8 +241,8 @@ jobs:
             echo "[FAIL] Layer-4 Stealth Gate detected plaintext leak(s) above." >&2
             exit 1
           fi
-          echo "[OK] Layer-4 Stealth Gate PASSED (0 forbidden plaintext leaks)."
-      - name: Pack ONE Self-Extracting Interactive byte_suite.sh (v1.8.0 — Layer 1 + 2 + 3 + 4)
+          echo "[OK] Layer-4 Stealth Gate PASSED (0 forbidden plaintext leaks across AB + CODM + C-OPS)."
+      - name: Pack ONE Self-Extracting Interactive byte_suite.sh (v2.0.0 — AB + CODM + C-OPS)
         run: |
           set -e
           mkdir -p out_single_sh
@@ -225,5 +250,5 @@ jobs:
           ls -lah out_single_sh/byte_suite.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: byte_suite_single_sh-v1_8_0
+          name: byte_suite_single_sh-v2_0_0
           path: out_single_sh/byte_suite.sh

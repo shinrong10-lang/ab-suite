@@ -161,6 +161,16 @@ struct RuntimeOffsets {
     uint64_t sgchar_corpse_comp    = (ab::kSGCharCorpseComp != 0ULL) ? ab::kSGCharCorpseComp : 0x25F8ULL;
     uint64_t sgchar_is_dead        = ab::kSGCharIsDead;
     uint8_t  sgchar_is_dead_mask   = ab::kSGCharIsDeadMask;
+    uint64_t pc_thermal_view_comp  = ab::kPCThermalViewComp;
+    uint64_t thermal_comp_mpc      = ab::kThermalCompMpcAsset;
+    uint64_t thermal_fn_enabled    = ab::kThermalCompFnEnabled;
+    uint64_t thermal_fn_mode       = ab::kThermalCompFnMode;
+    uint64_t thermal_fn_newtype    = ab::kThermalCompFnNewType;
+    uint64_t world_mpc_instances   = ab::kWorldMpcInstances;
+    uint64_t mpc_inst_collection   = ab::kMpcInstCollection;
+    uint64_t mpc_inst_world        = ab::kMpcInstWorld;
+    uint64_t mpc_inst_resource     = ab::kMpcInstResource;
+    uint64_t mpc_asset_scalars     = ab::kMpcAssetScalarParams;
     bool     loaded_ini            = false;
 };
 
@@ -177,6 +187,16 @@ struct Ue4DynamicLayout {
     uint32_t ref_ff_name         = 0x28U;
     uint32_t ref_fp_offset       = 0x4CU;
     uint32_t ref_fp_bool_mask    = 0x7AU;
+    uint64_t pc_thermal_comp     = ab::kPCThermalViewComp;
+    uint64_t thermal_mpc_asset   = ab::kThermalCompMpcAsset;
+    uint64_t thermal_fn_enabled  = ab::kThermalCompFnEnabled;
+    uint64_t thermal_fn_mode     = ab::kThermalCompFnMode;
+    uint64_t thermal_fn_newtype  = ab::kThermalCompFnNewType;
+    uint64_t world_mpc_instances = ab::kWorldMpcInstances;
+    uint64_t mpc_inst_collection = ab::kMpcInstCollection;
+    uint64_t mpc_inst_world      = ab::kMpcInstWorld;
+    uint64_t mpc_inst_resource   = ab::kMpcInstResource;
+    uint64_t mpc_asset_scalars   = ab::kMpcAssetScalarParams;
 };
 static Ue4DynamicLayout g_rt_layout{};
 
@@ -192,7 +212,17 @@ static void SyncDynamicLayout(const RuntimeOffsets& ro) {
     g_rt_layout.ref_ff_next      = (ro.ref_ff_next_off <= 0x50U) ? ro.ref_ff_next_off : 0x20U;
     g_rt_layout.ref_ff_name      = (ro.ref_ff_name_off <= 0x50U) ? ro.ref_ff_name_off : 0x28U;
     g_rt_layout.ref_fp_offset    = (ro.ref_fp_offset_off <= 0x70U) ? ro.ref_fp_offset_off : 0x4CU;
-    g_rt_layout.ref_fp_bool_mask = (ro.ref_fp_bool_mask_off <= 0x86U) ? ro.ref_fp_bool_mask_off : 0x7AU;
+    g_rt_layout.ref_fp_bool_mask    = (ro.ref_fp_bool_mask_off <= 0x86U) ? ro.ref_fp_bool_mask_off : 0x7AU;
+    g_rt_layout.pc_thermal_comp     = (ro.pc_thermal_view_comp >= 0x100ULL && ro.pc_thermal_view_comp <= 0x2000ULL) ? ro.pc_thermal_view_comp : ab::kPCThermalViewComp;
+    g_rt_layout.thermal_mpc_asset   = (ro.thermal_comp_mpc >= 0x40ULL && ro.thermal_comp_mpc <= 0x800ULL) ? ro.thermal_comp_mpc : ab::kThermalCompMpcAsset;
+    g_rt_layout.thermal_fn_enabled  = (ro.thermal_fn_enabled >= 0x40ULL && ro.thermal_fn_enabled <= 0x800ULL) ? ro.thermal_fn_enabled : ab::kThermalCompFnEnabled;
+    g_rt_layout.thermal_fn_mode     = (ro.thermal_fn_mode >= 0x40ULL && ro.thermal_fn_mode <= 0x800ULL) ? ro.thermal_fn_mode : ab::kThermalCompFnMode;
+    g_rt_layout.thermal_fn_newtype  = (ro.thermal_fn_newtype >= 0x40ULL && ro.thermal_fn_newtype <= 0x800ULL) ? ro.thermal_fn_newtype : ab::kThermalCompFnNewType;
+    g_rt_layout.world_mpc_instances = (ro.world_mpc_instances >= 0x80ULL && ro.world_mpc_instances <= 0x1000ULL) ? ro.world_mpc_instances : ab::kWorldMpcInstances;
+    g_rt_layout.mpc_inst_collection = (ro.mpc_inst_collection >= 0x20ULL && ro.mpc_inst_collection <= 0x100ULL) ? ro.mpc_inst_collection : ab::kMpcInstCollection;
+    g_rt_layout.mpc_inst_world      = (ro.mpc_inst_world >= 0x20ULL && ro.mpc_inst_world <= 0x100ULL) ? ro.mpc_inst_world : ab::kMpcInstWorld;
+    g_rt_layout.mpc_inst_resource   = (ro.mpc_inst_resource >= 0x80ULL && ro.mpc_inst_resource <= 0x400ULL) ? ro.mpc_inst_resource : ab::kMpcInstResource;
+    g_rt_layout.mpc_asset_scalars   = (ro.mpc_asset_scalars >= 0x20ULL && ro.mpc_asset_scalars <= 0x200ULL) ? ro.mpc_asset_scalars : ab::kMpcAssetScalarParams;
 }
 
 static RuntimeOffsets LoadRuntimeOffsets() {
@@ -280,6 +310,16 @@ static RuntimeOffsets LoadRuntimeOffsets() {
         else if (k == "kSGCharCorpseComp" && uv) { o.sgchar_corpse_comp = uv; }
         else if (k == "kSGCharIsDead" && uv) { o.sgchar_is_dead = uv; }
         else if (k == "kSGCharIsDeadMask" && uv) { o.sgchar_is_dead_mask = static_cast<uint8_t>(uv); }
+        else if (k == "kPCThermalViewComp" && uv) { o.pc_thermal_view_comp = uv; }
+        else if (k == "kThermalCompMpcAsset" && uv) { o.thermal_comp_mpc = uv; }
+        else if (k == "kThermalCompFnEnabled" && uv) { o.thermal_fn_enabled = uv; }
+        else if (k == "kThermalCompFnMode" && uv) { o.thermal_fn_mode = uv; }
+        else if (k == "kThermalCompFnNewType" && uv) { o.thermal_fn_newtype = uv; }
+        else if (k == "kWorldMpcInstances" && uv) { o.world_mpc_instances = uv; }
+        else if (k == "kMpcInstCollection" && uv) { o.mpc_inst_collection = uv; }
+        else if (k == "kMpcInstWorld" && uv) { o.mpc_inst_world = uv; }
+        else if (k == "kMpcInstResource" && uv) { o.mpc_inst_resource = uv; }
+        else if (k == "kMpcAssetScalarParams" && uv) { o.mpc_asset_scalars = uv; }
     }
     if (o.char_mesh < 0x300ULL) o.char_mesh = ab::kCharacterMesh;
     if (o.cam_pov_primary > 0x2400ULL) o.cam_pov_primary = ab::kCamMgrPovPrimary;
@@ -4461,7 +4501,7 @@ static uint64_t FindSGPCThermalViewComp(const byte_mem::Client& cli, CachedFName
     if (!IsValidPtr(pc)) return 0ULL;
     pc = byte_mem::Client::UntagUserPtr(pc);
     uint64_t cand = 0;
-    if (cli.Read<uint64_t>(pc + 0x0AB8ULL, cand) && IsValidPtr(cand)) {
+    if (cli.Read<uint64_t>(pc + g_rt_layout.pc_thermal_comp, cand) && IsValidPtr(cand)) {
         cand = byte_mem::Client::UntagUserPtr(cand);
         uint64_t ccls = 0; uint32_t cf = 0;
         if (cli.Read<uint64_t>(cand + g_rt_layout.uobj_cls, ccls) && IsValidPtr(ccls)) {
@@ -4472,10 +4512,10 @@ static uint64_t FindSGPCThermalViewComp(const byte_mem::Client& cli, CachedFName
             // FNamePool-independent structural check (survives ACE .bss FNamePool scrubs!)
             uint64_t mpc_a = 0;
             uint32_t fn_e = 0, fn_m = 0, fn_n = 0;
-            if (cli.Read<uint64_t>(cand + 0x0178ULL, mpc_a) && IsValidPtr(mpc_a) &&
-                cli.Read<uint32_t>(cand + 0x0180ULL, fn_e) && fn_e != 0U &&
-                cli.Read<uint32_t>(cand + 0x0190ULL, fn_m) && fn_m != 0U &&
-                cli.Read<uint32_t>(cand + 0x0198ULL, fn_n) && fn_n != 0U) {
+            if (cli.Read<uint64_t>(cand + g_rt_layout.thermal_mpc_asset, mpc_a) && IsValidPtr(mpc_a) &&
+                cli.Read<uint32_t>(cand + g_rt_layout.thermal_fn_enabled, fn_e) && fn_e != 0U &&
+                cli.Read<uint32_t>(cand + g_rt_layout.thermal_fn_mode, fn_m) && fn_m != 0U &&
+                cli.Read<uint32_t>(cand + g_rt_layout.thermal_fn_newtype, fn_n) && fn_n != 0U) {
                 return cand;
             }
         }
@@ -4526,8 +4566,8 @@ static uint64_t FindWorldMpcInstance(const byte_mem::Client& cli, CachedFNamePoo
             // Pointer-direct match first (ZERO FNamePool dependency -> immune to ACE .bss scrubs!):
             // UMaterialParameterCollectionInstance has Collection @ +0x30 and World @ +0x38.
             uint64_t col = 0, wptr = 0;
-            cli.Read<uint64_t>(inst + 0x0030ULL, col);
-            cli.Read<uint64_t>(inst + 0x0038ULL, wptr);
+            cli.Read<uint64_t>(inst + g_rt_layout.mpc_inst_collection, col);
+            cli.Read<uint64_t>(inst + g_rt_layout.mpc_inst_world, wptr);
             col  = byte_mem::Client::UntagUserPtr(col);
             wptr = byte_mem::Client::UntagUserPtr(wptr);
 
@@ -4556,13 +4596,14 @@ static uint64_t FindWorldMpcInstance(const byte_mem::Client& cli, CachedFNamePoo
         return mpc_cnt >= 1 && out_match != 0ULL;
     };
 
+    const uint32_t prim_arr_off = static_cast<uint32_t>(g_rt_layout.world_mpc_instances);
     {
         uint64_t m = 0ULL;
-        if (check_arr_at(0x188U, m)) { out_world_arr_off = 0x188U; return m; }
+        if (check_arr_at(prim_arr_off, m)) { out_world_arr_off = prim_arr_off; return m; }
         if (out_all) out_all->clear();
     }
     for (uint32_t off = 0x0A0U; off <= 0x900U; off += 8U) {
-        if (off == 0x188U) continue;
+        if (off == prim_arr_off) continue;
         uint64_t m = 0ULL;
         if (out_all) out_all->clear();
         if (check_arr_at(off, m)) { out_world_arr_off = off; return m; }
@@ -4892,10 +4933,10 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
 
     uint64_t mpc_asset = 0;
     uint32_t fn_en = 0, fn_md = 0, fn_nt = 0;
-    cli.Read<uint64_t>(tc + 0x0178ULL, mpc_asset);
-    cli.Read<uint32_t>(tc + 0x0180ULL, fn_en);
-    cli.Read<uint32_t>(tc + 0x0190ULL, fn_md);
-    cli.Read<uint32_t>(tc + 0x0198ULL, fn_nt);
+    cli.Read<uint64_t>(tc + g_rt_layout.thermal_mpc_asset, mpc_asset);
+    cli.Read<uint32_t>(tc + g_rt_layout.thermal_fn_enabled, fn_en);
+    cli.Read<uint32_t>(tc + g_rt_layout.thermal_fn_mode, fn_md);
+    cli.Read<uint32_t>(tc + g_rt_layout.thermal_fn_newtype, fn_nt);
     mpc_asset = byte_mem::Client::UntagUserPtr(mpc_asset);
     if (!IsValidPtr(mpc_asset) || fn_en == 0U) { st.diag = "NO_ASSET"; return false; }
     st.mpc_asset  = mpc_asset;
@@ -4908,12 +4949,22 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
     st.mpc_inst = inst;
     st.resource_off = 0U;
     st.resource_ptr = 0ULL;
-    for (uint32_t roff = 0x130U; roff <= 0x168U; roff += 8U) {
+    {
+        const uint32_t prim_roff = static_cast<uint32_t>(g_rt_layout.mpc_inst_resource);
         uint64_t rp = 0;
-        if (cli.Read<uint64_t>(inst + roff, rp) && IsValidPtr(rp)) {
-            st.resource_off = roff;
+        if (cli.Read<uint64_t>(inst + prim_roff, rp) && IsValidPtr(rp)) {
+            st.resource_off = prim_roff;
             st.resource_ptr = byte_mem::Client::UntagUserPtr(rp);
-            break;
+        }
+    }
+    if (!IsValidPtr(st.resource_ptr)) {
+        for (uint32_t roff = 0x130U; roff <= 0x168U; roff += 8U) {
+            uint64_t rp = 0;
+            if (cli.Read<uint64_t>(inst + roff, rp) && IsValidPtr(rp)) {
+                st.resource_off = roff;
+                st.resource_ptr = byte_mem::Client::UntagUserPtr(rp);
+                break;
+            }
         }
     }
     if (!IsValidPtr(st.resource_ptr)) { st.diag = "NO_RES"; return false; }
@@ -5014,8 +5065,10 @@ static bool ResolveSceneMpcThermal(const byte_mem::Client& cli, CachedFNamePool&
     };
 
     if (arr_off != 0 && try_asset_arr(arr_off)) return true;
+    const uint32_t prim_sarr = static_cast<uint32_t>(g_rt_layout.mpc_asset_scalars);
+    if (prim_sarr != arr_off && try_asset_arr(prim_sarr)) return true;
     for (uint32_t off = 0x28U; off <= 0x80U; off += 8U) {
-        if (off != arr_off && try_asset_arr(off)) return true;
+        if (off != arr_off && off != prim_sarr && try_asset_arr(off)) return true;
     }
 
     st.diag = "NO_ASSET_ARR";

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v1.9
-# Packs byte_mem.ko + AB overlay/updater + CODM overlay/updater into ONE interactive byte_suite.sh!
+# BYTE Engineering — Unified Single-File Self-Extracting .sh Packer v2.0
+# Packs byte_mem.ko + AB + CODM + Critical Ops overlays/updaters into ONE interactive byte_suite.sh!
 #
 # Usage:
 #   bash tools/pack_single_sh.sh <payload_dir> <output_sh_path>
@@ -26,7 +26,7 @@ mkdir -p "$(dirname "$OUT_SH")"
 cat > "$OUT_SH" <<'BYTE_RUNNER_EOF'
 #!/system/bin/sh
 # =========================================================================
-# BYTE Engineering — Unified Single-File Interactive Suite (AB v3.26 + CODM Stage 3.8) v1.9.0
+# BYTE Engineering — Unified Single-File Interactive Suite (AB v3.47 + CODM Stage 3.8 + C-OPS v1.0) v2.0.0
 # Self-extracting runner: unpacks into a private temp dir, runs your choice,
 # and removes unpacked binaries from disk immediately after load.
 #
@@ -44,7 +44,9 @@ cat > "$OUT_SH" <<'BYTE_RUNNER_EOF'
 #   sh byte_suite.sh 2 | ab-update    -> Arena Breakout Global Offset Updater
 #   sh byte_suite.sh 3 | codm         -> CODM Overlay (Stage 3.8)
 #   sh byte_suite.sh 4 | codm-update  -> CODM Auto-Offset Updater
-#   sh byte_suite.sh 5 | stop         -> Stop running overlay & clean temp
+#   sh byte_suite.sh 5 | cops         -> Critical Ops Overlay (v1.0)
+#   sh byte_suite.sh 6 | cops-update  -> Critical Ops Auto-Offset Updater
+#   sh byte_suite.sh 7 | stop         -> Stop running overlay & clean temp
 # =========================================================================
 
 ACTION="${1:-}"
@@ -385,6 +387,51 @@ run_codm_updater() {
     fi
 }
 
+
+run_cops_updater() {
+    ensure_root
+    extract_payload
+    apply_sepolicy
+    ensure_driver
+
+    BIN="${STAGE_DIR}/cops_auto_update"
+    if [ ! -f "$BIN" ]; then
+        echo "[ERROR] cops_auto_update not packed in this bundle."
+        exit 1
+    fi
+    chown 0:0 "$BIN" 2>/dev/null || true
+    chmod 755 "$BIN" 2>/dev/null || true
+
+    PKG="com.criticalforceentertainment.criticalops"
+    VER_NAME="$(dumpsys package "$PKG" 2>/dev/null | grep -m 1 'versionName=' | sed 's/.*versionName=//' | tr -d ' \r\n')"
+    VER_CODE="$(dumpsys package "$PKG" 2>/dev/null | grep -m 1 'versionCode=' | sed 's/.*versionCode=//' | awk '{print $1}' | tr -d ' \r\n')"
+    [ -z "$VER_NAME" ] && VER_NAME="unknown"
+    [ -z "$VER_CODE" ] && VER_CODE="0"
+
+    mkdir -p "$UPD_OUT_DIR"
+    chown 0:0 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+    chmod 700 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+
+    rm -f "${UPD_OUT_DIR}/.sys_cops_offsets.ini" 2>/dev/null || true
+
+    echo "[*] Running Critical Ops Auto-Offset Updater (ver=${VER_NAME})..."
+    "$BIN" --dev "" --pkg "$PKG" --ver "$VER_NAME" --vcode "$VER_CODE" \
+           --out-hpp "${UPD_OUT_DIR}/.sys_cops_offsets.hpp" \
+           --out-cpp "${UPD_OUT_DIR}/.sys_cops_offsets.cpp" \
+           --out-ini "${UPD_OUT_DIR}/.sys_cops_offsets.ini" \
+           --out-report "${UPD_OUT_DIR}/.sys_cops_report.txt"
+    UPD_RC=$?
+    if [ "$UPD_RC" -eq 0 ] && [ -s "${UPD_OUT_DIR}/.sys_cops_offsets.ini" ] && grep -q "CoreVerified=1" "${UPD_OUT_DIR}/.sys_cops_offsets.ini" 2>/dev/null; then
+        [ -f "${TMP_ROOT}/.dc_co_off.dat" ] && cp -f "${TMP_ROOT}/.dc_co_off.dat" "${TMP_ROOT}/.dc_co_off.dat.bak" 2>/dev/null || true
+        cp -f "${UPD_OUT_DIR}/.sys_cops_offsets.ini" "${TMP_ROOT}/.dc_co_off.dat" 2>/dev/null || true
+        chmod 600 "${TMP_ROOT}/.dc_co_off.dat" "${TMP_ROOT}/.dc_co_off.dat.bak" 2>/dev/null || true
+        echo "[OK] Saved -> ${UPD_OUT_DIR}/ (+ installed ${TMP_ROOT}/.dc_co_off.dat, backup .bak)"
+    else
+        echo "[WARN] Updater failed (rc=${UPD_RC}) or CoreVerified=1 missing in ${UPD_OUT_DIR}/.sys_cops_offsets.ini"
+        echo "       (enter Practice/Match and re-run; skipped overwriting ${TMP_ROOT}/.dc_co_off.dat)"
+    fi
+}
+
 show_menu() {
     BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo 0)"
     BOOT_STAMP="${TMP_ROOT}/.dc_b"
@@ -395,19 +442,21 @@ show_menu() {
     fi
 
     echo "================================================="
-    echo "  BYTE Suite — Single-File Launcher (AB + CODM)"
+    echo "  BYTE Suite — Single-File Launcher (AB + CODM + C-OPS)"
     echo "================================================="
     echo "  Driver  : ${DRV_STAT}"
     echo "  SELinux : $(getenforce 2>/dev/null || echo unknown)"
     echo "-------------------------------------------------"
-    echo "  [1] Arena Breakout (Global) — Launch Overlay (v3.26 — Layer-4 Stealth)"
+    echo "  [1] Arena Breakout (Global) — Launch Overlay (v3.47 — Layer-4 Stealth)"
     echo "  [2] Arena Breakout (Global) — Auto-Update Offsets"
     echo "  [3] Call of Duty: Mobile    — Launch Overlay (Stage 3.8 — Layer-4 Stealth + ESP/HB/AA)"
     echo "  [4] Call of Duty: Mobile    — Auto-Update Offsets"
-    echo "  [5] Stop Running Overlay & Clean Temp Files"
+    echo "  [5] Critical Ops            — Launch Overlay (v1.0 — Layer-4 Stealth + ESP/AA)"
+    echo "  [6] Critical Ops            — Auto-Update Offsets"
+    echo "  [7] Stop Running Overlay & Clean Temp Files"
     echo "  [0] Exit"
     echo "-------------------------------------------------"
-    printf "Select option [0-5]: "
+    printf "Select option [0-7]: "
 }
 
 dispatch_choice() {
@@ -424,7 +473,13 @@ dispatch_choice() {
         4|codm-update|codm-offsets)
             run_codm_updater
             ;;
-        5|stop|clean)
+        5|cops|cops-overlay)
+            launch_overlay ".sys_surface.so" "Critical Ops v1.0 Overlay"
+            ;;
+        6|cops-update|cops-offsets)
+            run_cops_updater
+            ;;
+        7|stop|clean)
             ensure_root
             stop_overlays
             ;;

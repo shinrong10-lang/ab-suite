@@ -146,6 +146,18 @@ struct DiscoveredOffsets {
     FieldVal mesh_comp_to_world    { 0x0310ULL, false, "USceneComponent::ComponentToWorld (FTransform)" };
     FieldVal mesh_bone_array       { 0x0700ULL, false, "USkinnedMeshComponent::BoneArray (TArray<FTransform>)" };
 
+    // Native Thermal Vision Offsets (SGPCThermalViewComponent + MPC_SceneParams)
+    FieldVal pc_thermal_view_comp  { 0x0AB8ULL, false, "SGPlayerController::ThermalViewComponent" };
+    FieldVal thermal_comp_mpc      { 0x0178ULL, false, "SGPCThermalViewComponent::MPC_SceneParams" };
+    FieldVal thermal_fn_enabled    { 0x0180ULL, false, "SGPCThermalViewComponent::ThermalView-Enabled FName" };
+    FieldVal thermal_fn_mode       { 0x0190ULL, false, "SGPCThermalViewComponent::ThermalView-Mode FName" };
+    FieldVal thermal_fn_newtype    { 0x0198ULL, false, "SGPCThermalViewComponent::ThermalView-NewType FName" };
+    FieldVal world_mpc_instances   { 0x0188ULL, false, "UWorld::ParameterCollectionInstances" };
+    FieldVal mpc_inst_collection   { 0x0030ULL, false, "UMaterialParameterCollectionInstance::Collection" };
+    FieldVal mpc_inst_world        { 0x0038ULL, false, "UMaterialParameterCollectionInstance::World" };
+    FieldVal mpc_inst_resource     { 0x0138ULL, false, "UMaterialParameterCollectionInstance::Resource" };
+    FieldVal mpc_asset_scalars     { 0x0040ULL, false, "UMaterialParameterCollection::ScalarParameters" };
+
     // Reflection layout (dynamically calibrated at runtime & exported to .dat!)
     uint32_t ref_super_off         = 0x40U;
     uint32_t ref_child_props_off   = 0x50U;
@@ -270,6 +282,18 @@ static bool WriteHeaderHpp(const std::string& path, const DiscoveredOffsets& o) 
     emit64("kMeshComponentToWorld", o.mesh_comp_to_world);
     emit64("kMeshBoneArray",        o.mesh_bone_array);
 
+    std::fprintf(f, "\n// Native Thermal Vision Offsets (SGPCThermalViewComponent + MPC_SceneParams)\n");
+    emit64("kPCThermalViewComp",    o.pc_thermal_view_comp);
+    emit64("kThermalCompMpcAsset",  o.thermal_comp_mpc);
+    emit64("kThermalCompFnEnabled", o.thermal_fn_enabled);
+    emit64("kThermalCompFnMode",    o.thermal_fn_mode);
+    emit64("kThermalCompFnNewType", o.thermal_fn_newtype);
+    emit64("kWorldMpcInstances",    o.world_mpc_instances);
+    emit64("kMpcInstCollection",    o.mpc_inst_collection);
+    emit64("kMpcInstWorld",         o.mpc_inst_world);
+    emit64("kMpcInstResource",      o.mpc_inst_resource);
+    emit64("kMpcAssetScalarParams", o.mpc_asset_scalars);
+
     std::fprintf(f, "\n} // namespace ab\n");
     std::fclose(f);
     return true;
@@ -356,6 +380,16 @@ static bool WriteSourceCpp(const std::string& path, const DiscoveredOffsets& o) 
     emit64("kMeshSkeletalMesh",      o.mesh_skel_asset);
     emit64("kMeshComponentToWorld",  o.mesh_comp_to_world);
     emit64("kMeshBoneArray",         o.mesh_bone_array);
+    emit64("kPCThermalViewComp",     o.pc_thermal_view_comp);
+    emit64("kThermalCompMpcAsset",   o.thermal_comp_mpc);
+    emit64("kThermalCompFnEnabled",  o.thermal_fn_enabled);
+    emit64("kThermalCompFnMode",     o.thermal_fn_mode);
+    emit64("kThermalCompFnNewType",  o.thermal_fn_newtype);
+    emit64("kWorldMpcInstances",     o.world_mpc_instances);
+    emit64("kMpcInstCollection",     o.mpc_inst_collection);
+    emit64("kMpcInstWorld",          o.mpc_inst_world);
+    emit64("kMpcInstResource",       o.mpc_inst_resource);
+    emit64("kMpcAssetScalarParams",  o.mpc_asset_scalars);
 
     std::fprintf(f, "\n} // namespace ab_offsets\n");
     std::fclose(f);
@@ -374,7 +408,10 @@ static int CountVerifiedFields(const DiscoveredOffsets& o, int& out_total, bool&
         &o.sgps_character, &o.sgps_team_index, &o.sgps_zone_name, &o.sgps_death_type,
         &o.sgps_dummy_items, &o.sgps_dummy_inv_mgr, &o.sgps_dummy_corpses, &o.sgps_dummy_corpse_mgr,
         &o.sgai_squad_type, &o.sgai_team_index, &o.sgai_active, &o.sgai_safe_keeper, &o.sgai_name,
-        &o.corpse_ready_loot, &o.sgchar_corpse_comp
+        &o.corpse_ready_loot, &o.sgchar_corpse_comp,
+        &o.pc_thermal_view_comp, &o.thermal_comp_mpc, &o.thermal_fn_enabled,
+        &o.thermal_fn_mode, &o.thermal_fn_newtype, &o.world_mpc_instances,
+        &o.mpc_inst_collection, &o.mpc_inst_world, &o.mpc_inst_resource, &o.mpc_asset_scalars
     };
     out_total = static_cast<int>(sizeof(core_fields) / sizeof(core_fields[0]));
     int ok = 0;
@@ -400,7 +437,7 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     auto kv = [&](const char* k, uint64_t v) {
         std::fprintf(f, "%s=0x%llX\n", k, static_cast<unsigned long long>(v));
     };
-    std::fprintf(f, "updater_ver=20\n");
+    std::fprintf(f, "updater_ver=21\n");
     std::fprintf(f, "CoreVerified=%d\n", core_ok ? 1 : 0);
     std::fprintf(f, "game_version=%s\n", o.game_version.c_str());
     kv("kRvaFNamePoolCurBlock", o.rva_fname_cur_block.val);
@@ -465,6 +502,16 @@ static bool WriteOffsetsIni(const std::string& path, const DiscoveredOffsets& o)
     kv("kMeshSkeletalMesh",     o.mesh_skel_asset.val);
     kv("kMeshComponentToWorld", o.mesh_comp_to_world.val);
     kv("kMeshBoneArray",        o.mesh_bone_array.val);
+    kv("kPCThermalViewComp",    o.pc_thermal_view_comp.val);
+    kv("kThermalCompMpcAsset",  o.thermal_comp_mpc.val);
+    kv("kThermalCompFnEnabled", o.thermal_fn_enabled.val);
+    kv("kThermalCompFnMode",    o.thermal_fn_mode.val);
+    kv("kThermalCompFnNewType", o.thermal_fn_newtype.val);
+    kv("kWorldMpcInstances",    o.world_mpc_instances.val);
+    kv("kMpcInstCollection",    o.mpc_inst_collection.val);
+    kv("kMpcInstWorld",         o.mpc_inst_world.val);
+    kv("kMpcInstResource",      o.mpc_inst_resource.val);
+    kv("kMpcAssetScalarParams", o.mpc_asset_scalars.val);
     std::fclose(f);
     return true;
 }
@@ -1407,7 +1454,9 @@ static void ResolveAllReflectionOffsets(const byte_mem::Client& cli,
         "Actor", "Pawn", "Character", "SGCharacter", "SGAICharacter", "BP_UamAICharacter_C",
         "SceneComponent", "PlayerController", "PlayerCameraManager", "CameraCacheEntry",
         "GameStateBase", "PlayerState", "SGPlayerState", "SGCharacterBeUsedCorpseComponent",
-        "World", "Level", "GameInstance", "LocalPlayer", "SkinnedMeshComponent"
+        "World", "Level", "GameInstance", "LocalPlayer", "SkinnedMeshComponent",
+        "SGPlayerController", "SGPCThermalViewComponent",
+        "MaterialParameterCollection", "MaterialParameterCollectionInstance"
     };
     std::unordered_map<std::string, uint64_t> cls_map;
 
@@ -1723,6 +1772,222 @@ static void ResolveAllReflectionOffsets(const byte_mem::Client& cli,
             out.sgchar_is_dead_mask = rp.byte_mask;
         }
     }
+
+    // Native Thermal Vision reflection (UWorld, MPC Asset, MPC Instance, SGPlayerController, SGPCThermalViewComponent)
+    apply(p_world, "ParameterCollectionInstances", out.world_mpc_instances);
+    const auto p_mpc_asset = get_p("MaterialParameterCollection");
+    apply(p_mpc_asset, "ScalarParameters", out.mpc_asset_scalars);
+    const auto p_mpc_inst  = get_p("MaterialParameterCollectionInstance");
+    apply(p_mpc_inst, "Collection", out.mpc_inst_collection);
+    apply(p_mpc_inst, "World",      out.mpc_inst_world);
+
+    const auto p_sgpc = get_p("SGPlayerController");
+    for (const auto& kv : p_sgpc) {
+        if (kv.second.type != "ObjectProperty") continue;
+        std::string lo = kv.first;
+        for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lo.find("thermal") != std::string::npos) {
+            out.pc_thermal_view_comp = { kv.second.offset, true, "SGPlayerController::" + kv.first };
+            break;
+        }
+    }
+
+    const auto p_tcomp = get_p("SGPCThermalViewComponent");
+    for (const auto& kv : p_tcomp) {
+        std::string lo = kv.first;
+        for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (!out.thermal_comp_mpc.verified && kv.second.type == "ObjectProperty" &&
+            (lo.find("mpc") != std::string::npos || lo.find("parametercollection") != std::string::npos ||
+             lo.find("sceneparam") != std::string::npos || lo.find("collection") != std::string::npos)) {
+            out.thermal_comp_mpc = { kv.second.offset, true, "SGPCThermalViewComponent::" + kv.first };
+        }
+        if (kv.second.type == "NameProperty") {
+            if (!out.thermal_fn_enabled.verified && lo.find("enable") != std::string::npos) {
+                out.thermal_fn_enabled = { kv.second.offset, true, "SGPCThermalViewComponent::" + kv.first };
+            } else if (!out.thermal_fn_newtype.verified &&
+                       (lo.find("newtype") != std::string::npos || lo.find("type") != std::string::npos)) {
+                out.thermal_fn_newtype = { kv.second.offset, true, "SGPCThermalViewComponent::" + kv.first };
+            } else if (!out.thermal_fn_mode.verified && lo.find("mode") != std::string::npos) {
+                out.thermal_fn_mode = { kv.second.offset, true, "SGPCThermalViewComponent::" + kv.first };
+            }
+        }
+    }
+}
+
+static void DiscoverLiveThermalOffsets(const byte_mem::Client& cli,
+                                       DynamicFNameResolver& fn,
+                                       uint64_t gworld,
+                                       uint64_t local_pc,
+                                       DiscoveredOffsets& out,
+                                       DualLog& log) {
+    if (!IsValidPtr(gworld) || !IsValidPtr(local_pc)) return;
+    gworld   = byte_mem::Client::UntagUserPtr(gworld);
+    local_pc = byte_mem::Client::UntagUserPtr(local_pc);
+
+    // 1. Live-locate SGPCThermalViewComponent on PlayerController (reflected/default first, then 0x200..0x1200 scan)
+    uint64_t tcomp = 0ULL;
+    auto check_tcomp = [&](uint64_t off) -> bool {
+        uint64_t p = 0;
+        if (!cli.Read<uint64_t>(local_pc + off, p) || !IsValidPtr(p)) return false;
+        p = byte_mem::Client::UntagUserPtr(p);
+        if (ObjName(cli, fn, ObjClass(cli, p)) == "SGPCThermalViewComponent") {
+            tcomp = p;
+            out.pc_thermal_view_comp = { off, true, "SGPlayerController::ThermalViewComponent (Live)" };
+            return true;
+        }
+        return false;
+    };
+    if (!check_tcomp(out.pc_thermal_view_comp.val)) {
+        std::vector<uint8_t> pcbuf(0x1200, 0U);
+        for (size_t off = 0; off < pcbuf.size(); off += 0x400) {
+            cli.ReadRaw(local_pc + off, pcbuf.data() + off, 0x400);
+        }
+        for (uint32_t off = 0x200U; off + 8U <= pcbuf.size(); off += 8U) {
+            uint64_t p = 0; std::memcpy(&p, pcbuf.data() + off, 8);
+            if (!IsValidPtr(p)) continue;
+            p = byte_mem::Client::UntagUserPtr(p);
+            if (ObjName(cli, fn, ObjClass(cli, p)) == "SGPCThermalViewComponent") {
+                tcomp = p;
+                out.pc_thermal_view_comp = { off, true, "SGPlayerController::ThermalViewComponent (Live Scan)" };
+                break;
+            }
+        }
+    }
+    if (!IsValidPtr(tcomp)) return;
+
+    // 2. Live-scan SGPCThermalViewComponent (0x080..0x380) for MPC_SceneParams + ThermalView-* FNames
+    uint64_t mpc_asset = 0ULL;
+    std::vector<uint8_t> tbuf(0x380, 0U);
+    if (cli.ReadRaw(tcomp, tbuf.data(), static_cast<uint32_t>(tbuf.size()))) {
+        for (uint32_t off = 0x080U; off + 8U <= tbuf.size(); off += 8U) {
+            uint64_t p = 0; std::memcpy(&p, tbuf.data() + off, 8);
+            if (!IsValidPtr(p)) continue;
+            p = byte_mem::Client::UntagUserPtr(p);
+            const std::string cnm = ObjName(cli, fn, ObjClass(cli, p));
+            if (cnm == "MaterialParameterCollection") {
+                const std::string onm = ObjName(cli, fn, p);
+                if (mpc_asset == 0ULL || onm == "MPC_SceneParams") {
+                    mpc_asset = p;
+                    out.thermal_comp_mpc = { off, true, "SGPCThermalViewComponent::" + onm + " (Live)" };
+                    if (onm == "MPC_SceneParams") break;
+                }
+            }
+        }
+        for (uint32_t off = 0x080U; off + 4U <= tbuf.size(); off += 4U) {
+            uint32_t fi = 0; std::memcpy(&fi, tbuf.data() + off, 4);
+            if (fi == 0U || fi > 0x01000000U) continue;
+            const std::string nm = fn.Get(cli, fi);
+            if (nm == "ThermalView-Enabled") {
+                out.thermal_fn_enabled = { off, true, "SGPCThermalViewComponent::ThermalView-Enabled (Live)" };
+            } else if (nm == "ThermalView-Mode") {
+                out.thermal_fn_mode = { off, true, "SGPCThermalViewComponent::ThermalView-Mode (Live)" };
+            } else if (nm == "ThermalView-NewType") {
+                out.thermal_fn_newtype = { off, true, "SGPCThermalViewComponent::ThermalView-NewType (Live)" };
+            }
+        }
+    }
+
+    // 3. Live-verify UWorld::ParameterCollectionInstances + MPC Instance Collection/World/Resource
+    uint64_t mpc_inst = 0ULL;
+    auto check_world_mpc_arr = [&](uint32_t arr_off) -> bool {
+        struct { uint64_t d; int32_t c; int32_t m; } ta{};
+        if (!cli.Read(gworld + arr_off, ta)) return false;
+        const uint64_t ud = byte_mem::Client::UntagUserPtr(ta.d);
+        if (!IsValidPtr(ud) || ta.c < 1 || ta.c > 64 || ta.m < ta.c || ta.m > 256) return false;
+        uint64_t ptrs[64] = {};
+        if (!cli.ReadRaw(ud, ptrs, static_cast<uint32_t>(ta.c * 8))) return false;
+        for (int i = 0; i < ta.c; ++i) {
+            const uint64_t inst = byte_mem::Client::UntagUserPtr(ptrs[i]);
+            if (!IsValidPtr(inst)) continue;
+            if (ObjName(cli, fn, ObjClass(cli, inst)) != "MaterialParameterCollectionInstance") continue;
+            // Verify Collection & World offsets inside UMaterialParameterCollectionInstance
+            uint64_t col = 0, wptr = 0;
+            uint32_t col_off = static_cast<uint32_t>(out.mpc_inst_collection.val);
+            uint32_t wld_off = static_cast<uint32_t>(out.mpc_inst_world.val);
+            if (!cli.Read<uint64_t>(inst + col_off, col) || byte_mem::Client::UntagUserPtr(col) != mpc_asset) {
+                for (uint32_t probe = 0x20U; probe <= 0x60U; probe += 8U) {
+                    uint64_t v = 0;
+                    if (cli.Read<uint64_t>(inst + probe, v)) {
+                        v = byte_mem::Client::UntagUserPtr(v);
+                        if (mpc_asset != 0ULL && v == mpc_asset) { col_off = probe; col = v; }
+                        if (v == gworld) { wld_off = probe; wptr = v; }
+                    }
+                }
+            } else {
+                cli.Read<uint64_t>(inst + wld_off, wptr);
+                wptr = byte_mem::Client::UntagUserPtr(wptr);
+            }
+            if ((mpc_asset != 0ULL && byte_mem::Client::UntagUserPtr(col) == mpc_asset) ||
+                ObjName(cli, fn, byte_mem::Client::UntagUserPtr(col)) == "MPC_SceneParams") {
+                mpc_inst = inst;
+                out.world_mpc_instances = { arr_off, true, "UWorld::ParameterCollectionInstances (Live)" };
+                out.mpc_inst_collection = { col_off, true, "UMaterialParameterCollectionInstance::Collection (Live)" };
+                if (wptr == gworld) {
+                    out.mpc_inst_world = { wld_off, true, "UMaterialParameterCollectionInstance::World (Live)" };
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (!check_world_mpc_arr(static_cast<uint32_t>(out.world_mpc_instances.val))) {
+        for (uint32_t off = 0x0A0U; off <= 0x900U; off += 8U) {
+            if (off == static_cast<uint32_t>(out.world_mpc_instances.val)) continue;
+            if (check_world_mpc_arr(off)) break;
+        }
+    }
+
+    if (IsValidPtr(mpc_inst)) {
+        for (uint32_t roff = 0x130U; roff <= 0x168U; roff += 8U) {
+            uint64_t rp = 0;
+            if (cli.Read<uint64_t>(mpc_inst + roff, rp) && IsValidPtr(rp)) {
+                out.mpc_inst_resource = { roff, true, "UMaterialParameterCollectionInstance::Resource (Live)" };
+                break;
+            }
+        }
+    }
+
+    // 4. Live-verify UMaterialParameterCollection::ScalarParameters array offset
+    if (IsValidPtr(mpc_asset)) {
+        auto check_scalar_arr = [&](uint32_t arr_off) -> bool {
+            struct { uint64_t d; int32_t c; int32_t m; } ta{};
+            if (!cli.Read(mpc_asset + arr_off, ta)) return false;
+            const uint64_t ud = byte_mem::Client::UntagUserPtr(ta.d);
+            if (!IsValidPtr(ud) || ta.c < 3 || ta.c > 256 || ta.m < ta.c || ta.m > 1024) return false;
+            for (uint32_t stride : {28U, 32U, 36U, 40U, 24U, 20U}) {
+                const size_t tb = static_cast<size_t>(ta.c) * stride;
+                if (tb > 24576U) continue;
+                std::vector<uint8_t> raw(tb, 0U);
+                if (!cli.ReadRaw(ud, raw.data(), static_cast<uint32_t>(tb))) continue;
+                for (int32_t i = 0; i < ta.c; ++i) {
+                    uint32_t fi = 0; std::memcpy(&fi, raw.data() + static_cast<size_t>(i) * stride, 4);
+                    if (fn.Get(cli, fi) == "ThermalView-Enabled") {
+                        out.mpc_asset_scalars = { arr_off, true, "UMaterialParameterCollection::ScalarParameters (Live)" };
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+        if (!check_scalar_arr(static_cast<uint32_t>(out.mpc_asset_scalars.val))) {
+            for (uint32_t off = 0x28U; off <= 0x80U; off += 8U) {
+                if (off == static_cast<uint32_t>(out.mpc_asset_scalars.val)) continue;
+                if (check_scalar_arr(off)) break;
+            }
+        }
+    }
+
+    log.Printf("[OK] Thermal Vision: PC->Comp=+0x%llX MPC=+0x%llX FnEn/Md/Nt=+0x%llX/+0x%llX/+0x%llX WorldArr=+0x%llX Res=+0x%llX Scalars=+0x%llX
+",
+               static_cast<unsigned long long>(out.pc_thermal_view_comp.val),
+               static_cast<unsigned long long>(out.thermal_comp_mpc.val),
+               static_cast<unsigned long long>(out.thermal_fn_enabled.val),
+               static_cast<unsigned long long>(out.thermal_fn_mode.val),
+               static_cast<unsigned long long>(out.thermal_fn_newtype.val),
+               static_cast<unsigned long long>(out.world_mpc_instances.val),
+               static_cast<unsigned long long>(out.mpc_inst_resource.val),
+               static_cast<unsigned long long>(out.mpc_asset_scalars.val));
 }
 
 static void DiscoverLiveSkeleton(const byte_mem::Client& cli, uint64_t pawn, const DiscoveredOffsets& o,
@@ -2037,7 +2302,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v2.0 (Future-Proof Multi-Fallback RO)\n");
+    log.Printf("  BYTE Engineering — Arena Breakout Auto-Offset Updater v2.1 (Future-Proof Multi-Fallback RO)\n");
     log.Printf("========================================================================\n");
     log.Printf("Package: %s | Version: %s (code %s)\n", pkg_name.c_str(), game_ver.c_str(), ver_code.c_str());
 
@@ -2154,6 +2419,11 @@ int main(int argc, char** argv) {
     if (enemy_pawn != 0ULL) DiscoverLiveSkeleton(cli, enemy_pawn, out, out.mesh_comp_to_world, out.mesh_bone_array);
     if (local_pawn != 0ULL) DiscoverLiveSkeleton(cli, local_pawn, out, out.mesh_comp_to_world, out.mesh_bone_array);
 
+    // 6. Live Native Thermal Vision verification (SGPCThermalViewComponent + MPC_SceneParams)
+    if (fnames.Ready() && gworld != 0ULL && local_pc != 0ULL) {
+        DiscoverLiveThermalOffsets(cli, fnames, gworld, local_pc, out, log);
+    }
+
     int v_tot = 0; bool v_core = false;
     const int v_ok = CountVerifiedFields(out, v_tot, v_core);
     log.Printf("[SUMMARY] LiveVerified=%d/%d CoreVerified=%d (UObj=%d Refl=%d GWorld=%d LiveWorld=%d)\n",
@@ -2167,7 +2437,7 @@ int main(int argc, char** argv) {
     if (!out_ini.empty() && WriteOffsetsIni(out_ini, out)) { log.Printf("[EMITTED INI] %s\n", out_ini.c_str()); emitted++; }
 
     log.Printf("========================================================================\n");
-    log.Printf("  Auto-Update v2.0 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
+    log.Printf("  Auto-Update v2.1 Complete (%d file(s) generated) — BYTE Engineering\n", emitted);
     log.Printf("========================================================================\n");
     return (emitted > 0) ? 0 : 1;
 }

@@ -88,4 +88,16 @@ inline constexpr uint64_t kMeshSkeletalMesh        = 0x000006D0ULL; // [FALLBACK
 inline constexpr uint64_t kMeshComponentToWorld    = 0x00000310ULL; // [FALLBACK] USceneComponent::ComponentToWorld (FTransform)
 inline constexpr uint64_t kMeshBoneArray           = 0x00000700ULL; // [FALLBACK] USkinnedMeshComponent::BoneArray (TArray<FTransform>)
 
+// Native Thermal Vision Offsets (SGPCThermalViewComponent + MPC_SceneParams)
+inline constexpr uint64_t kPCThermalViewComp       = 0x00000AB8ULL; // [FALLBACK] SGPlayerController::ThermalViewComponent
+inline constexpr uint64_t kThermalCompMpcAsset     = 0x00000178ULL; // [FALLBACK] SGPCThermalViewComponent::MPC_SceneParams
+inline constexpr uint64_t kThermalCompFnEnabled    = 0x00000180ULL; // [FALLBACK] SGPCThermalViewComponent::ThermalView-Enabled FName
+inline constexpr uint64_t kThermalCompFnMode       = 0x00000190ULL; // [FALLBACK] SGPCThermalViewComponent::ThermalView-Mode FName
+inline constexpr uint64_t kThermalCompFnNewType    = 0x00000198ULL; // [FALLBACK] SGPCThermalViewComponent::ThermalView-NewType FName
+inline constexpr uint64_t kWorldMpcInstances       = 0x00000188ULL; // [FALLBACK] UWorld::ParameterCollectionInstances
+inline constexpr uint64_t kMpcInstCollection       = 0x00000030ULL; // [FALLBACK] UMaterialParameterCollectionInstance::Collection
+inline constexpr uint64_t kMpcInstWorld            = 0x00000038ULL; // [FALLBACK] UMaterialParameterCollectionInstance::World
+inline constexpr uint64_t kMpcInstResource         = 0x00000138ULL; // [FALLBACK] UMaterialParameterCollectionInstance::Resource
+inline constexpr uint64_t kMpcAssetScalarParams    = 0x00000040ULL; // [FALLBACK] UMaterialParameterCollection::ScalarParameters
+
 } // namespace ab

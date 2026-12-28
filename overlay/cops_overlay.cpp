@@ -1,0 +1,3525 @@
+// Critical Ops (Unity 6000.3.29f1 IL2CPP ARM64) External Display Host Module (Layer 1 + 2 + 3 + 4)
+// Strict All-OFF gameplay defaults on boot; Frame-0 Protected Layer; automatic vanilla restore on OFF/Panic/Exit
+// Shares DisplayCompositorHost.java + StudioFonts + StudioUI (EGL + GLES3 + Dear ImGui)
+
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <jni.h>
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <mutex>
+#include <random>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include "imgui.h"
+#include "imgui_impl_opengl3.h"
+
+#include "StudioFonts.h"
+#include "byte_mem_client.hpp"
+#include "cops_offsets.hpp"
+
+namespace {
+
+static constexpr int kConfigVersion = 401;
+static constexpr float kPi = 3.14159265358979323846f;
+static constexpr float kRad2Deg = 180.0f / kPi;
+
+/* Layer 4: stack-decoded paths (no plaintext in .rodata or permanent heap globals; distinct from AB .dc_a_* & CODM .dc_c_*). */
+static inline std::string kCopsOffsetsIniPath() { return DC_STR("/data/local/tmp/.dc_co_off.dat"); }
+static inline std::string PathProbeOut()        { return DC_STR("/data/local/tmp/.dc_co_diag.txt"); }
+static inline std::string PathConfigFile()      { return DC_STR("/data/local/tmp/.dc_co_prefs.dat"); }
+
+enum StudioThemeId {
+    THEME_FRIEREN_DAWN = 0,
+    THEME_FRIEREN_SKY = 1,
+    THEME_FRIEREN_NIGHT = 2,
+    THEME_CHRONICLE_AMBER = 3,
+    THEME_WINTER_SNOW = 4,
+    THEME_EMERALD_GLADE = 5,
+    THEME_WHITE_SKY = 6,
+    THEME_SAKURA = 7,
+    THEME_COUNT = 8
+};
+
+struct RuntimeCopsOffsets {
+    bool ini_loaded = false;
+    std::string target_pkg;
+    std::string game_ver;
+
+    // Global TypeInfo Slots (libil2cpp.so)
+    uint64_t rva_master_singleton_ti = cops::kRvaMasterSingletonTypeInfo;
+    uint64_t rva_camera_manager_ti   = cops::kRvaCameraManagerTypeInfo;
+    uint64_t il2cpp_static_fields    = cops::kIl2CppStaticFieldsOff;
+
+    // MasterSingleton_OFBD8AD077
+    uint64_t master_static_inst      = cops::kMasterStaticInstanceOff;
+    uint64_t master_match_reg        = cops::kMasterMatchRegistryOff;
+    uint64_t master_cam_mgr          = cops::kMasterCameraManagerOff;
+    uint64_t master_char_dict_mgr    = cops::kMasterCharDictMgrOff;
+
+    // CameraManager_O831E6A7D3 & Native UnityEngine.Camera*
+    uint64_t cam_mgr_static_mat0     = cops::kCamMgrStaticMat0Off;
+    uint64_t cam_mgr_static_mat40    = cops::kCamMgrStaticMat40Off;
+    uint64_t cam_mgr_static_mat80    = cops::kCamMgrStaticMat80Off;
+    uint64_t cam_mgr_fps_cam         = cops::kCamMgrFpsCamObjOff;
+    uint64_t cam_mgr_unity_cam       = cops::kCamMgrUnityCameraOff;
+    uint64_t native_cam_w2c          = cops::kNativeCamW2COff;
+    uint64_t native_cam_proj         = cops::kNativeCamProjOff;
+    uint64_t native_cam_prev_vp      = cops::kNativeCamPrevVpOff;
+
+    // Unity 6000.3.29f1 TransformAccessReadOnly
+    uint32_t tr_access_off           = cops::kTransformAccessOff;
+    uint32_t tr_matrices_off         = cops::kTransformMatricesOff;
+    uint32_t tr_indices_off          = cops::kTransformIndicesOff;
+    uint32_t tr_matrix_stride        = cops::kTransformMatrixStride;
+
+    // CharacterDictMgr_OE4C081420
+    uint64_t char_mgr_pv_dict        = cops::kCharMgrPlayerViewDictOff;
+    uint64_t char_mgr_local_pid      = cops::kCharMgrLocalPlayerIdOff;
+    uint64_t char_mgr_local_vm       = cops::kCharMgrLocalViewModelOff;
+    uint64_t local_vm_char           = cops::kLocalViewModelCharOff;
+
+    // PlayerView_OC0B84F4F7
+    uint64_t pv_base_char            = cops::kPvBaseCharOff;
+    uint64_t pv_model_mecanim        = cops::kPvModelMecanimOff;
+    uint64_t pv_pos_a                = cops::kPvPosAOff;
+    uint64_t pv_pos_b                = cops::kPvPosBOff;
+    uint64_t pv_inactive_8d          = cops::kPvInactive8DOff;
+    uint64_t pv_inactive_8e          = cops::kPvInactive8EOff;
+    uint64_t pv_team_side_91         = cops::kPvTeamSide91Off;
+    uint64_t pv_tr0                  = cops::kPvTr0Off;
+    uint64_t pv_tr1                  = cops::kPvTr1Off;
+    uint64_t pv_tr2                  = cops::kPvTr2Off;
+    uint64_t pv_tr3                  = cops::kPvTr3Off;
+
+    // CharacterModelMecanim_O41FDC6743
+    uint64_t model_animator          = cops::kModelAnimatorOff;
+    uint64_t model_tr_a              = cops::kModelTrAOff;
+    uint64_t model_tr_b              = cops::kModelTrBOff;
+
+    // BaseCharacter_OAAFF729A5
+    uint64_t char_player_id          = cops::kCharPlayerIdOff;
+    uint64_t char_team_slot          = cops::kCharTeamSlotOff;
+    uint64_t char_tr_d0              = cops::kCharTrD0Off;
+    uint64_t char_tr_d8              = cops::kCharTrD8Off;
+    uint64_t char_tr_e0              = cops::kCharTrE0Off;
+    uint64_t char_pos_f0             = cops::kCharPosF0Off;
+    uint64_t char_active_100         = cops::kCharActive100Off;
+    uint64_t char_model_mecanim      = cops::kCharModelMecanimOff;
+
+    // LocalPlayerCharacter_O85402ABE0
+    uint64_t local_weapon_recoil     = cops::kLocalWeaponRecoilOff;
+    uint64_t recoil_vec2             = cops::kRecoilVec2Off;
+    uint64_t local_pitch_deg         = cops::kLocalPitchDegOff;
+    uint64_t local_yaw_deg           = cops::kLocalYawDegOff;
+
+    // Native AimAssistConfigTouch_O9E7E7ABA9 Getter RVAs in libil2cpp.so
+    uint64_t rva_aa_cone_radius      = cops::kRvaAaConeRadius;
+    uint64_t rva_aa_pull_mult        = cops::kRvaAaPullMult;
+    uint64_t rva_aa_friction_str     = cops::kRvaAaFrictionStr;
+    uint64_t rva_aa_max_friction     = cops::kRvaAaMaxFriction;
+    uint64_t rva_aa_lock_retention   = cops::kRvaAaLockRetention;
+};
+
+struct OverlayConfig {
+    bool menu_open = false;
+    int active_page = 0; // 0=Home, 1=Visuals, 2=Combat, 3=Radar, 4=Settings
+    int theme_id = THEME_WHITE_SKY;
+    float ui_alpha = 0.96f;
+    bool show_touch_dot = false;
+    bool streamproof = true;     // Layer 1 Stealth: ON by default
+    int pill_mode = 0;           // 0=Full Pill, 1=Stealth Dot, 2=Ghost Zone
+    bool hide_toasts = false;
+    int touch_rot_override = -1; // -1=Auto, 0..3
+
+    // Pure Read-Only ESP (ALL OFF on boot!)
+    bool esp_enabled = false;
+    int esp_style = 0;     // 0=Classic, 1=Ghibli
+    int player_col_id = 0; // 0=SkyBlue, 1=Crimson, 2=Sakura, 3=Gold, 4=White
+    int bot_col_id = 0;    // 0=Emerald, 1=Cyan, 2=Amber, 3=Lavender (used for Ally/FFA tint)
+    bool esp_box = false;
+    int esp_box_style = 0; // 0=Corner, 1=Full Box
+    bool esp_filled_box = false;
+    bool esp_skeleton = false;
+    float skel_thick = 1.6f;
+    bool esp_health = false;
+    bool esp_name = false;
+    bool esp_distance = false;
+    bool esp_skill = false;      // Unused for C-OPS (kept for DrawEspAndRadar compat)
+    bool esp_line = false;
+    int esp_line_target = 0;     // 0=Top, 1=Center, 2=Bottom
+    bool esp_count = false;
+    bool esp_alert = false;
+    bool esp_threat_warn = false;
+    bool esp_ffa_all = false;    // Show all players (Deathmatch / Gun Game / FFA)
+    float threat_dist_m = 25.0f;
+    float max_dist = 200.0f;
+    bool crosshair_fov = false;
+    int crosshair_type = 0;      // 0=Circle, 1=Plus, 2=Cross
+    float fov_radius = 135.0f;
+
+    // Native 5-Getter COW AimAssistConfigTouch (Strictly OFF on boot; auto-restores on OFF/Panic/Exit!)
+    bool aa_native_enabled = false;
+    float aa_cone_radius   = 6.5f;  // Vanilla 3.0f  (3.0 .. 18.0)
+    float aa_pull_mult     = 1.8f;  // Vanilla 0.5f  (0.5 .. 6.0)
+    float aa_friction_str  = 0.85f; // Vanilla 0.3f  (0.3 .. 2.5)
+    float aa_max_friction  = 0.72f; // Vanilla 0.5f  (0.30 .. 0.85 HARD CAP!)
+    float aa_lock_ret      = 1.20f; // Vanilla 0.5f  (0.5 .. 4.0)
+
+    // External Soft Aimlock (Pitch/Yaw Euler Pull on LocalPlayerCharacter +0x274/+0x278 — OFF on boot!)
+    bool aim_lock_enabled = false;
+    bool aim_touch_only   = true;   // Passive safety filter: only pulls while screen is touched
+    int aim_target_bone   = 0;      // 0=Head, 1=Chest
+    float aim_smooth      = 0.16f;  // Blend factor per tick (0.04 .. 0.45)
+
+    // External Recoil Dampener (WeaponRecoilState +0x48 — OFF on boot!)
+    bool recoil_enabled   = false;
+    float recoil_reduce   = 0.65f;  // 0.0 .. 1.0 (fraction damped)
+
+    // Draggable 2D Circular Mini-Radar (OFF on boot!)
+    bool radar_enabled = false;
+    bool radar_rotate  = true;
+    float radar_range  = 90.0f;
+    float radar_size   = 185.0f;
+
+    // System Stretch Screen (OFF on boot, auto-resets on OFF/Exit)
+    bool stretch_enabled = false;
+    int stretch_preset   = 0; // 0=16:10, 1=4:3, 2=iPad
+};
+
+struct BoneSeg3D {
+    byte_mem::Vec3 a{};
+    byte_mem::Vec3 b{};
+};
+
+static constexpr int kMaxSkelSegs = 16;
+
+struct EnemySnap {
+    uint64_t pawn = 0;
+    uint64_t player_view = 0;
+    bool is_bot = false; // true = teammate when FFA/ShowAll enabled
+    float hp = 100.0f;
+    float max_hp = 100.0f;
+    int32_t player_id = -1;
+    int32_t team_id = -1;
+    std::string nick;
+    std::string skill_tag;
+    byte_mem::Vec3 head{};
+    byte_mem::Vec3 root{};
+    byte_mem::Vec3 vel{}; // EMA m/s for 120Hz render-time micro-extrapolation
+    float dist = 0.0f;
+    int skel_cnt = 0;
+    BoneSeg3D skel[kMaxSkelSegs]{};
+};
+
+struct WorldSnapshot {
+    int32_t cops_pid = -1;
+    std::string pkg_name;
+    uint64_t il2cpp_base = 0;
+    uint64_t unity_base = 0;
+    uint64_t master_inst = 0;
+    uint64_t cam_mgr = 0;
+    uint64_t char_dict_mgr = 0;
+    uint64_t local_char = 0;
+    uint64_t native_cam = 0;
+    uint64_t cam_static_fields = 0;
+    int vp_source = 0; // 0=none, 1=native_cam(P*V), 2=native_cam(prevVP), 3=static_mat
+    uint64_t vp_static_off = 0;
+    int32_t local_pid = -1;
+    int32_t local_team = -1;
+    bool ini_loaded = false;
+    std::string ini_ver;
+    bool has_vp = false;
+    float vp[16]{};
+    bool has_cam_pos = false;
+    byte_mem::Vec3 cam_pos{};
+    float cam_fwd_x = 0.0f;
+    float cam_fwd_z = 1.0f;
+    bool has_local_pos = false;
+    byte_mem::Vec3 local_pos{};
+    std::string status = "Idle (All OFF)";
+    int raw_dict_cnt = 0;
+    int drop_inactive = 0;
+    int drop_team = 0;
+    int drop_pos = 0;
+    int drop_dist = 0;
+    bool aa_native_active = false;
+    bool drv_has_cow = false;
+    int aa_patched_cnt = 0;
+    std::string aa_diag = "VANILLA";
+    bool aim_lock_locked = false;
+    bool recoil_active = false;
+    std::chrono::steady_clock::time_point snap_tp{};
+    std::vector<EnemySnap> enemies;
+};
+
+struct TouchEvent {
+    float x = 0.0f;
+    float y = 0.0f;
+    bool down = false;
+};
+
+struct ScrollState {
+    bool active = false;
+    bool dragging = false;
+    bool suppress_clicks = false;
+    bool slider_locked = false;
+    int last_page = -1;
+    ImVec2 start_pos{0.0f, 0.0f};
+    ImVec2 last_pos{0.0f, 0.0f};
+    float velocity = 0.0f;
+};
+
+struct EngineState {
+    std::string dev_path;
+    std::atomic<bool> running{false};
+    std::atomic<bool> exit_requested{false};
+    std::atomic<bool> streamproof_flag{true};
+    std::atomic<int> touch_rot_override{-1};
+    std::atomic<uint64_t> active_w2c_off{cops::kNativeCamW2COff};
+    std::atomic<uint64_t> active_proj_off{cops::kNativeCamProjOff};
+    std::atomic<uint64_t> active_prev_vp_off{cops::kNativeCamPrevVpOff};
+    std::atomic<int> screen_w{1080};
+    std::atomic<int> screen_h{2400};
+    std::atomic<int> display_rot{0};
+    std::atomic<bool> cfg_dirty{false};
+    std::atomic<bool> touch_dirty{false};
+    std::atomic<bool> dump_probe_req{false};
+    std::atomic<bool> reload_ini_req{false};
+    std::atomic<bool> stretch_applied{false};
+    std::atomic<int> stretch_active_preset{-1};
+    std::atomic<pid_t> record_pid{-1};
+
+    // Layer 4 shared fd + one-shot seal state
+    std::atomic<int> shared_drv_fd{-1};
+    std::atomic<bool> seal_hook_req{false};
+    std::atomic<bool> hook_sealed{false};
+
+    std::mutex win_mtx;
+    ANativeWindow* active_win = nullptr;
+    ANativeWindow* pending_win = nullptr;
+    bool has_pending_win = false;
+
+    std::mutex cfg_mtx;
+    OverlayConfig cfg{};
+
+    std::mutex snap_mtx;
+    WorldSnapshot snap{};
+
+    std::mutex touch_mtx;
+    std::vector<TouchEvent> touch_queue;
+    bool touch_active = false;
+    float last_touch_x = 0.0f;
+    float last_touch_y = 0.0f;
+    std::string touch_dev_name = "init";
+
+    std::mutex toast_mtx;
+    std::string toast_msg;
+    std::chrono::steady_clock::time_point toast_until{};
+
+    std::mutex shot_mtx;
+    bool shot_req = false;
+    bool shot_ready = false;
+    bool shot_include_overlay = true;
+    int shot_w = 0;
+    int shot_h = 0;
+    std::vector<uint8_t> shot_rgba;
+
+    ImFont* body_font = nullptr;
+    ImFont* title_font = nullptr;
+    float pill_off_x = 0.0f, pill_off_y = 0.0f;
+    bool dragging_pill = false;
+    float menu_x = -1.0f, menu_y = -1.0f;
+    bool dragging_menu = false;
+    float drag_off_x = 0.0f, drag_off_y = 0.0f;
+    float radar_x = -1.0f, radar_y = -1.0f;
+    bool dragging_radar = false;
+    float radar_off_x = 0.0f, radar_off_y = 0.0f;
+    ScrollState scroll_l{}, scroll_r{};
+
+    std::thread touch_thread;
+    std::thread reader_thread;
+    std::thread render_thread;
+};
+
+static EngineState g_eng;
+
+static void SetToast(const std::string& msg, int duration_ms = 2400) {
+    std::lock_guard<std::mutex> lk(g_eng.toast_mtx);
+    g_eng.toast_msg = msg;
+    g_eng.toast_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(duration_ms);
+}
+
+static bool IsPlausibleWorldCoord(const byte_mem::Vec3& v) {
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return false;
+    if (std::fabs(v.x) > 50000.0f || std::fabs(v.y) > 50000.0f || std::fabs(v.z) > 50000.0f) return false;
+    return (std::fabs(v.x) + std::fabs(v.y) + std::fabs(v.z)) > 0.05f;
+}
+
+static float Vec3Dist(const byte_mem::Vec3& a, const byte_mem::Vec3& b) {
+    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+static RuntimeCopsOffsets LoadCopsOffsetsIni(const char* path) {
+    RuntimeCopsOffsets o{};
+    std::ifstream f(path);
+    if (!f.is_open()) return o;
+    int loaded = 0;
+    std::string line;
+    while (std::getline(f, line)) {
+        const size_t hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        auto trim = [](std::string s) {
+            while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) s.erase(s.begin());
+            while (!s.empty() && (s.back()  == ' ' || s.back()  == '\t' || s.back()  == '\r')) s.pop_back();
+            return s;
+        };
+        const std::string k = trim(line.substr(0, eq));
+        const std::string v = trim(line.substr(eq + 1));
+        if (k.empty() || v.empty()) continue;
+        if (k == "TargetPackage" || k == "target_pkg") { o.target_pkg = v; continue; }
+        if (k == "GameVersion"   || k == "game_version") { o.game_ver = v; continue; }
+        char* endp = nullptr;
+        const uint64_t uv = std::strtoull(v.c_str(), &endp, 0);
+        if (endp == v.c_str()) continue;
+
+        if      (k == "kRvaMasterSingletonTypeInfo" && uv) { o.rva_master_singleton_ti = uv; ++loaded; }
+        else if (k == "kRvaCameraManagerTypeInfo"   && uv) { o.rva_camera_manager_ti = uv; ++loaded; }
+        else if (k == "kIl2CppStaticFieldsOff"      && uv) { o.il2cpp_static_fields = uv; ++loaded; }
+        else if (k == "kMasterStaticInstanceOff")          { o.master_static_inst = uv; ++loaded; }
+        else if (k == "kMasterMatchRegistryOff"     && uv) { o.master_match_reg = uv; ++loaded; }
+        else if (k == "kMasterCameraManagerOff"     && uv) { o.master_cam_mgr = uv; ++loaded; }
+        else if (k == "kMasterCharDictMgrOff"       && uv) { o.master_char_dict_mgr = uv; ++loaded; }
+        else if (k == "kCamMgrStaticMat0Off")              { o.cam_mgr_static_mat0 = uv; ++loaded; }
+        else if (k == "kCamMgrStaticMat40Off")             { o.cam_mgr_static_mat40 = uv; ++loaded; }
+        else if (k == "kCamMgrStaticMat80Off")             { o.cam_mgr_static_mat80 = uv; ++loaded; }
+        else if (k == "kCamMgrFpsCamObjOff"         && uv) { o.cam_mgr_fps_cam = uv; ++loaded; }
+        else if (k == "kCamMgrUnityCameraOff"       && uv) { o.cam_mgr_unity_cam = uv; ++loaded; }
+        else if (k == "kNativeCamW2COff"            && uv) { o.native_cam_w2c = uv; ++loaded; }
+        else if (k == "kNativeCamProjOff"           && uv) { o.native_cam_proj = uv; ++loaded; }
+        else if (k == "kNativeCamPrevVpOff"         && uv) { o.native_cam_prev_vp = uv; ++loaded; }
+        else if (k == "kTransformAccessOff"         && uv) { o.tr_access_off = static_cast<uint32_t>(uv); ++loaded; }
+        else if (k == "kTransformMatricesOff"       && uv) { o.tr_matrices_off = static_cast<uint32_t>(uv); ++loaded; }
+        else if (k == "kTransformIndicesOff"        && uv) { o.tr_indices_off = static_cast<uint32_t>(uv); ++loaded; }
+        else if (k == "kTransformMatrixStride"      && uv) { o.tr_matrix_stride = static_cast<uint32_t>(uv); ++loaded; }
+        else if (k == "kCharMgrPlayerViewDictOff"   && uv) { o.char_mgr_pv_dict = uv; ++loaded; }
+        else if (k == "kCharMgrLocalPlayerIdOff"    && uv) { o.char_mgr_local_pid = uv; ++loaded; }
+        else if (k == "kCharMgrLocalViewModelOff"   && uv) { o.char_mgr_local_vm = uv; ++loaded; }
+        else if (k == "kLocalViewModelCharOff"      && uv) { o.local_vm_char = uv; ++loaded; }
+        else if (k == "kPvBaseCharOff"              && uv) { o.pv_base_char = uv; ++loaded; }
+        else if (k == "kPvModelMecanimOff"          && uv) { o.pv_model_mecanim = uv; ++loaded; }
+        else if (k == "kPvPosAOff"                  && uv) { o.pv_pos_a = uv; ++loaded; }
+        else if (k == "kPvPosBOff"                  && uv) { o.pv_pos_b = uv; ++loaded; }
+        else if (k == "kPvInactive8DOff"            && uv) { o.pv_inactive_8d = uv; ++loaded; }
+        else if (k == "kPvInactive8EOff"            && uv) { o.pv_inactive_8e = uv; ++loaded; }
+        else if (k == "kPvTeamSide91Off"            && uv) { o.pv_team_side_91 = uv; ++loaded; }
+        else if (k == "kPvTr0Off"                   && uv) { o.pv_tr0 = uv; ++loaded; }
+        else if (k == "kPvTr1Off"                   && uv) { o.pv_tr1 = uv; ++loaded; }
+        else if (k == "kPvTr2Off"                   && uv) { o.pv_tr2 = uv; ++loaded; }
+        else if (k == "kPvTr3Off"                   && uv) { o.pv_tr3 = uv; ++loaded; }
+        else if (k == "kModelAnimatorOff"           && uv) { o.model_animator = uv; ++loaded; }
+        else if (k == "kModelTrAOff"                && uv) { o.model_tr_a = uv; ++loaded; }
+        else if (k == "kModelTrBOff"                && uv) { o.model_tr_b = uv; ++loaded; }
+        else if (k == "kCharPlayerIdOff"            && uv) { o.char_player_id = uv; ++loaded; }
+        else if (k == "kCharTeamSlotOff"            && uv) { o.char_team_slot = uv; ++loaded; }
+        else if (k == "kCharTrD0Off"                && uv) { o.char_tr_d0 = uv; ++loaded; }
+        else if (k == "kCharTrD8Off"                && uv) { o.char_tr_d8 = uv; ++loaded; }
+        else if (k == "kCharTrE0Off"                && uv) { o.char_tr_e0 = uv; ++loaded; }
+        else if (k == "kCharPosF0Off"               && uv) { o.char_pos_f0 = uv; ++loaded; }
+        else if (k == "kCharActive100Off"           && uv) { o.char_active_100 = uv; ++loaded; }
+        else if (k == "kCharModelMecanimOff"        && uv) { o.char_model_mecanim = uv; ++loaded; }
+        else if (k == "kLocalWeaponRecoilOff"       && uv) { o.local_weapon_recoil = uv; ++loaded; }
+        else if (k == "kRecoilVec2Off"              && uv) { o.recoil_vec2 = uv; ++loaded; }
+        else if (k == "kLocalPitchDegOff"           && uv) { o.local_pitch_deg = uv; ++loaded; }
+        else if (k == "kLocalYawDegOff"             && uv) { o.local_yaw_deg = uv; ++loaded; }
+        else if (k == "kRvaAaConeRadius"            && uv) { o.rva_aa_cone_radius = uv; ++loaded; }
+        else if (k == "kRvaAaPullMult"              && uv) { o.rva_aa_pull_mult = uv; ++loaded; }
+        else if (k == "kRvaAaFrictionStr"           && uv) { o.rva_aa_friction_str = uv; ++loaded; }
+        else if (k == "kRvaAaMaxFriction"           && uv) { o.rva_aa_max_friction = uv; ++loaded; }
+        else if (k == "kRvaAaLockRetention"         && uv) { o.rva_aa_lock_retention = uv; ++loaded; }
+    }
+    o.ini_loaded = (loaded >= 4);
+    return o;
+}
+
+static void SaveConfigToFile(const OverlayConfig& c) {
+    const std::string p_cfg = PathConfigFile();
+    FILE* f = std::fopen(p_cfg.c_str(), "wb");
+    if (!f) { SetToast("Save failed"); return; }
+    std::fprintf(f, "cfg_ver=%d\n", kConfigVersion);
+    std::fprintf(f, "theme_id=%d\nui_alpha=%.3f\nshow_touch_dot=%d\nprotected_layer=%d\npill_mode=%d\nhide_toasts=%d\ntouch_rot=%d\n",
+                 c.theme_id, c.ui_alpha, c.show_touch_dot ? 1 : 0, c.streamproof ? 1 : 0,
+                 c.pill_mode, c.hide_toasts ? 1 : 0, c.touch_rot_override);
+    std::fprintf(f, "esp_style=%d\nplayer_col_id=%d\nbot_col_id=%d\n", c.esp_style, c.player_col_id, c.bot_col_id);
+    std::fprintf(f, "esp_enabled=%d\nesp_box=%d\nesp_box_style=%d\nesp_filled_box=%d\nesp_skeleton=%d\nskel_thick=%.2f\n",
+                 c.esp_enabled ? 1 : 0, c.esp_box ? 1 : 0, c.esp_box_style, c.esp_filled_box ? 1 : 0,
+                 c.esp_skeleton ? 1 : 0, c.skel_thick);
+    std::fprintf(f, "esp_health=%d\nesp_name=%d\nesp_distance=%d\nesp_line=%d\nesp_line_target=%d\n",
+                 c.esp_health ? 1 : 0, c.esp_name ? 1 : 0, c.esp_distance ? 1 : 0,
+                 c.esp_line ? 1 : 0, c.esp_line_target);
+    std::fprintf(f, "esp_count=%d\nesp_alert=%d\nesp_threat_warn=%d\nesp_ffa_all=%d\nthreat_dist_m=%.1f\nmax_dist=%.1f\n",
+                 c.esp_count ? 1 : 0, c.esp_alert ? 1 : 0, c.esp_threat_warn ? 1 : 0, c.esp_ffa_all ? 1 : 0,
+                 c.threat_dist_m, c.max_dist);
+    std::fprintf(f, "crosshair_fov=%d\ncrosshair_type=%d\nfov_radius=%.1f\n",
+                 c.crosshair_fov ? 1 : 0, c.crosshair_type, c.fov_radius);
+    std::fprintf(f, "aa_cone=%.2f\naa_pull=%.2f\naa_fric=%.2f\naa_max_fric=%.2f\naa_lock=%.2f\n",
+                 c.aa_cone_radius, c.aa_pull_mult, c.aa_friction_str, c.aa_max_friction, c.aa_lock_ret);
+    std::fprintf(f, "aim_touch_only=%d\naim_target_bone=%d\naim_smooth=%.2f\nrecoil_reduce=%.2f\n",
+                 c.aim_touch_only ? 1 : 0, c.aim_target_bone, c.aim_smooth, c.recoil_reduce);
+    std::fprintf(f, "radar_enabled=%d\nradar_rotate=%d\nradar_range=%.1f\nradar_size=%.1f\n",
+                 c.radar_enabled ? 1 : 0, c.radar_rotate ? 1 : 0, c.radar_range, c.radar_size);
+    std::fclose(f);
+    SetToast("Config saved");
+}
+
+static void LoadConfigFromFile(OverlayConfig& c) {
+    const std::string p_cfg = PathConfigFile();
+    std::ifstream f(p_cfg);
+    if (!f.is_open()) return;
+    std::unordered_map<std::string, std::string> kv;
+    std::string line;
+    while (std::getline(f, line)) {
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        kv[line.substr(0, eq)] = line.substr(eq + 1);
+    }
+    auto itv = kv.find("cfg_ver");
+    if (itv == kv.end() || std::atoi(itv->second.c_str()) != kConfigVersion) return;
+    auto gi = [&](const char* k, int def) { auto i = kv.find(k); return i == kv.end() ? def : std::atoi(i->second.c_str()); };
+    auto gf = [&](const char* k, float def) { auto i = kv.find(k); return i == kv.end() ? def : std::strtof(i->second.c_str(), nullptr); };
+
+    c.theme_id = std::clamp(gi("theme_id", c.theme_id), 0, THEME_COUNT - 1);
+    c.ui_alpha = std::clamp(gf("ui_alpha", c.ui_alpha), 0.45f, 1.0f);
+    c.show_touch_dot = gi("show_touch_dot", 0) != 0;
+    c.streamproof = gi("protected_layer", 1) != 0;
+    c.pill_mode = std::clamp(gi("pill_mode", 0), 0, 2);
+    c.hide_toasts = gi("hide_toasts", 0) != 0;
+    c.touch_rot_override = std::clamp(gi("touch_rot", -1), -1, 3);
+    c.esp_style = std::clamp(gi("esp_style", 0), 0, 1);
+    c.player_col_id = std::clamp(gi("player_col_id", 0), 0, 4);
+    c.bot_col_id = std::clamp(gi("bot_col_id", 0), 0, 3);
+    c.esp_enabled = gi("esp_enabled", 0) != 0;
+    c.esp_box = gi("esp_box", 0) != 0;
+    c.esp_box_style = std::clamp(gi("esp_box_style", 0), 0, 1);
+    c.esp_filled_box = gi("esp_filled_box", 0) != 0;
+    c.esp_skeleton = gi("esp_skeleton", 0) != 0;
+    c.skel_thick = std::clamp(gf("skel_thick", 1.6f), 1.0f, 3.5f);
+    c.esp_health = gi("esp_health", 0) != 0;
+    c.esp_name = gi("esp_name", 0) != 0;
+    c.esp_distance = gi("esp_distance", 0) != 0;
+    c.esp_line = gi("esp_line", 0) != 0;
+    c.esp_line_target = std::clamp(gi("esp_line_target", 0), 0, 2);
+    c.esp_count = gi("esp_count", 0) != 0;
+    c.esp_alert = gi("esp_alert", 0) != 0;
+    c.esp_threat_warn = gi("esp_threat_warn", 0) != 0;
+    c.esp_ffa_all = gi("esp_ffa_all", 0) != 0;
+    c.threat_dist_m = std::clamp(gf("threat_dist_m", 25.0f), 8.0f, 80.0f);
+    c.max_dist = std::clamp(gf("max_dist", 200.0f), 40.0f, 400.0f);
+    c.crosshair_fov = gi("crosshair_fov", 0) != 0;
+    c.crosshair_type = std::clamp(gi("crosshair_type", 0), 0, 2);
+    c.fov_radius = std::clamp(gf("fov_radius", 135.0f), 40.0f, 350.0f);
+
+    // Strict All-OFF Combat boot (load tuning sliders only, NEVER auto-enable combat writes on boot!)
+    c.aa_native_enabled = false;
+    c.aim_lock_enabled  = false;
+    c.recoil_enabled    = false;
+    c.aa_cone_radius    = std::clamp(gf("aa_cone", 6.5f), 3.0f, 18.0f);
+    c.aa_pull_mult      = std::clamp(gf("aa_pull", 1.8f), 0.5f, 6.0f);
+    c.aa_friction_str   = std::clamp(gf("aa_fric", 0.85f), 0.3f, 2.5f);
+    c.aa_max_friction   = std::clamp(gf("aa_max_fric", 0.72f), 0.30f, 0.85f);
+    c.aa_lock_ret       = std::clamp(gf("aa_lock", 1.20f), 0.5f, 4.0f);
+    c.aim_touch_only    = gi("aim_touch_only", 1) != 0;
+    c.aim_target_bone   = std::clamp(gi("aim_target_bone", 0), 0, 1);
+    c.aim_smooth        = std::clamp(gf("aim_smooth", 0.16f), 0.04f, 0.45f);
+    c.recoil_reduce     = std::clamp(gf("recoil_reduce", 0.65f), 0.0f, 1.0f);
+
+    c.radar_enabled = gi("radar_enabled", 0) != 0;
+    c.radar_rotate  = gi("radar_rotate", 1) != 0;
+    c.radar_range   = std::clamp(gf("radar_range", 90.0f), 30.0f, 220.0f);
+    c.radar_size    = std::clamp(gf("radar_size", 185.0f), 120.0f, 280.0f);
+}
+
+static void ApplyStretchScreenState(bool enable, int preset) {
+    if (!enable) {
+        if (g_eng.stretch_applied.exchange(false)) {
+            g_eng.stretch_active_preset.store(-1);
+            std::system(DC_STR("wm size reset >/dev/null 2>&1").c_str());
+            SetToast("Screen reset");
+        }
+        return;
+    }
+    if (g_eng.stretch_applied.load() && g_eng.stretch_active_preset.load() == preset) return;
+    std::string cmd = DC_STR("wm size 1220x1952 >/dev/null 2>&1");
+    if (preset == 1) cmd = DC_STR("wm size 1220x1626 >/dev/null 2>&1");
+    else if (preset == 2) cmd = DC_STR("wm size 1440x1920 >/dev/null 2>&1");
+    std::system(cmd.c_str());
+    g_eng.stretch_applied.store(true);
+    g_eng.stretch_active_preset.store(preset);
+    SetToast("Stretch applied");
+}
+
+static void ToggleRootScreenRecord() {
+    pid_t cur = g_eng.record_pid.load();
+    if (cur > 0) {
+        kill(cur, SIGINT);
+        int st = 0;
+        waitpid(cur, &st, WNOHANG);
+        g_eng.record_pid.store(-1);
+        SetToast("Recording saved");
+        return;
+    }
+    char out_path[128];
+    const std::string rec_fmt = DC_STR("/sdcard/Movies/VID_%ld.mp4");
+    std::snprintf(out_path, sizeof(out_path), rec_fmt.c_str(), static_cast<long>(std::time(nullptr)));
+    pid_t pid = fork();
+    if (pid == 0) {
+        execlp("screenrecord", "screenrecord", "--time-limit", "180", out_path, static_cast<char*>(nullptr));
+        _exit(127);
+    } else if (pid > 0) {
+        g_eng.record_pid.store(pid);
+        SetToast("Recording started");
+    }
+}
+
+// =========================================================================
+// Touchscreen Evdev Reader Thread
+// =========================================================================
+static int OpenTouchscreenDevice(int& out_min_x, int& out_max_x, int& out_min_y, int& out_max_y, std::string& out_name) {
+    int best_fd = -1;
+    int best_score = -1;
+    DIR* dir = opendir(DC_STR("/dev/input").c_str());
+    if (!dir) return -1;
+    struct dirent* de = nullptr;
+    const std::string input_prefix = DC_STR("/dev/input/");
+    while ((de = readdir(dir)) != nullptr) {
+        if (std::strncmp(de->d_name, "event", 5) != 0) continue;
+        char path[300];
+        std::snprintf(path, sizeof(path), "%s%s", input_prefix.c_str(), de->d_name);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned long ev_bits[(EV_MAX + 31) / 32]{};
+        unsigned long abs_bits[(ABS_MAX + 31) / 32]{};
+        if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0 ||
+            ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) < 0) {
+            close(fd); continue;
+        }
+        auto has_bit = [](const unsigned long* bits, int b) {
+            return (bits[b / (8 * sizeof(unsigned long))] & (1UL << (b % (8 * sizeof(unsigned long))))) != 0UL;
+        };
+        if (!has_bit(abs_bits, ABS_MT_POSITION_X) || !has_bit(abs_bits, ABS_MT_POSITION_Y)) {
+            close(fd); continue;
+        }
+        struct input_absinfo ax{}, ay{};
+        if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ax) < 0 ||
+            ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ay) < 0 ||
+            ax.maximum <= ax.minimum || ay.maximum <= ay.minimum) {
+            close(fd); continue;
+        }
+        char name[128]{};
+        ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
+        int score = 10;
+        std::string nm = name;
+        for (char& ch : nm) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (nm.find("touch") != std::string::npos || nm.find("fts") != std::string::npos || nm.find("goodix") != std::string::npos) score += 20;
+        if (has_bit(abs_bits, ABS_MT_TRACKING_ID)) score += 10;
+        if (score > best_score) {
+            if (best_fd >= 0) close(best_fd);
+            best_fd = fd; best_score = score;
+            out_min_x = ax.minimum; out_max_x = ax.maximum;
+            out_min_y = ay.minimum; out_max_y = ay.maximum;
+            out_name = name[0] ? name : de->d_name;
+        } else {
+            close(fd);
+        }
+    }
+    closedir(dir);
+    return best_fd;
+}
+
+static void TouchThreadMain() {
+    prctl(PR_SET_NAME, "InputReader", 0, 0, 0);
+    int min_x = 0, max_x = 1220, min_y = 0, max_y = 2712;
+    std::string dev_name = "not found";
+    int fd = OpenTouchscreenDevice(min_x, max_x, min_y, max_y, dev_name);
+    { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); g_eng.touch_dev_name = dev_name; }
+    if (fd < 0) return;
+
+    struct MtSlot { bool down = false; int x = 0; int y = 0; bool has_pos = false; };
+    static constexpr int kMaxSlots = 10;
+    MtSlot slots[kMaxSlots]{};
+    int cur_slot = 0;
+    int active_slot = -1;
+    bool active_dirty = false;
+    bool pending_lift = false;
+    int lift_x = 0, lift_y = 0;
+
+    auto map_and_push = [&](int rx, int ry, bool down) {
+        const float nx = std::clamp(static_cast<float>(rx - min_x) / static_cast<float>(std::max(1, max_x - min_x)), 0.0f, 1.0f);
+        const float ny = std::clamp(static_cast<float>(ry - min_y) / static_cast<float>(std::max(1, max_y - min_y)), 0.0f, 1.0f);
+        const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
+        const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
+        int rot = g_eng.display_rot.load(std::memory_order_relaxed);
+        const int rot_ov = g_eng.touch_rot_override.load(std::memory_order_relaxed);
+        if (rot_ov >= 0 && rot_ov <= 3) rot = rot_ov;
+        float sx = nx * sw, sy = ny * sh;
+        if (rot == 1) { sx = ny * sw; sy = (1.0f - nx) * sh; }
+        else if (rot == 2) { sx = (1.0f - nx) * sw; sy = (1.0f - ny) * sh; }
+        else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
+        {
+            std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
+            if (down && !g_eng.touch_queue.empty() && g_eng.touch_queue.back().down &&
+                g_eng.touch_queue.size() >= 2 && g_eng.touch_queue[g_eng.touch_queue.size() - 2].down) {
+                g_eng.touch_queue.back().x = sx;
+                g_eng.touch_queue.back().y = sy;
+            } else if (g_eng.touch_queue.size() < 96) {
+                g_eng.touch_queue.push_back(TouchEvent{ sx, sy, down });
+            }
+            g_eng.touch_active = down;
+            g_eng.last_touch_x = sx;
+            g_eng.last_touch_y = sy;
+        }
+        g_eng.touch_dirty.store(true, std::memory_order_release);
+    };
+
+    while (g_eng.running.load(std::memory_order_relaxed)) {
+        struct pollfd pfd{ fd, POLLIN, 0 };
+        if (poll(&pfd, 1, 50) <= 0) continue;
+        struct input_event evs[64];
+        ssize_t n = read(fd, evs, sizeof(evs));
+        if (n <= 0) continue;
+        const size_t cnt = static_cast<size_t>(n) / sizeof(struct input_event);
+        for (size_t i = 0; i < cnt; ++i) {
+            const auto& e = evs[i];
+            if (e.type == EV_ABS) {
+                if (e.code == ABS_MT_SLOT) {
+                    cur_slot = std::clamp(static_cast<int>(e.value), 0, kMaxSlots - 1);
+                } else if (e.code == ABS_MT_TRACKING_ID) {
+                    if (e.value >= 0) {
+                        const bool was_down = slots[cur_slot].down;
+                        slots[cur_slot].down = true;
+                        if (!was_down || active_slot < 0) {
+                            active_slot = cur_slot;
+                            active_dirty = true;
+                        }
+                    } else {
+                        slots[cur_slot].down = false;
+                        if (cur_slot == active_slot) {
+                            pending_lift = true;
+                            lift_x = slots[cur_slot].x;
+                            lift_y = slots[cur_slot].y;
+                            active_slot = -1;
+                        }
+                    }
+                } else if (e.code == ABS_MT_POSITION_X) {
+                    slots[cur_slot].x = e.value;
+                    slots[cur_slot].has_pos = true;
+                    if (cur_slot == active_slot) active_dirty = true;
+                } else if (e.code == ABS_MT_POSITION_Y) {
+                    slots[cur_slot].y = e.value;
+                    slots[cur_slot].has_pos = true;
+                    if (cur_slot == active_slot) active_dirty = true;
+                }
+            } else if (e.type == EV_KEY && e.code == BTN_TOUCH) {
+                if (e.value == 0) {
+                    if (active_slot >= 0) {
+                        pending_lift = true;
+                        lift_x = slots[active_slot].x;
+                        lift_y = slots[active_slot].y;
+                        active_slot = -1;
+                    }
+                    for (int s = 0; s < kMaxSlots; ++s) slots[s].down = false;
+                }
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                if (pending_lift) {
+                    pending_lift = false;
+                    map_and_push(lift_x, lift_y, false);
+                }
+                if (active_dirty && active_slot >= 0 && slots[active_slot].down && slots[active_slot].has_pos) {
+                    active_dirty = false;
+                    map_and_push(slots[active_slot].x, slots[active_slot].y, true);
+                }
+            }
+        }
+    }
+    close(fd);
+}
+
+
+// =========================================================================
+// Critical Ops (Unity 6000.3.29f1 IL2CPP ARM64) Engine Helpers
+// =========================================================================
+static int32_t FindCopsPidAuto(const RuntimeCopsOffsets& o, std::string& out_pkg) {
+    if (!o.target_pkg.empty()) {
+        int32_t p = byte_mem::Client::FindPidByPackage(o.target_pkg.c_str());
+        if (p > 0) { out_pkg = o.target_pkg; return p; }
+    }
+    const std::string kPkg = DC_STR("com.criticalforceentertainment.criticalops");
+    int32_t p = byte_mem::Client::FindPidByPackage(kPkg.c_str());
+    if (p > 0) { out_pkg = kPkg; return p; }
+    out_pkg.clear();
+    return -1;
+}
+
+static uint64_t FindRealModuleBase(int32_t pid, const char* mod_name) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+    std::ifstream f(path);
+    if (!f.is_open()) return 0;
+
+    const std::string target(mod_name);
+    uint64_t best_base = 0;
+    uint64_t best_span = 0;
+    uint64_t cur_base = 0, cur_end = 0;
+    bool cur_exec = false;
+
+    auto flush = [&]() {
+        if (cur_base != 0 && cur_exec && (cur_end - cur_base) > best_span) {
+            best_span = cur_end - cur_base;
+            best_base = cur_base;
+        }
+        cur_base = 0; cur_end = 0; cur_exec = false;
+    };
+
+    std::string line;
+    while (std::getline(f, line)) {
+        const size_t pos = line.find(target);
+        if (pos == std::string::npos) continue;
+        if (pos > 0 && line[pos - 1] != '/') continue;
+        const size_t end_pos = pos + target.size();
+        if (end_pos < line.size() && line[end_pos] != ' ' && line[end_pos] != '\t' && line[end_pos] != '\r') continue;
+
+        std::istringstream iss(line);
+        std::string rng, perms;
+        if (!(iss >> rng >> perms)) continue;
+        const size_t dash = rng.find('-');
+        if (dash == std::string::npos) continue;
+        const uint64_t s = std::strtoull(rng.substr(0, dash).c_str(), nullptr, 16);
+        const uint64_t e = std::strtoull(rng.substr(dash + 1).c_str(), nullptr, 16);
+        if (cur_base != 0 && (s < cur_end || (s - cur_end) > (64ULL << 20))) flush();
+        if (cur_base == 0) cur_base = s;
+        if (e > cur_end) cur_end = e;
+        if (perms.size() >= 3 && perms[2] == 'x') cur_exec = true;
+    }
+    flush();
+    return best_base;
+}
+
+// Column-major 4x4 matrix multiply: out = A * B (Unity uses column-major: VP = Proj * View)
+static void MulMat4ColMajor(const float A[16], const float B[16], float out[16]) {
+    float r[16]{};
+    for (int col = 0; col < 4; ++col) {
+        for (int row = 0; row < 4; ++row) {
+            r[col * 4 + row] =
+                A[0 * 4 + row] * B[col * 4 + 0] +
+                A[1 * 4 + row] * B[col * 4 + 1] +
+                A[2 * 4 + row] * B[col * 4 + 2] +
+                A[3 * 4 + row] * B[col * 4 + 3];
+        }
+    }
+    std::memcpy(out, r, sizeof(r));
+}
+
+static bool IsPlausibleVPMatrix(const float m[16]) {
+    float abs_sum = 0.0f;
+    int nz = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m[i]) || std::fabs(m[i]) > 1.0e7f) return false;
+        const float a = std::fabs(m[i]);
+        abs_sum += a;
+        if (a > 1.0e-5f) ++nz;
+    }
+    if (nz < 6 || abs_sum < 0.5f) return false;
+    const float w_row = std::fabs(m[3]) + std::fabs(m[7]) + std::fabs(m[11]) + std::fabs(m[15]);
+    return w_row > 0.05f;
+}
+
+static bool SolveCameraWorldPosFromVP(const float m[16], byte_mem::Vec3& out_cam) {
+    const double a00 = m[0], a01 = m[4], a02 = m[8],  b0 = -static_cast<double>(m[12]);
+    const double a10 = m[1], a11 = m[5], a12 = m[9],  b1 = -static_cast<double>(m[13]);
+    const double a20 = m[3], a21 = m[7], a22 = m[11], b2 = -static_cast<double>(m[15]);
+    const double det =
+        a00 * (a11 * a22 - a12 * a21) -
+        a01 * (a10 * a22 - a12 * a20) +
+        a02 * (a10 * a21 - a11 * a20);
+    if (!std::isfinite(det) || std::fabs(det) < 1e-4) return false;
+
+    const double det_x = b0 * (a11 * a22 - a12 * a21) - a01 * (b1 * a22 - a12 * b2) + a02 * (b1 * a21 - a11 * b2);
+    const double det_y = a00 * (b1 * a22 - a12 * b2) - b0 * (a10 * a22 - a12 * a20) + a02 * (a10 * b2 - b1 * a20);
+    const double det_z = a00 * (a11 * b2 - b1 * a21) - a01 * (a10 * b2 - b1 * a20) + b0 * (a10 * a21 - a11 * a20);
+
+    byte_mem::Vec3 cam{
+        static_cast<float>(det_x / det),
+        static_cast<float>(det_y / det),
+        static_cast<float>(det_z / det)
+    };
+    if (!IsPlausibleWorldCoord(cam)) return false;
+    out_cam = cam;
+    return true;
+}
+
+static bool WorldToScreenVP(const float m[16], const byte_mem::Vec3& p, float sw, float sh,
+                            float& out_x, float& out_y, float* out_w = nullptr) {
+    const float cx = p.x * m[0] + p.y * m[4] + p.z * m[8]  + m[12];
+    const float cy = p.x * m[1] + p.y * m[5] + p.z * m[9]  + m[13];
+    const float cw = p.x * m[3] + p.y * m[7] + p.z * m[11] + m[15];
+    if (out_w) *out_w = cw;
+    if (!std::isfinite(cw) || cw < 0.05f) return false;
+    const float inv_w = 1.0f / cw;
+    const float ndc_x = cx * inv_w;
+    const float ndc_y = cy * inv_w;
+    if (!std::isfinite(ndc_x) || !std::isfinite(ndc_y)) return false;
+    out_x = (ndc_x + 1.0f) * 0.5f * sw;
+    out_y = (1.0f - ndc_y) * 0.5f * sh;
+    return true;
+}
+
+// Read live VP from native UnityEngine.Camera* (W2C +0x70 * Proj +0xB0, or PrevVP +0x5C8 fallback)
+static bool ReadNativeCameraVP(const byte_mem::Client& cli, uint64_t native_cam,
+                               uint64_t w2c_off, uint64_t proj_off, uint64_t prev_vp_off,
+                               float out_vp[16], int& out_src) {
+    if (!byte_mem::Client::IsLikelyUserPtr(native_cam)) return false;
+    float w2c[16]{}, proj[16]{};
+    if (cli.ReadRaw(native_cam + w2c_off, w2c, sizeof(w2c)) &&
+        cli.ReadRaw(native_cam + proj_off, proj, sizeof(proj))) {
+        float vp[16]{};
+        MulMat4ColMajor(proj, w2c, vp);
+        if (IsPlausibleVPMatrix(vp)) {
+            std::memcpy(out_vp, vp, sizeof(vp));
+            out_src = 1;
+            return true;
+        }
+    }
+    float pvp[16]{};
+    if (prev_vp_off != 0 && cli.ReadRaw(native_cam + prev_vp_off, pvp, sizeof(pvp)) && IsPlausibleVPMatrix(pvp)) {
+        std::memcpy(out_vp, pvp, sizeof(pvp));
+        out_src = 2;
+        return true;
+    }
+    return false;
+}
+
+// Unity 6000.3.29f1 TransformAccessReadOnly external position reconstructor (Stage 9 verified)
+static bool ReadUnity6000TransformPos(const byte_mem::Client& cli, uint64_t managed_tr,
+                                      const RuntimeCopsOffsets& co, byte_mem::Vec3& out_pos) {
+    managed_tr = byte_mem::Client::UntagUserPtr(managed_tr);
+    if (!byte_mem::Client::IsLikelyUserPtr(managed_tr)) return false;
+    uint64_t native_tr = 0;
+    if (!cli.Read<uint64_t>(managed_tr + 0x10ULL, native_tr)) return false;
+    native_tr = byte_mem::Client::UntagUserPtr(native_tr);
+    if (!byte_mem::Client::IsLikelyUserPtr(native_tr)) return false;
+
+    uint64_t tr_data = 0;
+    int32_t index = -1;
+    if (!cli.Read<uint64_t>(native_tr + co.tr_access_off, tr_data)) return false;
+    if (!cli.Read<int32_t>(native_tr + co.tr_access_off + 8ULL, index)) return false;
+    tr_data = byte_mem::Client::UntagUserPtr(tr_data);
+    if (!byte_mem::Client::IsLikelyUserPtr(tr_data) || index < 0 || index > 65535) return false;
+
+    uint64_t p_matrices = 0, p_indices = 0;
+    if (!cli.Read<uint64_t>(tr_data + co.tr_matrices_off, p_matrices)) return false;
+    if (!cli.Read<uint64_t>(tr_data + co.tr_indices_off, p_indices)) return false;
+    p_matrices = byte_mem::Client::UntagUserPtr(p_matrices);
+    p_indices  = byte_mem::Client::UntagUserPtr(p_indices);
+    if (!byte_mem::Client::IsLikelyUserPtr(p_matrices) || !byte_mem::Client::IsLikelyUserPtr(p_indices)) return false;
+
+    byte_mem::UnityMatrix34 cur_mat{};
+    if (!cli.ReadRaw(p_matrices + static_cast<uint64_t>(index) * co.tr_matrix_stride, &cur_mat, sizeof(cur_mat))) return false;
+    byte_mem::Vec3 result{ cur_mat.vec0.x, cur_mat.vec0.y, cur_mat.vec0.z };
+    int32_t parent_idx = -1;
+    if (!cli.Read<int32_t>(p_indices + static_cast<uint64_t>(index) * sizeof(int32_t), parent_idx)) return false;
+
+    int hops = 0;
+    while (parent_idx >= 0 && parent_idx < 65536 && hops < 64) {
+        byte_mem::UnityMatrix34 pm{};
+        if (!cli.ReadRaw(p_matrices + static_cast<uint64_t>(parent_idx) * co.tr_matrix_stride, &pm, sizeof(pm))) return false;
+        const float sx = result.x * pm.vec2.x;
+        const float sy = result.y * pm.vec2.y;
+        const float sz = result.z * pm.vec2.z;
+        const float qx = pm.vec1.x, qy = pm.vec1.y, qz = pm.vec1.z, qw = pm.vec1.w;
+        const float tx = 2.0f * (qy * sz - qz * sy);
+        const float ty = 2.0f * (qz * sx - qx * sz);
+        const float tz = 2.0f * (qx * sy - qy * sx);
+        result.x = pm.vec0.x + sx + qw * tx + (qy * tz - qz * ty);
+        result.y = pm.vec0.y + sy + qw * ty + (qz * tx - qx * tz);
+        result.z = pm.vec0.z + sz + qw * tz + (qx * ty - qy * tx);
+        int32_t next_idx = -1;
+        if (!cli.Read<int32_t>(p_indices + static_cast<uint64_t>(parent_idx) * sizeof(int32_t), next_idx)) return false;
+        if (next_idx == parent_idx) break;
+        parent_idx = next_idx;
+        ++hops;
+    }
+    if (!IsPlausibleWorldCoord(result)) return false;
+    out_pos = result;
+    return true;
+}
+
+// Build proportional 3D humanoid skeleton from live head + root (augmented by camera right vector)
+static void BuildHumanoidSkeleton3D(const byte_mem::Vec3& head, const byte_mem::Vec3& root,
+                                    const byte_mem::Vec3& cam_pos, EnemySnap& e) {
+    const float h = std::clamp(head.y - root.y, 0.9f, 2.2f);
+    // Compute horizontal right vector orthogonal to target->cam direction
+    float fx = cam_pos.x - root.x;
+    float fz = cam_pos.z - root.z;
+    const float flen = std::sqrt(fx * fx + fz * fz);
+    float rx = 1.0f, rz = 0.0f;
+    if (flen > 0.05f) { rx = -fz / flen; rz = fx / flen; }
+
+    const float shW = h * 0.145f;
+    const float elW = h * 0.185f;
+    const float haW = h * 0.210f;
+    const float hpW = h * 0.085f;
+    const float knW = h * 0.095f;
+    const float ftW = h * 0.105f;
+
+    auto pt = [&](float frac_y, float side) -> byte_mem::Vec3 {
+        const float bx = root.x + (head.x - root.x) * frac_y;
+        const float bz = root.z + (head.z - root.z) * frac_y;
+        return byte_mem::Vec3{ bx + rx * side, root.y + h * frac_y, bz + rz * side };
+    };
+
+    const byte_mem::Vec3 neck  = pt(0.86f, 0.0f);
+    const byte_mem::Vec3 chest = pt(0.72f, 0.0f);
+    const byte_mem::Vec3 hips  = pt(0.50f, 0.0f);
+    const byte_mem::Vec3 lSh   = pt(0.82f, -shW);
+    const byte_mem::Vec3 rSh   = pt(0.82f, +shW);
+    const byte_mem::Vec3 lEl   = pt(0.65f, -elW);
+    const byte_mem::Vec3 rEl   = pt(0.65f, +elW);
+    const byte_mem::Vec3 lHa   = pt(0.50f, -haW);
+    const byte_mem::Vec3 rHa   = pt(0.50f, +haW);
+    const byte_mem::Vec3 lHp   = pt(0.49f, -hpW);
+    const byte_mem::Vec3 rHp   = pt(0.49f, +hpW);
+    const byte_mem::Vec3 lKn   = pt(0.26f, -knW);
+    const byte_mem::Vec3 rKn   = pt(0.26f, +knW);
+    const byte_mem::Vec3 lFt   = pt(0.02f, -ftW);
+    const byte_mem::Vec3 rFt   = pt(0.02f, +ftW);
+
+    int n = 0;
+    auto seg = [&](const byte_mem::Vec3& a, const byte_mem::Vec3& b) {
+        if (n < kMaxSkelSegs) e.skel[n++] = BoneSeg3D{ a, b };
+    };
+    seg(head, neck);
+    seg(neck, chest);
+    seg(chest, hips);
+    seg(neck, lSh); seg(lSh, lEl); seg(lEl, lHa);
+    seg(neck, rSh); seg(rSh, rEl); seg(rEl, rHa);
+    seg(hips, lHp); seg(lHp, lKn); seg(lKn, lFt);
+    seg(hips, rHp); seg(rHp, rKn); seg(rKn, rFt);
+    e.skel_cnt = n;
+}
+
+static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
+    const std::string p = PathProbeOut();
+    FILE* f = std::fopen(p.c_str(), "wb");
+    if (!f) { SetToast("Diag write failed"); return; }
+    std::fprintf(f, "=== Live Diagnostic Probe ===\n");
+    std::fprintf(f, "PID          : %d (%s)\n", ws.cops_pid, ws.pkg_name.c_str());
+    std::fprintf(f, "mod_a        : 0x%016llx\n", static_cast<unsigned long long>(ws.il2cpp_base));
+    std::fprintf(f, "mod_b        : 0x%016llx\n", static_cast<unsigned long long>(ws.unity_base));
+    std::fprintf(f, "MasterInst   : 0x%016llx\n", static_cast<unsigned long long>(ws.master_inst));
+    std::fprintf(f, "CameraMgr    : 0x%016llx (StaticFields=0x%016llx)\n",
+                 static_cast<unsigned long long>(ws.cam_mgr),
+                 static_cast<unsigned long long>(ws.cam_static_fields));
+    std::fprintf(f, "NativeCam    : 0x%016llx (vp_src=%d has_vp=%d)\n",
+                 static_cast<unsigned long long>(ws.native_cam), ws.vp_source, ws.has_vp ? 1 : 0);
+    std::fprintf(f, "CharDictMgr  : 0x%016llx (LocalChar=0x%016llx pid=%d team=%d)\n",
+                 static_cast<unsigned long long>(ws.char_dict_mgr),
+                 static_cast<unsigned long long>(ws.local_char), ws.local_pid, ws.local_team);
+    std::fprintf(f, "Profile INI  : %s (%s)\n", ws.ini_loaded ? "LOADED" : "DEFAULTS", ws.ini_ver.c_str());
+    std::fprintf(f, "AA COW       : %s (drv=%d slots=%d)\n", ws.aa_diag.c_str(), ws.drv_has_cow ? 1 : 0, ws.aa_patched_cnt);
+    std::fprintf(f, "Entities     : %zu (dict_raw=%d drop_inact=%d drop_team=%d drop_pos=%d drop_dist=%d)\n",
+                 ws.enemies.size(), ws.raw_dict_cnt, ws.drop_inactive, ws.drop_team, ws.drop_pos, ws.drop_dist);
+    for (size_t i = 0; i < ws.enemies.size(); ++i) {
+        const auto& e = ws.enemies[i];
+        std::fprintf(f, "  [%zu] id=%d team=%d dist=%.1fm head=(%.2f,%.2f,%.2f) root=(%.2f,%.2f,%.2f)\n",
+                     i, e.player_id, e.team_id, e.dist, e.head.x, e.head.y, e.head.z, e.root.x, e.root.y, e.root.z);
+    }
+    std::fclose(f);
+    SetToast("Saved diag log");
+}
+
+// =========================================================================
+// Native 5-Getter COW AimAssistConfigTouch Manager (libil2cpp.so)
+//   - All 5 Stage-9 verified 104-byte float getters patched with 16-byte ARM64 stub
+//   - Strictly OFF on boot; auto-restores all 5 vanilla 16-byte buffers on OFF/Panic/Exit
+//   - Hard-clamps MaxFriction <= 0.85f so aim never freezes!
+// =========================================================================
+#ifdef BYTE_NO_TEXT_PATCH
+
+struct CopsNativeAimAssistState {
+    bool patched = false;
+    int drv_has_cow = 0;
+    int patched_cnt = 0;
+    std::string diag = "DISABLED (RO BUILD)";
+    void ClearForDeadProcess() { patched = false; patched_cnt = 0; diag = "DISABLED (RO BUILD)"; }
+    void Restore(const byte_mem::Client&) { patched = false; patched_cnt = 0; diag = "DISABLED (RO BUILD)"; }
+    void Tick(const byte_mem::Client&, const RuntimeCopsOffsets&, const OverlayConfig&, int32_t, uint64_t) {
+        patched = false; patched_cnt = 0; diag = "DISABLED (RO BUILD)";
+    }
+};
+
+#else
+
+struct CopsNativeAimAssistState {
+    struct Slot {
+        bool active = false;
+        uint64_t va = 0;
+        uint64_t rva = 0;
+        float applied_val = 0.0f;
+        uint8_t orig_bytes[16]{};
+    };
+
+    bool patched = false;
+    int32_t patched_pid = -1;
+    int drv_has_cow = -1;
+    bool warned_no_cow = false;
+    int patched_cnt = 0;
+    Slot slots[5]{};
+    std::string diag = "VANILLA";
+
+    static void EncodeReturnFloatStub(float val, uint32_t out_insns[4]) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(bits));
+        const uint32_t lo16 = bits & 0xFFFFU;
+        const uint32_t hi16 = (bits >> 16) & 0xFFFFU;
+        out_insns[0] = 0x52800000U | (lo16 << 5); // movz w0, #lo16
+        out_insns[1] = 0x72A00000U | (hi16 << 5); // movk w0, #hi16, lsl #16
+        out_insns[2] = 0x1E270000U;               // fmov s0, w0
+        out_insns[3] = 0xD65F03C0U;               // ret
+    }
+
+    static bool IsOurStub(const uint8_t bytes[16]) {
+        uint32_t w[4]{};
+        std::memcpy(w, bytes, 16);
+        return ((w[0] & 0xFFE0001FU) == 0x52800000U) &&
+               ((w[1] & 0xFFE0001FU) == 0x72A00000U) &&
+               (w[2] == 0x1E270000U) &&
+               (w[3] == 0xD65F03C0U);
+    }
+
+    void ClearForDeadProcess() {
+        patched = false;
+        patched_pid = -1;
+        patched_cnt = 0;
+        for (auto& s : slots) { s = Slot{}; }
+        diag = "VANILLA";
+    }
+
+    void Restore(const byte_mem::Client& cli) {
+        if (!patched && patched_cnt == 0) return;
+        if (cli.IsOpen() && cli.TargetPid() == patched_pid) {
+            for (auto& s : slots) {
+                if (s.active && s.va != 0) {
+                    cli.WriteTextPatch(s.va, s.orig_bytes, sizeof(s.orig_bytes));
+                }
+            }
+        }
+        ClearForDeadProcess();
+    }
+
+    void Tick(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, const OverlayConfig& cfg,
+              int32_t pid, uint64_t il2cpp_base) {
+        if (drv_has_cow < 0 && cli.IsOpen()) drv_has_cow = cli.HasTextPatch() ? 1 : 0;
+        if ((patched || patched_cnt > 0) && pid != patched_pid) ClearForDeadProcess();
+
+        if (!cfg.aa_native_enabled) {
+            warned_no_cow = false;
+            if (patched || patched_cnt > 0) Restore(cli);
+            else diag = (drv_has_cow == 0) ? "DRV UPDATE" : "VANILLA";
+            return;
+        }
+        if (pid <= 0 || il2cpp_base == 0 || !cli.IsOpen()) { diag = "WAITING"; return; }
+        if (drv_has_cow != 1) {
+            diag = "DRV UPDATE";
+            if (!warned_no_cow) {
+                warned_no_cow = true;
+                SetToast("Driver COW support required", 3000);
+            }
+            return;
+        }
+
+        const uint64_t rvas[5] = {
+            co.rva_aa_cone_radius,
+            co.rva_aa_pull_mult,
+            co.rva_aa_friction_str,
+            co.rva_aa_max_friction,
+            co.rva_aa_lock_retention
+        };
+        const float vals[5] = {
+            std::clamp(cfg.aa_cone_radius, 3.0f, 18.0f),
+            std::clamp(cfg.aa_pull_mult,   0.5f, 6.0f),
+            std::clamp(cfg.aa_friction_str, 0.3f, 2.5f),
+            std::clamp(cfg.aa_max_friction, 0.30f, 0.85f), // Hard <=0.85f cap!
+            std::clamp(cfg.aa_lock_ret,    0.5f, 4.0f)
+        };
+
+        int ok_cnt = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (rvas[i] == 0) continue;
+            Slot& s = slots[i];
+            if (s.active && std::fabs(s.applied_val - vals[i]) < 0.005f) {
+                ++ok_cnt;
+                continue;
+            }
+            const uint64_t va = il2cpp_base + rvas[i];
+            if (!s.active) {
+                uint8_t cur[16]{};
+                if (!cli.ReadTextPatch(va, cur, sizeof(cur))) continue;
+                bool all_zero = true;
+                for (uint8_t b : cur) if (b != 0) { all_zero = false; break; }
+                if (all_zero) continue;
+                if (!IsOurStub(cur)) std::memcpy(s.orig_bytes, cur, sizeof(cur));
+                s.va = va;
+                s.rva = rvas[i];
+            }
+            uint32_t stub[4]{};
+            EncodeReturnFloatStub(vals[i], stub);
+            if (!cli.WriteTextPatch(s.va, stub, sizeof(stub))) continue;
+            uint32_t ver[4]{};
+            if (!cli.ReadTextPatch(s.va, ver, sizeof(ver)) || std::memcmp(stub, ver, sizeof(stub)) != 0) continue;
+            s.active = true;
+            s.applied_val = vals[i];
+            ++ok_cnt;
+        }
+
+        patched_pid = pid;
+        patched_cnt = ok_cnt;
+        patched = (ok_cnt > 0);
+        char db[64];
+        std::snprintf(db, sizeof(db), patched ? "ACTIVE (%d/5) Cone=%.1f Pull=%.1f" : "PATCH FAIL",
+                      ok_cnt, vals[0], vals[1]);
+        diag = db;
+    }
+};
+
+#endif /* BYTE_NO_TEXT_PATCH */
+
+// =========================================================================
+// External Soft Aimlock (Critical Ops Euler Pitch/Yaw on LocalPlayerCharacter)
+//   - Pitch @ +0x274 [-85, +85] (negative = UP), Yaw @ +0x278 [-180, +180] (positive = RIGHT)
+//   - Layer 4 humanization: touch-only filter, 140ms dwell timer, ease-out gain, +/-7% micro-jitter
+// =========================================================================
+static float WrapDeg180(float a) {
+    while (a >  180.0f) a -= 360.0f;
+    while (a < -180.0f) a += 360.0f;
+    return a;
+}
+
+static bool TickCopsSoftAimlock(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
+                                const OverlayConfig& cfg, const WorldSnapshot& ws, bool is_touching) {
+    static uint64_t last_target_pawn = 0;
+    static std::chrono::steady_clock::time_point dwell_until{};
+    if (!cfg.aim_lock_enabled || !ws.has_vp || ws.enemies.empty()) { last_target_pawn = 0; return false; }
+    if (cfg.aim_touch_only && !is_touching) { last_target_pawn = 0; return false; }
+    if (!byte_mem::Client::IsLikelyUserPtr(ws.local_char)) { last_target_pawn = 0; return false; }
+
+    const byte_mem::Vec3 eye = ws.has_cam_pos ? ws.cam_pos :
+                               (ws.has_local_pos ? byte_mem::Vec3{ ws.local_pos.x, ws.local_pos.y + 1.55f, ws.local_pos.z } : byte_mem::Vec3{});
+    if (!IsPlausibleWorldCoord(eye)) return false;
+
+    const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
+    const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
+    if (sw <= 10.0f || sh <= 10.0f) return false;
+    const float S = std::clamp(std::min(sw, sh) / 720.0f, 0.85f, 1.55f);
+    const float cx = sw * 0.5f, cy = sh * 0.5f;
+    const float max_r = std::clamp(cfg.fov_radius * S, 30.0f, std::max(sw, sh) * 0.6f);
+    const float max_r2 = max_r * max_r;
+
+    const EnemySnap* best = nullptr;
+    byte_mem::Vec3 best_pt{};
+    float best_d2 = max_r2;
+
+    for (const auto& e : ws.enemies) {
+        if (e.is_bot && !cfg.esp_ffa_all) continue;
+        byte_mem::Vec3 aim_pt = e.head;
+        if (cfg.aim_target_bone == 1) {
+            aim_pt = byte_mem::Vec3{ (e.head.x + e.root.x) * 0.5f, e.head.y - 0.34f, (e.head.z + e.root.z) * 0.5f };
+        }
+        float sx = 0, sy = 0;
+        if (!WorldToScreenVP(ws.vp, aim_pt, sw, sh, sx, sy)) continue;
+        const float dx = sx - cx, dy = sy - cy;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) { best_d2 = d2; best = &e; best_pt = aim_pt; }
+    }
+    if (!best) { last_target_pawn = 0; return false; }
+
+    // 140ms target-switch dwell timer
+    const auto now_tp = std::chrono::steady_clock::now();
+    if (best->pawn != last_target_pawn) {
+        last_target_pawn = best->pawn;
+        dwell_until = now_tp + std::chrono::milliseconds(140);
+        return false;
+    }
+    if (now_tp < dwell_until) return false;
+
+    const float dx = best_pt.x - eye.x;
+    const float dy = best_pt.y - eye.y;
+    const float dz = best_pt.z - eye.z;
+    const float horiz = std::sqrt(dx * dx + dz * dz);
+    if (!std::isfinite(horiz) || horiz < 0.1f) return false;
+
+    const float tgt_yaw   = std::atan2(dx, dz) * kRad2Deg;
+    const float tgt_pitch = std::clamp(-std::atan2(dy, horiz) * kRad2Deg, -85.0f, 85.0f);
+
+    float cur_pitch = 0.0f, cur_yaw = 0.0f;
+    if (!cli.Read<float>(ws.local_char + co.local_pitch_deg, cur_pitch) ||
+        !cli.Read<float>(ws.local_char + co.local_yaw_deg,   cur_yaw)) return false;
+    if (!std::isfinite(cur_pitch) || !std::isfinite(cur_yaw)) return false;
+    if (std::fabs(cur_pitch) > 95.0f || std::fabs(cur_yaw) > 720.0f) return false;
+
+    const float dyaw   = WrapDeg180(tgt_yaw - WrapDeg180(cur_yaw));
+    const float dpitch = tgt_pitch - cur_pitch;
+    const float ang_deg = std::sqrt(dyaw * dyaw + dpitch * dpitch);
+    if (ang_deg < 0.08f || ang_deg > 75.0f) return false;
+
+    const float ease = std::clamp(ang_deg / 14.0f, 0.18f, 1.0f);
+    static std::mt19937 jrng(static_cast<uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+    static std::uniform_real_distribution<float> jdist(0.93f, 1.07f);
+    const float gain = std::clamp(cfg.aim_smooth * ease * jdist(jrng), 0.0f, 0.45f);
+
+    const float next_pitch = std::clamp(cur_pitch + dpitch * gain, -85.0f, 85.0f);
+    const float next_yaw   = cur_yaw + dyaw * gain;
+
+    const bool w1 = cli.WriteRaw(ws.local_char + co.local_pitch_deg, &next_pitch, sizeof(next_pitch));
+    const bool w2 = cli.WriteRaw(ws.local_char + co.local_yaw_deg,   &next_yaw,   sizeof(next_yaw));
+    return w1 && w2;
+}
+
+static bool TickCopsRecoilDampener(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
+                                   const OverlayConfig& cfg, const WorldSnapshot& ws) {
+    if (!cfg.recoil_enabled || cfg.recoil_reduce <= 0.01f) return false;
+    if (!byte_mem::Client::IsLikelyUserPtr(ws.local_char)) return false;
+    uint64_t rec_obj = 0;
+    if (!cli.Read<uint64_t>(ws.local_char + co.local_weapon_recoil, rec_obj)) return false;
+    rec_obj = byte_mem::Client::UntagUserPtr(rec_obj);
+    if (!byte_mem::Client::IsLikelyUserPtr(rec_obj)) return false;
+    float rv[2]{};
+    if (!cli.ReadRaw(rec_obj + co.recoil_vec2, rv, sizeof(rv))) return false;
+    if (!std::isfinite(rv[0]) || !std::isfinite(rv[1])) return false;
+    if (std::fabs(rv[0]) < 1e-4f && std::fabs(rv[1]) < 1e-4f) return false;
+    if (std::fabs(rv[0]) > 60.0f || std::fabs(rv[1]) > 60.0f) return false;
+    const float keep = std::clamp(1.0f - cfg.recoil_reduce, 0.0f, 1.0f);
+    rv[0] *= keep;
+    rv[1] *= keep;
+    return cli.WriteRaw(rec_obj + co.recoil_vec2, rv, sizeof(rv));
+}
+
+// =========================================================================
+// Background Kernel Memory Reader Thread (~100Hz active, zero-poll All-OFF)
+// =========================================================================
+struct CopsDictEntry {
+    int32_t hash_code;
+    int32_t next;
+    int32_t key;
+    int32_t pad;
+    uint64_t value;
+};
+static_assert(sizeof(CopsDictEntry) == 24, "Unexpected CopsDictEntry size");
+
+static void ReaderThreadMain() {
+    prctl(PR_SET_NAME, "Binder:2", 0, 0, 0);
+    byte_mem::Client cli;
+    if (!cli.Open(g_eng.dev_path)) {
+        const std::string fb = DC_STR("/dev/diag_ipc0");
+        if (!cli.Open(fb)) return;
+    }
+
+    // Layer 4: publish dup'd fd once for RenderThread's cam_cli to AdoptFd
+    if (cli.IsOpen()) {
+        const int shared = cli.DupFd();
+        if (shared >= 0) {
+            const int prev = g_eng.shared_drv_fd.exchange(shared, std::memory_order_acq_rel);
+            if (prev >= 0) ::close(prev);
+        }
+    }
+    if (cli.IsOpen() && cli.IsSealed()) {
+        g_eng.hook_sealed.store(true, std::memory_order_release);
+    }
+
+    RuntimeCopsOffsets co = LoadCopsOffsetsIni(kCopsOffsetsIniPath().c_str());
+    g_eng.active_w2c_off.store(co.native_cam_w2c, std::memory_order_relaxed);
+    g_eng.active_proj_off.store(co.native_cam_proj, std::memory_order_relaxed);
+    g_eng.active_prev_vp_off.store(co.native_cam_prev_vp, std::memory_order_relaxed);
+    if (co.ini_loaded) SetToast("C-OPS profile loaded");
+
+    int32_t cached_pid = -1;
+    std::string cached_pkg;
+    uint64_t cached_il2cpp = 0;
+    uint64_t cached_unity = 0;
+    int pid_tick = 0;
+    bool was_idle = false;
+    auto last_telem_tp = std::chrono::steady_clock::now();
+
+    struct VelTrack {
+        byte_mem::Vec3 pos{};
+        byte_mem::Vec3 vel{};
+        std::chrono::steady_clock::time_point tp{};
+        uint32_t last_seen = 0;
+    };
+    std::unordered_map<uint64_t, VelTrack> vel_map;
+    uint32_t frame_seq = 0;
+    CopsNativeAimAssistState aa_state{};
+
+    while (g_eng.running.load(std::memory_order_relaxed)) {
+        const auto loop_start = std::chrono::steady_clock::now();
+        ++frame_seq;
+        OverlayConfig cfg{};
+        { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
+        g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
+        g_eng.touch_rot_override.store(cfg.touch_rot_override, std::memory_order_relaxed);
+
+        if (g_eng.seal_hook_req.exchange(false, std::memory_order_acq_rel)) {
+            if (cli.IsOpen() && cli.SealHandshake()) {
+                g_eng.hook_sealed.store(true, std::memory_order_release);
+                SetToast("Kernel hook sealed", 2400);
+            } else {
+                SetToast("Seal failed (no active fd?)", 2400);
+            }
+        }
+
+        if (g_eng.reload_ini_req.exchange(false, std::memory_order_acq_rel)) {
+            co = LoadCopsOffsetsIni(kCopsOffsetsIniPath().c_str());
+            g_eng.active_w2c_off.store(co.native_cam_w2c, std::memory_order_relaxed);
+            g_eng.active_proj_off.store(co.native_cam_proj, std::memory_order_relaxed);
+            g_eng.active_prev_vp_off.store(co.native_cam_prev_vp, std::memory_order_relaxed);
+            SetToast(co.ini_loaded ? "Reloaded C-OPS profile" : "Reloaded (built-in defaults)");
+        }
+
+        const bool dump_req = g_eng.dump_probe_req.load(std::memory_order_relaxed);
+        const bool want_read = cfg.esp_enabled || cfg.radar_enabled || cfg.esp_threat_warn ||
+                               cfg.aa_native_enabled || aa_state.patched ||
+                               cfg.aim_lock_enabled || cfg.recoil_enabled || dump_req;
+        const bool want_telem = cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2);
+
+        if (!want_read && !want_telem) {
+            if (!was_idle) {
+                was_idle = true;
+                WorldSnapshot empty{};
+                empty.cops_pid = cached_pid;
+                empty.pkg_name = cached_pkg;
+                empty.il2cpp_base = cached_il2cpp;
+                empty.unity_base = cached_unity;
+                empty.ini_loaded = co.ini_loaded;
+                empty.ini_ver = co.game_ver;
+                empty.status = "Idle (All OFF)";
+                { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(empty); }
+            }
+            for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
+                if (g_eng.cfg_dirty.exchange(false, std::memory_order_acq_rel) ||
+                    g_eng.dump_probe_req.load(std::memory_order_relaxed) ||
+                    g_eng.reload_ini_req.load(std::memory_order_relaxed) ||
+                    g_eng.seal_hook_req.load(std::memory_order_relaxed)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            continue;
+        }
+        was_idle = false;
+
+        if (!want_read && want_telem) {
+            if (std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_telem_tp).count() < 500) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                continue;
+            }
+            last_telem_tp = loop_start;
+        }
+
+        if (cached_pid <= 0 || cached_il2cpp == 0 || cached_unity == 0 || (++pid_tick % 120) == 0) {
+            std::string found_pkg;
+            const int32_t np = FindCopsPidAuto(co, found_pkg);
+            if (np != cached_pid) {
+                aa_state.ClearForDeadProcess();
+                cached_pid = np;
+                cached_pkg = found_pkg;
+                cached_il2cpp = 0;
+                cached_unity = 0;
+                vel_map.clear();
+            }
+            if (cached_pid > 0) {
+                cli.SetTargetPid(cached_pid);
+                if (cached_il2cpp == 0) cached_il2cpp = FindRealModuleBase(cached_pid, DC_STR("libil2cpp.so").c_str());
+                if (cached_unity  == 0) cached_unity  = FindRealModuleBase(cached_pid, DC_STR("libunity.so").c_str());
+            }
+        }
+
+        WorldSnapshot ws{};
+        ws.cops_pid = cached_pid;
+        ws.pkg_name = cached_pkg;
+        ws.il2cpp_base = cached_il2cpp;
+        ws.unity_base = cached_unity;
+        ws.ini_loaded = co.ini_loaded;
+        ws.ini_ver = co.game_ver;
+        ws.snap_tp = loop_start;
+
+        if (cached_pid <= 0 || cached_il2cpp == 0) {
+            ws.status = (cached_pid <= 0) ? "Waiting for target..." : "Resolving modules...";
+            { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(ws); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            continue;
+        }
+
+        // 1. Native 5-Getter COW AimAssistConfigTouch Manager
+        aa_state.Tick(cli, co, cfg, cached_pid, cached_il2cpp);
+        ws.aa_native_active = aa_state.patched;
+        ws.drv_has_cow      = (aa_state.drv_has_cow == 1);
+        ws.aa_patched_cnt   = aa_state.patched_cnt;
+        ws.aa_diag          = aa_state.diag;
+
+        // 2. Resolve MasterSingleton -> CameraManager + CharacterDictMgr
+        uint64_t ms_klass = 0, ms_sf = 0, master = 0;
+        if (cli.Read<uint64_t>(cached_il2cpp + co.rva_master_singleton_ti, ms_klass)) {
+            ms_klass = byte_mem::Client::UntagUserPtr(ms_klass);
+            if (byte_mem::Client::IsLikelyUserPtr(ms_klass) &&
+                cli.Read<uint64_t>(ms_klass + co.il2cpp_static_fields, ms_sf)) {
+                ms_sf = byte_mem::Client::UntagUserPtr(ms_sf);
+                if (byte_mem::Client::IsLikelyUserPtr(ms_sf) &&
+                    cli.Read<uint64_t>(ms_sf + co.master_static_inst, master)) {
+                    master = byte_mem::Client::UntagUserPtr(master);
+                    if (byte_mem::Client::IsLikelyUserPtr(master)) ws.master_inst = master;
+                }
+            }
+        }
+
+        if (ws.master_inst != 0) {
+            uint64_t cm = 0, cdm = 0;
+            if (cli.Read<uint64_t>(ws.master_inst + co.master_cam_mgr, cm)) {
+                cm = byte_mem::Client::UntagUserPtr(cm);
+                if (byte_mem::Client::IsLikelyUserPtr(cm)) ws.cam_mgr = cm;
+            }
+            if (cli.Read<uint64_t>(ws.master_inst + co.master_char_dict_mgr, cdm)) {
+                cdm = byte_mem::Client::UntagUserPtr(cdm);
+                if (byte_mem::Client::IsLikelyUserPtr(cdm)) ws.char_dict_mgr = cdm;
+            }
+        }
+
+        // 3. CameraManager static_fields + Native UnityEngine.Camera* -> 3-Tier Live VP
+        uint64_t cm_klass = 0, cm_sf = 0;
+        if (cli.Read<uint64_t>(cached_il2cpp + co.rva_camera_manager_ti, cm_klass)) {
+            cm_klass = byte_mem::Client::UntagUserPtr(cm_klass);
+            if (byte_mem::Client::IsLikelyUserPtr(cm_klass) &&
+                cli.Read<uint64_t>(cm_klass + co.il2cpp_static_fields, cm_sf)) {
+                cm_sf = byte_mem::Client::UntagUserPtr(cm_sf);
+                if (byte_mem::Client::IsLikelyUserPtr(cm_sf)) ws.cam_static_fields = cm_sf;
+            }
+        }
+
+        if (ws.cam_mgr != 0) {
+            uint64_t managed_cam = 0, native_cam = 0;
+            if (cli.Read<uint64_t>(ws.cam_mgr + co.cam_mgr_unity_cam, managed_cam)) {
+                managed_cam = byte_mem::Client::UntagUserPtr(managed_cam);
+                if (byte_mem::Client::IsLikelyUserPtr(managed_cam) &&
+                    cli.Read<uint64_t>(managed_cam + 0x10ULL, native_cam)) {
+                    native_cam = byte_mem::Client::UntagUserPtr(native_cam);
+                    if (byte_mem::Client::IsLikelyUserPtr(native_cam)) ws.native_cam = native_cam;
+                }
+            }
+            // Fallback: FPSCamera (+0x118) -> UnityEngine.Camera* (+0x48) -> m_CachedPtr (+0x10)
+            if (ws.native_cam == 0) {
+                uint64_t fps_cam = 0, fc_cam = 0, ncam = 0;
+                if (cli.Read<uint64_t>(ws.cam_mgr + co.cam_mgr_fps_cam, fps_cam)) {
+                    fps_cam = byte_mem::Client::UntagUserPtr(fps_cam);
+                    if (byte_mem::Client::IsLikelyUserPtr(fps_cam) &&
+                        cli.Read<uint64_t>(fps_cam + 0x48ULL, fc_cam)) {
+                        fc_cam = byte_mem::Client::UntagUserPtr(fc_cam);
+                        if (byte_mem::Client::IsLikelyUserPtr(fc_cam) &&
+                            cli.Read<uint64_t>(fc_cam + 0x10ULL, ncam)) {
+                            ncam = byte_mem::Client::UntagUserPtr(ncam);
+                            if (byte_mem::Client::IsLikelyUserPtr(ncam)) ws.native_cam = ncam;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (ws.native_cam != 0) {
+            if (ReadNativeCameraVP(cli, ws.native_cam, co.native_cam_w2c, co.native_cam_proj,
+                                   co.native_cam_prev_vp, ws.vp, ws.vp_source)) {
+                ws.has_vp = true;
+            }
+        }
+        if (!ws.has_vp && ws.cam_static_fields != 0) {
+            const uint64_t cand_offs[3] = { co.cam_mgr_static_mat80, co.cam_mgr_static_mat40, co.cam_mgr_static_mat0 };
+            for (uint64_t off : cand_offs) {
+                float sm[16]{};
+                if (cli.ReadRaw(ws.cam_static_fields + off, sm, sizeof(sm)) && IsPlausibleVPMatrix(sm)) {
+                    std::memcpy(ws.vp, sm, sizeof(sm));
+                    ws.has_vp = true;
+                    ws.vp_source = 3;
+                    ws.vp_static_off = off;
+                    break;
+                }
+            }
+        }
+
+        if (ws.has_vp) {
+            if (SolveCameraWorldPosFromVP(ws.vp, ws.cam_pos)) {
+                ws.has_cam_pos = true;
+            }
+            const float fx = ws.vp[2], fz = ws.vp[10];
+            const float fl = std::sqrt(fx * fx + fz * fz);
+            if (fl > 1e-4f) { ws.cam_fwd_x = fx / fl; ws.cam_fwd_z = fz / fl; }
+        }
+
+        // 4. LocalPlayerCharacter + PlayerView Dictionary Walk
+        if (ws.char_dict_mgr != 0) {
+            cli.Read<int32_t>(ws.char_dict_mgr + co.char_mgr_local_pid, ws.local_pid);
+
+            uint64_t lvm = 0, lchar = 0;
+            if (cli.Read<uint64_t>(ws.char_dict_mgr + co.char_mgr_local_vm, lvm)) {
+                lvm = byte_mem::Client::UntagUserPtr(lvm);
+                if (byte_mem::Client::IsLikelyUserPtr(lvm) &&
+                    cli.Read<uint64_t>(lvm + co.local_vm_char, lchar)) {
+                    lchar = byte_mem::Client::UntagUserPtr(lchar);
+                    if (byte_mem::Client::IsLikelyUserPtr(lchar)) ws.local_char = lchar;
+                }
+            }
+
+            uint64_t pv_dict = 0;
+            if (cli.Read<uint64_t>(ws.char_dict_mgr + co.char_mgr_pv_dict, pv_dict)) {
+                pv_dict = byte_mem::Client::UntagUserPtr(pv_dict);
+                if (byte_mem::Client::IsLikelyUserPtr(pv_dict)) {
+                    uint64_t entries_arr = 0;
+                    int32_t dict_cnt = 0, arr_len = 0;
+                    if (cli.Read<uint64_t>(pv_dict + 0x18ULL, entries_arr) &&
+                        cli.Read<int32_t>(pv_dict + 0x20ULL, dict_cnt)) {
+                        entries_arr = byte_mem::Client::UntagUserPtr(entries_arr);
+                        if (byte_mem::Client::IsLikelyUserPtr(entries_arr) && dict_cnt > 0 &&
+                            cli.Read<int32_t>(entries_arr + 0x18ULL, arr_len) && arr_len > 0) {
+                            const int32_t lim = std::min<int32_t>({ dict_cnt, arr_len, 64 });
+                            ws.raw_dict_cnt = lim;
+                            std::vector<CopsDictEntry> entries(static_cast<size_t>(lim));
+                            if (cli.ReadRaw(entries_arr + 0x20ULL, entries.data(),
+                                            static_cast<uint32_t>(entries.size() * sizeof(CopsDictEntry)))) {
+
+                                // First pass: resolve local_char & local_team if needed
+                                if (ws.local_char == 0) {
+                                    for (const auto& de : entries) {
+                                        if (de.hash_code < 0 || !byte_mem::Client::IsLikelyUserPtr(de.value)) continue;
+                                        if (de.key == ws.local_pid) {
+                                            uint64_t bc = 0;
+                                            if (cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(de.value) + co.pv_base_char, bc)) {
+                                                bc = byte_mem::Client::UntagUserPtr(bc);
+                                                if (byte_mem::Client::IsLikelyUserPtr(bc)) ws.local_char = bc;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (ws.local_char != 0) {
+                                    cli.Read<int32_t>(ws.local_char + co.char_team_slot, ws.local_team);
+                                    byte_mem::Vec3 lp{};
+                                    uint64_t ltr = 0;
+                                    if (cli.Read<uint64_t>(ws.local_char + co.char_tr_d0, ltr) &&
+                                        ReadUnity6000TransformPos(cli, ltr, co, lp)) {
+                                        ws.local_pos = lp;
+                                        ws.has_local_pos = true;
+                                    } else if (cli.ReadRaw(ws.local_char + co.char_pos_f0, &lp, sizeof(lp)) && IsPlausibleWorldCoord(lp)) {
+                                        ws.local_pos = lp;
+                                        ws.has_local_pos = true;
+                                    }
+                                }
+                                if (!ws.has_local_pos && ws.has_cam_pos) {
+                                    ws.local_pos = byte_mem::Vec3{ ws.cam_pos.x, ws.cam_pos.y - 1.55f, ws.cam_pos.z };
+                                    ws.has_local_pos = true;
+                                }
+
+                                // Second pass: build active enemy list
+                                ws.enemies.reserve(static_cast<size_t>(lim));
+                                for (const auto& de : entries) {
+                                    if (de.hash_code < 0) continue;
+                                    const uint64_t pv = byte_mem::Client::UntagUserPtr(de.value);
+                                    if (!byte_mem::Client::IsLikelyUserPtr(pv)) continue;
+                                    if (de.key == ws.local_pid) continue;
+
+                                    uint8_t in8d = 0, in8e = 0, team91 = 0;
+                                    cli.Read<uint8_t>(pv + co.pv_inactive_8d, in8d);
+                                    cli.Read<uint8_t>(pv + co.pv_inactive_8e, in8e);
+                                    cli.Read<uint8_t>(pv + co.pv_team_side_91, team91);
+                                    if (in8d != 0 || in8e != 0) { ++ws.drop_inactive; continue; }
+
+                                    uint64_t bc = 0, model = 0;
+                                    cli.Read<uint64_t>(pv + co.pv_base_char, bc);
+                                    cli.Read<uint64_t>(pv + co.pv_model_mecanim, model);
+                                    bc = byte_mem::Client::UntagUserPtr(bc);
+                                    model = byte_mem::Client::UntagUserPtr(model);
+                                    if (!byte_mem::Client::IsLikelyUserPtr(bc)) { ++ws.drop_inactive; continue; }
+                                    if (bc == ws.local_char) continue;
+
+                                    int32_t pid = de.key, team = -1;
+                                    uint8_t active100 = 1;
+                                    cli.Read<int32_t>(bc + co.char_player_id, pid);
+                                    cli.Read<int32_t>(bc + co.char_team_slot, team);
+                                    cli.Read<uint8_t>(bc + co.char_active_100, active100);
+                                    if (pid == ws.local_pid) continue;
+                                    if (active100 == 0) { ++ws.drop_inactive; continue; }
+
+                                    const bool same_team = (ws.local_team >= 0 && team >= 0 && team == ws.local_team);
+                                    if (same_team && !cfg.esp_ffa_all) { ++ws.drop_team; continue; }
+
+                                    // Multi-source Unity 6000 world position envelope (root + head)
+                                    std::vector<byte_mem::Vec3> pts;
+                                    pts.reserve(8);
+                                    auto try_tr = [&](uint64_t holder, uint64_t off) {
+                                        uint64_t tr = 0; byte_mem::Vec3 p{};
+                                        if (cli.Read<uint64_t>(holder + off, tr) && ReadUnity6000TransformPos(cli, tr, co, p))
+                                            pts.push_back(p);
+                                    };
+                                    try_tr(bc, co.char_tr_d0);
+                                    try_tr(bc, co.char_tr_d8);
+                                    try_tr(bc, co.char_tr_e0);
+                                    try_tr(pv, co.pv_tr0);
+                                    try_tr(pv, co.pv_tr1);
+                                    if (pts.empty() && byte_mem::Client::IsLikelyUserPtr(model)) {
+                                        try_tr(model, co.model_tr_a);
+                                        try_tr(model, co.model_tr_b);
+                                    }
+                                    if (pts.empty()) {
+                                        byte_mem::Vec3 vp{};
+                                        if (cli.ReadRaw(bc + co.char_pos_f0, &vp, sizeof(vp)) && IsPlausibleWorldCoord(vp))
+                                            pts.push_back(vp);
+                                        else if (cli.ReadRaw(pv + co.pv_pos_a, &vp, sizeof(vp)) && IsPlausibleWorldCoord(vp))
+                                            pts.push_back(vp);
+                                        else if (cli.ReadRaw(pv + co.pv_pos_b, &vp, sizeof(vp)) && IsPlausibleWorldCoord(vp))
+                                            pts.push_back(vp);
+                                    }
+                                    if (pts.empty()) { ++ws.drop_pos; continue; }
+
+                                    // Anchor root = lowest Y point, head = highest Y point (with standard 1.72m fallback)
+                                    byte_mem::Vec3 root_p = pts[0], head_p = pts[0];
+                                    for (size_t k = 1; k < pts.size(); ++k) {
+                                        if (Vec3Dist(pts[k], pts[0]) > 3.5f) continue;
+                                        if (pts[k].y < root_p.y) root_p = pts[k];
+                                        if (pts[k].y > head_p.y) head_p = pts[k];
+                                    }
+                                    if ((head_p.y - root_p.y) < 0.75f) {
+                                        head_p = byte_mem::Vec3{ root_p.x, root_p.y + 1.68f, root_p.z };
+                                    } else if ((head_p.y - root_p.y) > 2.25f) {
+                                        head_p = byte_mem::Vec3{ root_p.x, root_p.y + 1.72f, root_p.z };
+                                    }
+
+                                    const byte_mem::Vec3 ref_eye = ws.has_cam_pos ? ws.cam_pos : ws.local_pos;
+                                    const float dist_m = IsPlausibleWorldCoord(ref_eye) ? Vec3Dist(ref_eye, head_p) : 0.0f;
+                                    if (dist_m > cfg.max_dist || dist_m < 0.4f) { ++ws.drop_dist; continue; }
+
+                                    EnemySnap e{};
+                                    e.pawn = bc;
+                                    e.player_view = pv;
+                                    e.is_bot = same_team; // Ally tint when FFA/ShowAll enabled
+                                    e.player_id = pid;
+                                    e.team_id = team;
+                                    e.hp = 100.0f;
+                                    e.max_hp = 100.0f;
+                                    e.head = head_p;
+                                    e.root = root_p;
+                                    e.dist = dist_m;
+                                    char nbuf[32];
+                                    std::snprintf(nbuf, sizeof(nbuf), same_team ? "ALLY #%d" : "OP #%d", pid);
+                                    e.nick = nbuf;
+
+                                    // EMA velocity for silky 120Hz render-time micro-extrapolation
+                                    auto& vt = vel_map[bc];
+                                    if (vt.last_seen != 0 && vt.tp.time_since_epoch().count() > 0) {
+                                        const float dt = std::chrono::duration<float>(loop_start - vt.tp).count();
+                                        if (dt > 0.002f && dt < 0.25f) {
+                                            const byte_mem::Vec3 inst{
+                                                (root_p.x - vt.pos.x) / dt,
+                                                (root_p.y - vt.pos.y) / dt,
+                                                (root_p.z - vt.pos.z) / dt
+                                            };
+                                            const float spd2 = inst.x * inst.x + inst.y * inst.y + inst.z * inst.z;
+                                            if (spd2 < 225.0f) {
+                                                vt.vel.x = vt.vel.x * 0.55f + inst.x * 0.45f;
+                                                vt.vel.y = vt.vel.y * 0.55f + inst.y * 0.45f;
+                                                vt.vel.z = vt.vel.z * 0.55f + inst.z * 0.45f;
+                                            }
+                                        }
+                                    }
+                                    vt.pos = root_p;
+                                    vt.tp = loop_start;
+                                    vt.last_seen = frame_seq;
+                                    e.vel = vt.vel;
+
+                                    if (cfg.esp_skeleton) {
+                                        BuildHumanoidSkeleton3D(head_p, root_p, ref_eye, e);
+                                    }
+                                    ws.enemies.push_back(std::move(e));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prune stale vel_map entries periodically
+        if ((frame_seq % 120) == 0 && vel_map.size() > 64) {
+            for (auto it = vel_map.begin(); it != vel_map.end(); ) {
+                if ((frame_seq - it->second.last_seen) > 120) it = vel_map.erase(it);
+                else ++it;
+            }
+        }
+
+        // 5. External Soft Aimlock & Recoil Dampener (strictly opt-in)
+        bool is_touching = false;
+        { std::lock_guard<std::mutex> lk(g_eng.touch_mtx); is_touching = g_eng.touch_active; }
+        if (cfg.aim_lock_enabled) {
+            ws.aim_lock_locked = TickCopsSoftAimlock(cli, co, cfg, ws, is_touching);
+        }
+        if (cfg.recoil_enabled) {
+            ws.recoil_active = TickCopsRecoilDampener(cli, co, cfg, ws);
+        }
+
+        ws.status = ws.has_vp ? (ws.enemies.empty() ? "In-Game (0 targets)" : "Active (Live VP)")
+                              : (ws.master_inst ? "Lobby / Menu" : "Waiting for Match...");
+
+        if (g_eng.dump_probe_req.exchange(false, std::memory_order_acq_rel)) {
+            DumpCopsLiveProbe(ws);
+        }
+
+        { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(ws); }
+
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - loop_start).count();
+        if (elapsed_us < 9000) {
+            std::this_thread::sleep_for(std::chrono::microseconds(9000 - elapsed_us));
+        }
+    }
+
+    // Automatic vanilla restoration on exit!
+    aa_state.Restore(cli);
+}
+
+// =========================================================================
+// StudioUI Styling & Drawing Helpers
+// =========================================================================
+static ImU32 WithAlphaU32(ImU32 c, float a_mult) {
+    const uint32_t a = static_cast<uint32_t>(std::clamp(static_cast<float>((c >> 24) & 0xFFU) * a_mult, 0.0f, 255.0f));
+    return (c & 0x00FFFFFFU) | (a << 24);
+}
+
+static ImU32 ThemeAccentCol(int theme_id) {
+    switch (std::clamp(theme_id, 0, THEME_COUNT - 1)) {
+        case THEME_FRIEREN_DAWN:    return IM_COL32(184, 148, 255, 255);
+        case THEME_FRIEREN_SKY:     return IM_COL32(62, 158, 255, 255);
+        case THEME_FRIEREN_NIGHT:   return IM_COL32(229, 9, 20, 255);
+        case THEME_CHRONICLE_AMBER: return IM_COL32(242, 164, 56, 255);
+        case THEME_WINTER_SNOW:     return IM_COL32(72, 204, 238, 255);
+        case THEME_EMERALD_GLADE:   return IM_COL32(64, 214, 146, 255);
+        case THEME_WHITE_SKY:       return IM_COL32(59, 130, 246, 255);
+        case THEME_SAKURA:          return IM_COL32(244, 102, 164, 255);
+        default:                    return IM_COL32(59, 130, 246, 255);
+    }
+}
+
+static bool IsDarkTheme(int theme_id) { return theme_id != THEME_WHITE_SKY; }
+
+static void DrawUiText(ImDrawList* dl, const ImVec2& pos, float sz, ImU32 col, const char* txt, bool bold = false) {
+    ImFont* f = bold ? g_eng.title_font : g_eng.body_font;
+    if (!f) f = ImGui::GetFont();
+    dl->AddText(f, sz, pos, col, txt);
+}
+
+static void DrawOutlinedText(ImDrawList* dl, const ImVec2& pos, float sz, ImU32 col, const char* txt, bool bold = false) {
+    const ImU32 sh = IM_COL32(0, 0, 0, 220);
+    DrawUiText(dl, ImVec2(pos.x + 1.0f, pos.y + 1.0f), sz, sh, txt, bold);
+    DrawUiText(dl, pos, sz, col, txt, bold);
+}
+
+static inline ImVec2 CalcTextSz(const char* txt, float sz, bool bold = false) {
+    ImFont* f = bold ? g_eng.title_font : g_eng.body_font;
+    if (!f) f = ImGui::GetFont();
+    return f->CalcTextSizeA(sz, FLT_MAX, 0.0f, txt);
+}
+
+static inline void DrawStudioRect(ImDrawList* d, ImVec2 p0, ImVec2 p1, float r,
+                                  ImU32 fill, ImU32 border, float border_th,
+                                  bool dark, float ui_alpha, bool shadow = false) {
+    if (shadow) {
+        const ImU32 sh = WithAlphaU32(dark ? IM_COL32(0, 0, 0, 255) : IM_COL32(20, 24, 38, 255),
+                                      (dark ? 0.36f : 0.16f) * ui_alpha);
+        d->AddRectFilled(ImVec2(p0.x, p0.y + 3.0f), ImVec2(p1.x, p1.y + 5.0f), sh, r + 1.0f);
+    }
+    if ((fill >> 24) > 0) d->AddRectFilled(p0, p1, fill, r);
+    if ((border >> 24) > 0 && border_th > 0.05f) d->AddRect(p0, p1, border, r, 0, border_th);
+}
+
+static inline bool IsScrollSafeTap(const ScrollState& st) {
+    return !st.dragging && !st.suppress_clicks &&
+           ImGui::IsItemHovered() && ImGui::IsMouseReleased(0);
+}
+
+static void UpdateSmoothTouchScroll(ScrollState& st, ImVec2 pane_pos, ImVec2 pane_size, float S, int active_page) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (st.last_page != active_page) {
+        st.last_page = active_page;
+        st.active = st.dragging = st.suppress_clicks = st.slider_locked = false;
+        st.velocity = 0.0f;
+        ImGui::SetScrollY(0.0f);
+    }
+    st.suppress_clicks = false;
+    const float maxScroll = ImGui::GetScrollMaxY();
+    const bool inside = io.MousePos.x >= pane_pos.x && io.MousePos.x <= pane_pos.x + pane_size.x &&
+                        io.MousePos.y >= pane_pos.y && io.MousePos.y <= pane_pos.y + pane_size.y;
+    if (ImGui::IsMouseClicked(0)) {
+        st.slider_locked = false;
+        if (inside && maxScroll > 1.0f) {
+            st.active = true; st.dragging = false;
+            st.start_pos = st.last_pos = io.MousePos;
+            st.velocity = 0.0f;
+        } else {
+            st.active = st.dragging = false;
+        }
+    }
+    if (st.active) {
+        if (st.slider_locked) {
+            st.active = st.dragging = false;
+            st.velocity = 0.0f;
+        } else if (ImGui::IsMouseDown(0)) {
+            const float dyT = std::fabs(io.MousePos.y - st.start_pos.y);
+            const float dxT = std::fabs(io.MousePos.x - st.start_pos.x);
+            if (!st.dragging && dyT > 12.0f * S && dyT >= dxT * 0.80f) st.dragging = true;
+            if (st.dragging) {
+                const float dy = st.last_pos.y - io.MousePos.y;
+                if (std::fabs(dy) > 0.01f) {
+                    ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + dy, 0.0f, maxScroll));
+                    st.velocity = st.velocity * 0.35f + (dy / std::max(io.DeltaTime, 1.0f / 240.0f)) * 0.65f;
+                }
+            }
+            st.last_pos = io.MousePos;
+        } else {
+            if (st.dragging) st.suppress_clicks = true;
+            st.active = st.dragging = false;
+        }
+    } else if (!ImGui::IsMouseDown(0) && std::fabs(st.velocity) > 8.0f && maxScroll > 1.0f) {
+        const float dt = std::clamp(io.DeltaTime, 1.0f / 240.0f, 0.05f);
+        const float nextY = ImGui::GetScrollY() + st.velocity * dt;
+        if (nextY <= 0.0f || nextY >= maxScroll) {
+            ImGui::SetScrollY(std::clamp(nextY, 0.0f, maxScroll));
+            st.velocity = 0.0f;
+        } else {
+            ImGui::SetScrollY(nextY);
+            st.velocity *= std::exp(-7.5f * dt);
+        }
+    } else if (!ImGui::IsMouseDown(0)) {
+        st.velocity = 0.0f;
+        st.slider_locked = false;
+    }
+}
+
+static bool DrawToggleRow(ImDrawList* dl, const char* id, const char* label, bool& val,
+                          float w, float h, float S, ImU32 accent, ImU32 ink, ImU32 trackBg,
+                          bool dark, float op, const ScrollState& sc) {
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + w, p0.y + h);
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool tap = IsScrollSafeTap(sc);
+    if (tap) { val = !val; g_eng.cfg_dirty.store(true, std::memory_order_release); }
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDown(0) && !sc.dragging) {
+        dl->AddRectFilled(p0, p1, WithAlphaU32(accent, 0.11f * op), 10.0f * S);
+    }
+    const float cy = p0.y + h * 0.5f;
+    const float fsz = 14.2f * S;
+    const ImVec2 tsz = CalcTextSz(label, fsz, true);
+    DrawUiText(dl, ImVec2(p0.x + 6.0f * S, cy - tsz.y * 0.5f), fsz, ink, label, true);
+    const float pw = 46.0f * S, ph = 26.0f * S;
+    const ImVec2 sp0(p1.x - pw - 6.0f * S, cy - ph * 0.5f);
+    const ImVec2 sp1(sp0.x + pw, sp0.y + ph);
+    dl->AddRectFilled(sp0, sp1, val ? WithAlphaU32(accent, op) : trackBg, ph * 0.5f);
+    const float r = ph * 0.39f;
+    const float kx = val ? (sp1.x - ph * 0.5f) : (sp0.x + ph * 0.5f);
+    dl->AddCircleFilled(ImVec2(kx, cy + 1.0f), r, IM_COL32(0, 0, 0, 42), 18);
+    dl->AddCircleFilled(ImVec2(kx, cy), r, IM_COL32(255, 255, 255, 255), 18);
+    const ImU32 divC = WithAlphaU32(dark ? IM_COL32(255, 255, 255, 255) : IM_COL32(24, 34, 58, 255), (dark ? 0.08f : 0.07f) * op);
+    dl->AddLine(ImVec2(p0.x + 4.0f * S, p1.y), ImVec2(p1.x - 4.0f * S, p1.y), divC, 1.0f);
+    return tap;
+}
+
+static void DrawSliderRow(ImDrawList* dl, const char* id, const char* label, float& val, float vmin, float vmax,
+                          const char* fmt, float w, float S, ImU32 accent, ImU32 ink, ImU32 muted,
+                          ImU32 trackBg, float op, ScrollState& sc) {
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const float h = 48.0f * S;
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    if (ImGui::IsItemActive() && !sc.dragging) {
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        const float dx = std::fabs(mp.x - sc.start_pos.x);
+        const float dy = std::fabs(mp.y - sc.start_pos.y);
+        if (dx > 5.0f * S && dx >= dy) sc.slider_locked = true;
+        if (sc.slider_locked || (dx < 6.0f * S && dy < 10.0f * S)) {
+            const float tL = p0.x + 8.0f * S, tR = p0.x + w - 8.0f * S;
+            const float t = std::clamp((mp.x - tL) / std::max(1.0f, tR - tL), 0.0f, 1.0f);
+            val = vmin + t * (vmax - vmin);
+            g_eng.cfg_dirty.store(true, std::memory_order_release);
+        }
+    }
+    DrawUiText(dl, ImVec2(p0.x + 6.0f * S, p0.y + 4.0f * S), 13.0f * S, ink, label, true);
+    char vb[32]; std::snprintf(vb, sizeof(vb), fmt, val);
+    const ImVec2 vsz = CalcTextSz(vb, 12.8f * S, true);
+    DrawUiText(dl, ImVec2(p0.x + w - vsz.x - 6.0f * S, p0.y + 4.0f * S), 12.8f * S, WithAlphaU32(accent, op), vb, true);
+    const float ty = p0.y + 32.0f * S;
+    const float tL = p0.x + 8.0f * S, tR = p0.x + w - 8.0f * S;
+    const float t = std::clamp((val - vmin) / std::max(0.001f, vmax - vmin), 0.0f, 1.0f);
+    dl->AddRectFilled(ImVec2(tL, ty - 3.5f * S), ImVec2(tR, ty + 3.5f * S), trackBg, 3.5f * S);
+    dl->AddRectFilled(ImVec2(tL, ty - 3.5f * S), ImVec2(tL + (tR - tL) * t, ty + 3.5f * S), WithAlphaU32(accent, op), 3.5f * S);
+    dl->AddCircleFilled(ImVec2(tL + (tR - tL) * t, ty), 8.5f * S, WithAlphaU32(accent, op), 18);
+    dl->AddCircleFilled(ImVec2(tL + (tR - tL) * t, ty), 4.0f * S, IM_COL32(255, 255, 255, 255), 14);
+    (void)muted;
+}
+
+static bool DrawPillBtn(ImDrawList* dl, const char* id, const char* label, float w, float h, float S,
+                        ImU32 bg, ImU32 fg, ImU32 border, const ScrollState* sc = nullptr) {
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + w, p0.y + h);
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool tap = sc ? IsScrollSafeTap(*sc) : (ImGui::IsItemHovered() && ImGui::IsMouseReleased(0));
+    const bool pressed = ImGui::IsItemHovered() && ImGui::IsMouseDown(0) && (!sc || !sc->dragging);
+    dl->AddRectFilled(p0, p1, pressed ? WithAlphaU32(bg, 0.80f) : bg, h * 0.34f);
+    if (border) dl->AddRect(p0, p1, border, h * 0.34f, 0, 1.1f);
+    const ImVec2 tsz = CalcTextSz(label, 13.2f * S, true);
+    DrawUiText(dl, ImVec2(p0.x + (w - tsz.x) * 0.5f, p0.y + (h - tsz.y) * 0.5f), 13.2f * S, fg, label, true);
+    return tap;
+}
+
+// =========================================================================
+// jni.zip DrawESP.h Visuals Port — Classic & Ghibli ESP + 4D Arrows + Mini-Radar
+// =========================================================================
+struct ClipPt4 { float x, y, w; };
+
+static inline ClipPt4 TransformToClip4(const float m[16], const byte_mem::Vec3& p) {
+    return ClipPt4{
+        m[0] * p.x + m[4] * p.y + m[8]  * p.z + m[12],
+        m[1] * p.x + m[5] * p.y + m[9]  * p.z + m[13],
+        m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]
+    };
+}
+
+static inline ImU32 EspSetAlpha(ImU32 col, int alpha) {
+    return (col & 0x00FFFFFFu) | (static_cast<ImU32>(std::clamp(alpha, 0, 255)) << 24);
+}
+
+static inline ImU32 EspTintLight(ImU32 col, float blendToWhite, int alpha = 255) {
+    const int r = static_cast<int>(col & 0xFFu);
+    const int g = static_cast<int>((col >> 8) & 0xFFu);
+    const int b = static_cast<int>((col >> 16) & 0xFFu);
+    const float t = std::clamp(blendToWhite, 0.0f, 1.0f);
+    const int nr = std::clamp(static_cast<int>(std::lround(r + (255 - r) * t)), 0, 255);
+    const int ng = std::clamp(static_cast<int>(std::lround(g + (255 - g) * t)), 0, 255);
+    const int nb = std::clamp(static_cast<int>(std::lround(b + (255 - b) * t)), 0, 255);
+    return IM_COL32(nr, ng, nb, std::clamp(alpha, 0, 255));
+}
+
+static inline ImU32 EspTintDark(ImU32 col, float factor, int alpha = 255) {
+    const int r = static_cast<int>(col & 0xFFu);
+    const int g = static_cast<int>((col >> 8) & 0xFFu);
+    const int b = static_cast<int>((col >> 16) & 0xFFu);
+    const float f = std::clamp(factor, 0.0f, 1.0f);
+    return IM_COL32(static_cast<int>(r * f), static_cast<int>(g * f), static_cast<int>(b * f), std::clamp(alpha, 0, 255));
+}
+
+static inline ImU32 PlayerPresetColor(int id) {
+    switch (std::clamp(id, 0, 4)) {
+        case 0: return IM_COL32(76, 166, 255, 255);
+        case 1: return IM_COL32(255, 76, 86, 255);
+        case 2: return IM_COL32(246, 118, 178, 255);
+        case 3: return IM_COL32(252, 198, 66, 255);
+        default:return IM_COL32(246, 250, 255, 255);
+    }
+}
+
+static inline ImU32 BotPresetColor(int id) {
+    switch (std::clamp(id, 0, 3)) {
+        case 0: return IM_COL32(66, 224, 138, 255);
+        case 1: return IM_COL32(78, 214, 255, 255);
+        case 2: return IM_COL32(248, 176, 62, 255);
+        default:return IM_COL32(186, 152, 255, 255);
+    }
+}
+
+static void DrawEspEllipseFilled(ImDrawList* draw, ImVec2 center, float rx, float ry, ImU32 col, int segs = 18) {
+    if (!draw || rx <= 0.2f || ry <= 0.2f) return;
+    if (segs > 32) segs = 32;
+    ImVec2 pts[32];
+    const float step = 6.28318530718f / static_cast<float>(segs);
+    for (int i = 0; i < segs; ++i) {
+        const float a = step * static_cast<float>(i);
+        pts[i] = ImVec2(center.x + std::cos(a) * rx, center.y + std::sin(a) * ry);
+    }
+    draw->AddConvexPolyFilled(pts, segs, col);
+}
+
+static void DrawGhibliVerticalKana(ImDrawList* draw, float cx, float topY, float botY, ImU32 col) {
+    const float availH = std::max(14.0f, botY - topY);
+    const float step = availH / 7.0f;
+    const float r = std::clamp(step * 0.34f, 1.4f, 2.8f);
+    const float th = std::clamp(r * 0.52f, 0.9f, 1.35f);
+    for (int i = 0; i < 7; ++i) {
+        const float cy = topY + step * (static_cast<float>(i) + 0.5f);
+        switch (i) {
+            case 0:
+                draw->AddLine(ImVec2(cx - r * 0.35f, cy - r), ImVec2(cx - r * 0.15f, cy + r * 0.15f), col, th);
+                draw->AddLine(ImVec2(cx + r * 0.70f, cy - r * 0.35f), ImVec2(cx - r * 0.45f, cy + r * 0.35f), col, th);
+                draw->AddLine(ImVec2(cx - r * 0.45f, cy + r * 0.35f), ImVec2(cx + r * 0.75f, cy + r * 0.85f), col, th);
+                break;
+            case 1:
+                draw->AddLine(ImVec2(cx - r * 0.80f, cy - r * 0.55f), ImVec2(cx + r * 0.15f, cy - r * 0.55f), col, th);
+                draw->AddLine(ImVec2(cx - r * 0.35f, cy - r), ImVec2(cx - r * 0.60f, cy + r * 0.65f), col, th);
+                draw->AddLine(ImVec2(cx + r * 0.35f, cy - r * 0.70f), ImVec2(cx + r * 0.80f, cy - r * 0.25f), col, th);
+                draw->AddCircle(ImVec2(cx + r * 0.25f, cy + r * 0.48f), r * 0.42f, col, 10, th);
+                break;
+            case 2:
+                draw->AddLine(ImVec2(cx - r * 0.48f, cy - r * 0.80f), ImVec2(cx - r * 0.48f, cy + r * 0.25f), col, th);
+                draw->AddLine(ImVec2(cx + r * 0.45f, cy - r * 0.90f), ImVec2(cx + r * 0.45f, cy + r * 0.45f), col, th);
+                draw->AddLine(ImVec2(cx + r * 0.45f, cy + r * 0.45f), ImVec2(cx - r * 0.15f, cy + r * 0.95f), col, th);
+                break;
+            case 3:
+                draw->AddCircle(ImVec2(cx, cy + r * 0.05f), r * 0.75f, col, 12, th);
+                draw->AddLine(ImVec2(cx + r * 0.10f, cy - r * 0.70f), ImVec2(cx - r * 0.45f, cy + r * 0.55f), col, th);
+                break;
+            case 4:
+            case 5:
+                draw->AddLine(ImVec2(cx - r * 0.25f, cy - r), ImVec2(cx - r * 0.25f, cy + r), col, th);
+                draw->AddLine(ImVec2(cx - r * 0.20f, cy - r * 0.10f), ImVec2(cx + r * 0.75f, cy + r * 0.35f), col, th);
+                break;
+            default:
+                draw->AddRect(ImVec2(cx - r * 0.68f, cy - r * 0.62f),
+                              ImVec2(cx + r * 0.68f, cy + r * 0.62f), col, 0.5f, 0, th);
+                break;
+        }
+    }
+}
+
+static void DrawGhibliNoFaceMask(ImDrawList* draw, ImVec2 center, float rx, float ry, ImU32 maskCol, ImU32 inkCol) {
+    DrawEspEllipseFilled(draw, ImVec2(center.x, center.y + ry * 0.22f), rx * 1.42f, ry * 1.18f, inkCol, 16);
+    DrawEspEllipseFilled(draw, center, rx, ry, maskCol, 20);
+    const float markDX = rx * 0.42f;
+    const float topY0 = center.y - ry * 0.64f, topY1 = center.y - ry * 0.28f;
+    for (int side = -1; side <= 1; side += 2) {
+        const float mx = center.x + static_cast<float>(side) * markDX;
+        draw->AddTriangleFilled(ImVec2(mx, topY0), ImVec2(mx - rx * 0.14f, topY1), ImVec2(mx + rx * 0.14f, topY1), inkCol);
+    }
+    const float eyeY = center.y - ry * 0.08f;
+    DrawEspEllipseFilled(draw, ImVec2(center.x - markDX, eyeY), rx * 0.24f, ry * 0.095f, inkCol, 12);
+    DrawEspEllipseFilled(draw, ImVec2(center.x + markDX, eyeY), rx * 0.24f, ry * 0.095f, inkCol, 12);
+    const float botY0 = center.y + ry * 0.12f, botY1 = center.y + ry * 0.64f;
+    for (int side = -1; side <= 1; side += 2) {
+        const float mx = center.x + static_cast<float>(side) * markDX;
+        draw->AddTriangleFilled(ImVec2(mx - rx * 0.15f, botY0), ImVec2(mx + rx * 0.15f, botY0), ImVec2(mx, botY1), inkCol);
+    }
+    DrawEspEllipseFilled(draw, ImVec2(center.x, center.y + ry * 0.66f), rx * 0.26f, ry * 0.09f, inkCol, 12);
+}
+
+static void DrawGhibliNameplate(ImDrawList* draw, float anchorCenterX, float headTopY,
+                                const char* nameTxt, const char* distTxt, bool showDist,
+                                bool showHealth, int curHp, ImU32 espCol, float uiScale) {
+    const float namePx = 17.5f * uiScale;
+    const float distPx = 14.5f * uiScale;
+    const ImVec2 nameSz = CalcTextSz(nameTxt, namePx, true);
+    const ImVec2 distSz = showDist ? CalcTextSz(distTxt, distPx, false) : ImVec2(0.0f, 0.0f);
+
+    const float scrollW = 14.5f * uiScale;
+    const float padL    = 10.0f * uiScale;
+    const float gapND   = showDist ? (6.0f * uiScale) : 0.0f;
+    const float maskW   = 25.0f * uiScale;
+    const float hpExtra = showHealth ? (7.0f * uiScale) : 0.0f;
+
+    const float textRowW = nameSz.x + distSz.x + gapND;
+    const float textRowH = std::max(nameSz.y, distSz.y);
+
+    const float mainW  = std::max(84.0f * uiScale, padL + textRowW + 8.0f * uiScale + maskW);
+    const float mainH  = std::max(27.0f * uiScale, textRowH + 8.0f * uiScale + hpExtra);
+    const float totalW = scrollW + mainW;
+    const float dropH  = 5.5f * uiScale;
+
+    const float boxX  = anchorCenterX - totalW * 0.5f;
+    const float boxY  = headTopY - mainH - dropH - 5.0f * uiScale;
+    const float mainX = boxX + scrollW;
+    const float mainR = mainX + mainW;
+    const float mainB = boxY + mainH;
+
+    const ImU32 inkBg    = IM_COL32(10, 10, 14, 224);
+    const ImU32 solidInk = IM_COL32(10, 10, 14, 255);
+    const float borderTh = 1.45f;
+
+    draw->AddRectFilled(ImVec2(mainX, boxY), ImVec2(mainR, mainB), inkBg, 5.5f * uiScale, ImDrawFlags_RoundCornersAll);
+    draw->AddRectFilled(ImVec2(mainR - maskW - 6.0f * uiScale, mainB - 5.0f * uiScale),
+                        ImVec2(mainR, mainB + 2.5f * uiScale), inkBg, 4.5f * uiScale, ImDrawFlags_RoundCornersBottomRight);
+    draw->AddRect(ImVec2(mainX, boxY), ImVec2(mainR, mainB), espCol, 5.5f * uiScale, ImDrawFlags_RoundCornersAll, borderTh);
+
+    const float scrB = mainB + dropH;
+    draw->AddRectFilled(ImVec2(boxX, boxY), ImVec2(mainX, scrB), inkBg, 3.8f * uiScale, ImDrawFlags_RoundCornersAll);
+    draw->AddRect(ImVec2(boxX, boxY), ImVec2(mainX, scrB), espCol, 3.8f * uiScale, ImDrawFlags_RoundCornersAll, borderTh);
+    DrawGhibliVerticalKana(draw, boxX + scrollW * 0.5f, boxY + 2.5f * uiScale, scrB - 2.5f * uiScale, espCol);
+
+    {
+        const float clBaseY = scrB - 0.8f * uiScale;
+        const float clX0 = mainX - 1.0f * uiScale;
+        const float clX1 = std::min(mainX + 34.0f * uiScale, mainR - maskW - 8.0f * uiScale);
+        if (clX1 > clX0 + 10.0f * uiScale) {
+            const float cxMid = clX0 + (clX1 - clX0) * 0.48f;
+            draw->AddLine(ImVec2(clX0, clBaseY), ImVec2(clX1 + 4.0f * uiScale, clBaseY), espCol, 1.35f);
+            DrawEspEllipseFilled(draw, ImVec2(cxMid - 5.5f * uiScale, clBaseY - 2.0f * uiScale), 5.2f * uiScale, 2.5f * uiScale, espCol, 12);
+            DrawEspEllipseFilled(draw, ImVec2(cxMid,                   clBaseY - 3.6f * uiScale), 5.6f * uiScale, 3.8f * uiScale, espCol, 14);
+            DrawEspEllipseFilled(draw, ImVec2(cxMid + 5.8f * uiScale, clBaseY - 1.8f * uiScale), 4.8f * uiScale, 2.3f * uiScale, espCol, 12);
+            draw->AddRectFilled(ImVec2(cxMid - 9.5f * uiScale, clBaseY - 1.6f * uiScale),
+                                ImVec2(cxMid + 9.5f * uiScale, clBaseY + 0.4f * uiScale), espCol, 0.8f);
+        }
+    }
+
+    {
+        const float maskAreaH = mainH - (showHealth ? 3.5f * uiScale : 0.0f);
+        const float ry = std::clamp(maskAreaH * 0.34f, 6.8f * uiScale, 10.5f * uiScale);
+        const float rx = ry * 0.62f;
+        DrawGhibliNoFaceMask(draw, ImVec2(mainR - maskW * 0.52f, boxY + maskAreaH * 0.48f), rx, ry, espCol, solidInk);
+    }
+
+    {
+        const float crX = mainR - maskW - 1.0f * uiScale;
+        const float crY = mainB + 1.2f * uiScale;
+        draw->AddTriangleFilled(ImVec2(crX - 18.0f * uiScale, crY - 0.6f * uiScale),
+                                ImVec2(crX - 3.0f * uiScale,  crY - 2.8f * uiScale),
+                                ImVec2(crX - 2.0f * uiScale,  crY + 1.0f * uiScale), espCol);
+        draw->AddTriangleFilled(ImVec2(crX + 19.0f * uiScale, crY + 2.4f * uiScale),
+                                ImVec2(crX + 4.0f * uiScale,  crY + 0.2f * uiScale),
+                                ImVec2(crX + 3.0f * uiScale,  crY + 3.8f * uiScale), espCol);
+        DrawEspEllipseFilled(draw, ImVec2(crX - 4.5f * uiScale, crY - 2.4f * uiScale), 6.2f * uiScale, 4.2f * uiScale, espCol, 14);
+        DrawEspEllipseFilled(draw, ImVec2(crX + 3.2f * uiScale, crY - 0.6f * uiScale), 5.6f * uiScale, 3.6f * uiScale, espCol, 14);
+        DrawEspEllipseFilled(draw, ImVec2(crX + 1.0f * uiScale, crY + 2.6f * uiScale), 6.8f * uiScale, 2.8f * uiScale, espCol, 14);
+        const ImVec2 swirl1[5] = {
+            ImVec2(crX - 7.0f * uiScale, crY - 2.6f * uiScale), ImVec2(crX - 4.8f * uiScale, crY - 4.2f * uiScale),
+            ImVec2(crX - 2.6f * uiScale, crY - 2.8f * uiScale), ImVec2(crX - 3.6f * uiScale, crY - 1.2f * uiScale),
+            ImVec2(crX - 5.2f * uiScale, crY - 1.8f * uiScale)
+        };
+        const ImVec2 swirl2[4] = {
+            ImVec2(crX + 1.6f * uiScale, crY - 1.2f * uiScale), ImVec2(crX + 4.4f * uiScale, crY - 1.4f * uiScale),
+            ImVec2(crX + 5.2f * uiScale, crY + 0.6f * uiScale), ImVec2(crX + 2.8f * uiScale, crY + 1.2f * uiScale)
+        };
+        draw->AddPolyline(swirl1, 5, solidInk, 0, 1.15f);
+        draw->AddPolyline(swirl2, 4, solidInk, 0, 1.10f);
+    }
+
+    const float textZoneL = mainX + padL;
+    const float textZoneR = mainR - maskW - 4.0f * uiScale;
+    const float textZoneW = std::max(12.0f, textZoneR - textZoneL);
+    const float textStartX = textZoneL + std::max(0.0f, (textZoneW - textRowW) * 0.5f);
+    const float contentH = mainH - hpExtra;
+    const float nameY = boxY + (contentH - nameSz.y) * 0.5f;
+    DrawOutlinedText(draw, ImVec2(textStartX, nameY), namePx, espCol, nameTxt, true);
+    if (showDist) {
+        const float distX = textStartX + nameSz.x + gapND;
+        const float distY = boxY + (contentH - distSz.y) * 0.5f;
+        DrawOutlinedText(draw, ImVec2(distX, distY), distPx, IM_COL32(238, 240, 246, 248), distTxt, false);
+    }
+
+    if (showHealth) {
+        const float barL = mainX + 8.0f * uiScale;
+        const float barR = mainR - maskW - 6.0f * uiScale;
+        const float barW = std::max(16.0f, barR - barL);
+        const float barY = mainB - 5.5f * uiScale;
+        const float hpFrac = std::clamp(static_cast<float>(curHp) / 100.0f, 0.0f, 1.0f);
+        const ImU32 hCol = IM_COL32(std::min(510 * (100 - curHp) / 100, 255),
+                                    std::min(510 * curHp / 100, 255), 40, 255);
+        draw->AddRectFilled(ImVec2(barL, barY), ImVec2(barL + barW, barY + 3.2f * uiScale), IM_COL32(34, 34, 42, 235), 1.6f);
+        draw->AddRectFilled(ImVec2(barL, barY), ImVec2(barL + barW * hpFrac, barY + 3.2f * uiScale), hCol, 1.6f);
+    }
+}
+
+static void DrawEspPetal(ImDrawList* draw, ImVec2 center, float len, float angleRad, ImU32 fillCol, ImU32 inkCol) {
+    const float ca = std::cos(angleRad), sa = std::sin(angleRad);
+    const float px = -sa, py = ca;
+    const float w = len * 0.42f;
+    ImVec2 pts[4] = {
+        ImVec2(center.x - ca * len * 0.65f, center.y - sa * len * 0.65f),
+        ImVec2(center.x + px * w,           center.y + py * w),
+        ImVec2(center.x + ca * len * 0.72f, center.y + sa * len * 0.72f),
+        ImVec2(center.x - px * w,           center.y - py * w)
+    };
+    draw->AddConvexPolyFilled(pts, 4, fillCol);
+    draw->AddLine(pts[0], ImVec2(center.x - ca * len * 0.98f, center.y - sa * len * 0.98f), inkCol, 1.0f);
+}
+
+static void DrawGhibliKitsuneMask(ImDrawList* draw, ImVec2 c, float r, ImU32 espCol) {
+    const ImU32 inkCol   = IM_COL32(12, 10, 16, 255);
+    const ImU32 faceCol  = EspTintLight(espCol, 0.48f, 255);
+    const ImU32 earInCol = EspTintDark(espCol, 0.78f, 245);
+    for (int side = -1; side <= 1; side += 2) {
+        const float s = static_cast<float>(side);
+        ImVec2 earOut[3] = {
+            ImVec2(c.x + s * r * 0.24f, c.y - r * 0.68f),
+            ImVec2(c.x + s * r * 0.86f, c.y - r * 1.48f),
+            ImVec2(c.x + s * r * 0.90f, c.y - r * 0.34f)
+        };
+        draw->AddTriangleFilled(earOut[0], earOut[1], earOut[2], faceCol);
+        draw->AddPolyline(earOut, 3, inkCol, ImDrawFlags_Closed, 1.4f);
+        ImVec2 earIn[3] = {
+            ImVec2(c.x + s * r * 0.40f, c.y - r * 0.66f),
+            ImVec2(c.x + s * r * 0.78f, c.y - r * 1.24f),
+            ImVec2(c.x + s * r * 0.78f, c.y - r * 0.46f)
+        };
+        draw->AddTriangleFilled(earIn[0], earIn[1], earIn[2], earInCol);
+    }
+    ImVec2 maskPoly[8] = {
+        ImVec2(c.x,             c.y - r * 0.74f), ImVec2(c.x + r * 0.86f, c.y - r * 0.40f),
+        ImVec2(c.x + r * 0.94f, c.y + r * 0.14f), ImVec2(c.x + r * 0.44f, c.y + r * 0.74f),
+        ImVec2(c.x,             c.y + r * 0.98f), ImVec2(c.x - r * 0.44f, c.y + r * 0.74f),
+        ImVec2(c.x - r * 0.94f, c.y + r * 0.14f), ImVec2(c.x - r * 0.86f, c.y - r * 0.40f)
+    };
+    draw->AddConvexPolyFilled(maskPoly, 8, faceCol);
+    draw->AddPolyline(maskPoly, 8, inkCol, ImDrawFlags_Closed, 1.5f);
+    ImVec2 crest[4] = {
+        ImVec2(c.x, c.y - r * 0.56f), ImVec2(c.x + r * 0.15f, c.y - r * 0.24f),
+        ImVec2(c.x, c.y + r * 0.04f), ImVec2(c.x - r * 0.15f, c.y - r * 0.24f)
+    };
+    draw->AddConvexPolyFilled(crest, 4, espCol);
+    const float eyeTh = std::clamp(r * 0.14f, 1.1f, 2.2f);
+    for (int side = -1; side <= 1; side += 2) {
+        const float s = static_cast<float>(side);
+        ImVec2 eye[3] = {
+            ImVec2(c.x + s * r * 0.24f, c.y + r * 0.14f),
+            ImVec2(c.x + s * r * 0.54f, c.y - r * 0.02f),
+            ImVec2(c.x + s * r * 0.78f, c.y - r * 0.20f)
+        };
+        draw->AddPolyline(eye, 3, inkCol, 0, eyeTh);
+        draw->AddLine(ImVec2(c.x + s * r * 0.30f, c.y - r * 0.14f), ImVec2(c.x + s * r * 0.68f, c.y - r * 0.34f), espCol, std::max(1.0f, eyeTh * 0.65f));
+        draw->AddLine(ImVec2(c.x + s * r * 0.44f, c.y + r * 0.38f), ImVec2(c.x + s * r * 0.76f, c.y + r * 0.24f), espCol, std::max(0.9f, eyeTh * 0.60f));
+        draw->AddLine(ImVec2(c.x + s * r * 0.40f, c.y + r * 0.54f), ImVec2(c.x + s * r * 0.68f, c.y + r * 0.42f), espCol, std::max(0.85f, eyeTh * 0.55f));
+    }
+    draw->AddCircleFilled(ImVec2(c.x, c.y + r * 0.64f), std::max(1.1f, r * 0.10f), inkCol, 10);
+}
+
+static float DrawGhibliKitsuneBox(ImDrawList* draw, float x, float y, float bW, float bH,
+                                  ImU32 col, float boxThick, float animTime) {
+    const float midX = x + bW * 0.5f, right = x + bW, bot = y + bH;
+    const ImU32 inkCol = IM_COL32(10, 10, 14, 245);
+    const float maskR = std::clamp(bW * 0.23f, 6.2f, 18.5f);
+
+    if (bW >= 22.0f && bH >= 32.0f) {
+        const ImU32 mist   = EspSetAlpha(EspTintLight(col, 0.35f, 255), 108);
+        const ImU32 mistHi = EspSetAlpha(EspTintLight(col, 0.60f, 255), 165);
+        const float sw = std::clamp(bW * 0.20f, 5.0f, 16.0f);
+
+        DrawEspEllipseFilled(draw, ImVec2(x - sw * 0.35f, y + sw * 0.15f), sw * 0.85f, sw * 0.42f, mist, 12);
+        DrawEspEllipseFilled(draw, ImVec2(x + sw * 0.15f, y - sw * 0.38f), sw * 0.95f, sw * 0.36f, mist, 12);
+        const ImVec2 wispTL[4] = { ImVec2(x - sw * 0.80f, y + sw * 0.45f), ImVec2(x - sw * 0.55f, y - sw * 0.25f),
+                                   ImVec2(x + sw * 0.25f, y - sw * 0.55f), ImVec2(x + sw * 1.15f, y - sw * 0.32f) };
+        draw->AddPolyline(wispTL, 4, mistHi, 0, 1.35f);
+
+        DrawEspEllipseFilled(draw, ImVec2(right + sw * 0.38f, y + sw * 0.22f), sw * 0.82f, sw * 0.36f, mist, 12);
+        const ImVec2 wispTR[4] = { ImVec2(right - sw * 0.65f, y - sw * 0.15f), ImVec2(right + sw * 0.35f, y - sw * 0.05f),
+                                   ImVec2(right + sw * 0.95f, y + sw * 0.30f), ImVec2(right + sw * 0.18f, y + sw * 0.72f) };
+        draw->AddPolyline(wispTR, 4, mistHi, 0, 1.30f);
+
+        DrawEspEllipseFilled(draw, ImVec2(x - sw * 0.42f, bot - sw * 0.12f), sw * 0.92f, sw * 0.34f, mist, 12);
+        const ImVec2 wispBL[4] = { ImVec2(x + sw * 0.55f, bot + sw * 0.38f), ImVec2(x - sw * 0.55f, bot + sw * 0.22f),
+                                   ImVec2(x - sw * 0.95f, bot - sw * 0.18f), ImVec2(x - sw * 0.18f, bot - sw * 0.48f) };
+        draw->AddPolyline(wispBL, 4, mistHi, 0, 1.30f);
+
+        DrawEspEllipseFilled(draw, ImVec2(right + sw * 0.52f, bot - bH * 0.20f), sw * 0.90f, sw * 0.46f, mist, 14);
+        DrawEspEllipseFilled(draw, ImVec2(right + sw * 0.28f, bot - bH * 0.08f), sw * 0.78f, sw * 0.36f, mist, 12);
+        const ImVec2 wispBR[5] = { ImVec2(right - sw * 0.70f, bot - sw * 0.25f), ImVec2(right + sw * 0.40f, bot - bH * 0.08f),
+                                   ImVec2(right + sw * 1.15f, bot - bH * 0.20f), ImVec2(right + sw * 0.85f, bot - bH * 0.34f),
+                                   ImVec2(right + sw * 0.08f, bot - bH * 0.38f) };
+        draw->AddPolyline(wispBR, 5, mistHi, 0, 1.40f);
+
+        const float leafLen = std::clamp(bW * 0.14f, 4.0f, 10.5f);
+        const ImU32 leafCol = EspSetAlpha(col, 225);
+        const float bob1 = std::sin(animTime * 1.9f + x * 0.03f) * 2.0f;
+        const float bob2 = std::cos(animTime * 1.6f + y * 0.03f) * 2.0f;
+        DrawEspPetal(draw, ImVec2(x - sw * 0.82f,     y + bH * 0.33f + bob1), leafLen, -0.55f, leafCol, inkCol);
+        DrawEspPetal(draw, ImVec2(x - sw * 0.48f,     y + bH * 0.68f - bob2), leafLen,  0.65f, leafCol, inkCol);
+        DrawEspPetal(draw, ImVec2(right + sw * 0.88f, y + bH * 0.27f + bob2), leafLen, -0.45f, leafCol, inkCol);
+    }
+
+    const float maskGap = maskR * 0.65f;
+    auto edge = [&](ImVec2 a, ImVec2 b) {
+        draw->AddLine(a, b, inkCol, boxThick + 1.5f);
+        draw->AddLine(a, b, col, boxThick);
+    };
+    if (midX - maskGap > x + 2.0f) {
+        edge(ImVec2(x, y), ImVec2(midX - maskGap, y));
+        edge(ImVec2(midX + maskGap, y), ImVec2(right, y));
+    } else {
+        edge(ImVec2(x, y), ImVec2(right, y));
+    }
+    edge(ImVec2(x, y), ImVec2(x, bot));
+    edge(ImVec2(right, y), ImVec2(right, bot));
+    edge(ImVec2(x, bot), ImVec2(right, bot));
+
+    DrawGhibliKitsuneMask(draw, ImVec2(midX, y - maskR * 0.12f), maskR, col);
+
+    const float starV = std::clamp(bW * 0.15f, 4.5f, 10.5f);
+    const float starH = starV * 0.62f, inner = starV * 0.22f;
+    const ImVec2 sc(midX, bot);
+    ImVec2 vPoly[4] = { ImVec2(sc.x, sc.y - starV), ImVec2(sc.x + inner, sc.y), ImVec2(sc.x, sc.y + starV), ImVec2(sc.x - inner, sc.y) };
+    ImVec2 hPoly[4] = { ImVec2(sc.x - starH, sc.y), ImVec2(sc.x, sc.y - inner), ImVec2(sc.x + starH, sc.y), ImVec2(sc.x, sc.y + inner) };
+    const ImU32 starCol = EspTintLight(col, 0.35f, 255);
+    draw->AddConvexPolyFilled(vPoly, 4, starCol);
+    draw->AddConvexPolyFilled(hPoly, 4, starCol);
+    draw->AddPolyline(vPoly, 4, inkCol, ImDrawFlags_Closed, 1.0f);
+    draw->AddPolyline(hPoly, 4, inkCol, ImDrawFlags_Closed, 1.0f);
+    return maskR * 1.55f;
+}
+
+struct OffscreenArrowCand {
+    float dx = 0.0f, dy = 0.0f, distM = 9999.0f;
+    ImU32 col = 0;
+};
+
+static void DrawOffscreenEnemyArrow(ImDrawList* draw, float sW, float sH, float uiScale,
+                                    float dirX, float dirY, float distM, ImU32 baseCol) {
+    const float len = std::sqrt(dirX * dirX + dirY * dirY);
+    if (!std::isfinite(len) || len < 1e-4f) return;
+    const float ux = dirX / len, uy = dirY / len;
+    const float px = -uy, py = ux;
+    const float minDim = std::min(sW, sH);
+    const float rx = std::min(minDim * 0.34f, sW * 0.40f);
+    const float ry = std::min(minDim * 0.31f, sH * 0.38f);
+    const float cx = sW * 0.5f + ux * rx;
+    const float cy = sH * 0.5f + uy * ry;
+    const float distT = std::clamp((distM - 30.0f) / 130.0f, 0.0f, 1.0f);
+    const float alpha = 0.96f - 0.24f * distT;
+    const ImU32 fillCol = WithAlphaU32(baseCol, alpha);
+    const ImU32 edgeCol = IM_COL32(8, 10, 14, static_cast<int>(235.0f * alpha));
+
+    const float tipLen = 15.0f * uiScale, wingBck = 7.8f * uiScale, wingW = 8.2f * uiScale, notchBk = 2.8f * uiScale;
+    const ImVec2 tip(cx + ux * tipLen, cy + uy * tipLen);
+    const ImVec2 left(cx - ux * wingBck + px * wingW, cy - uy * wingBck + py * wingW);
+    const ImVec2 right(cx - ux * wingBck - px * wingW, cy - uy * wingBck - py * wingW);
+    const ImVec2 notch(cx - ux * notchBk, cy - uy * notchBk);
+    ImVec2 dart[4] = { tip, left, notch, right };
+    draw->AddTriangleFilled(tip, left, notch, fillCol);
+    draw->AddTriangleFilled(tip, notch, right, fillCol);
+    draw->AddPolyline(dart, 4, edgeCol, ImDrawFlags_Closed, 1.6f * uiScale);
+
+    if (distM <= 120.0f) {
+        char dBuf[12];
+        std::snprintf(dBuf, sizeof(dBuf), "%.0fm", distM);
+        const float fontPx = 13.5f * uiScale;
+        const ImVec2 ts = CalcTextSz(dBuf, fontPx, true);
+        const float offsetBack = wingBck + 13.0f * uiScale;
+        DrawOutlinedText(draw, ImVec2(cx - ux * offsetBack - ts.x * 0.5f, cy - uy * offsetBack - ts.y * 0.5f),
+                         fontPx, IM_COL32(250, 252, 255, static_cast<int>(248.0f * alpha)), dBuf, true);
+    }
+}
+
+static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bool has_live_vp,
+                            const OverlayConfig& cfg, float sw, float sh, float S, float animTime) {
+    ImDrawList* bg = ImGui::GetBackgroundDrawList();
+    const ImU32 accent = ThemeAccentCol(cfg.theme_id);
+    const float uiScale = std::clamp(sh / 1080.0f, 0.90f, 1.35f);
+    const ImU32 playerCol = PlayerPresetColor(cfg.player_col_id);
+    const ImU32 botCol    = BotPresetColor(cfg.bot_col_id);
+    const bool useGhibli  = (cfg.esp_style == 1);
+
+    if (cfg.crosshair_fov || cfg.aim_lock_enabled) {
+        ImDrawList* xdl = cfg.menu_open ? ImGui::GetForegroundDrawList() : bg;
+        const ImVec2 c(sw * 0.5f, sh * 0.5f);
+        if (cfg.crosshair_type == 0) {
+            const float rad = std::clamp(cfg.fov_radius * S, 10.0f, std::max(sw, sh));
+            xdl->AddCircle(c, rad, IM_COL32(0, 0, 0, 100), 64, 2.6f);
+            xdl->AddCircle(c, rad, IM_COL32(232, 248, 255, 185), 64, 1.5f);
+        } else if (cfg.crosshair_type == 1) {
+            const float arm = 10.0f * S;
+            xdl->AddLine(ImVec2(c.x - arm, c.y), ImVec2(c.x + arm, c.y), accent, 1.8f);
+            xdl->AddLine(ImVec2(c.x, c.y - arm), ImVec2(c.x, c.y + arm), accent, 1.8f);
+        } else {
+            const float arm = 8.0f * S;
+            xdl->AddLine(ImVec2(c.x - arm, c.y - arm), ImVec2(c.x + arm, c.y + arm), accent, 1.8f);
+            xdl->AddLine(ImVec2(c.x + arm, c.y - arm), ImVec2(c.x - arm, c.y + arm), accent, 1.8f);
+        }
+    }
+
+    int real_players = 0, bot_cnt = 0;
+    float closest_m = 9999.0f;
+    OffscreenArrowCand offscreen[32];
+    int off_cnt = 0;
+
+    if (cfg.esp_enabled && has_live_vp) {
+        const float boxThick = 1.45f * uiScale;
+        for (const auto& e : ws.enemies) {
+            if (e.is_bot) ++bot_cnt; else ++real_players;
+            if (e.dist > 0.1f && e.dist < closest_m) closest_m = e.dist;
+
+            const ImU32 baseCol = e.is_bot ? botCol : playerCol;
+            const ClipPt4 headClip = TransformToClip4(live_vp, e.head);
+            float hx = 0, hy = 0, rx = 0, ry = 0;
+            const bool h_vis = (headClip.w > 0.05f && std::isfinite(headClip.w));
+            if (h_vis) {
+                const float invW = 1.0f / headClip.w;
+                hx = (headClip.x * invW + 1.0f) * 0.5f * sw;
+                hy = (1.0f - headClip.y * invW) * 0.5f * sh;
+            }
+            const bool r_vis = WorldToScreenVP(live_vp, e.root, sw, sh, rx, ry);
+            const bool in_front = h_vis && r_vis;
+            const bool on_screen = in_front && hx >= 12.0f && hx <= sw - 12.0f && hy >= 12.0f && hy <= sh - 12.0f;
+
+            if (cfg.esp_alert && !on_screen && e.dist <= 150.0f && off_cnt < 32) {
+                float dx = 0.0f, dy = 0.0f;
+                if (std::isfinite(headClip.x) && std::isfinite(headClip.y) && std::isfinite(headClip.w)) {
+                    if (headClip.w <= 0.05f) {
+                        dx = headClip.x;
+                        dy = std::max(0.25f, -headClip.w);
+                    } else {
+                        const float invW = 1.0f / headClip.w;
+                        dx = (headClip.x * invW) * (sw * 0.5f);
+                        dy = -(headClip.y * invW) * (sh * 0.5f);
+                    }
+                }
+                if (dx * dx + dy * dy > 1e-6f) {
+                    offscreen[off_cnt++] = OffscreenArrowCand{ dx, dy, e.dist, baseCol };
+                }
+            }
+            if (!in_front) continue;
+            if (hx < -sw * 0.6f || hx > sw * 1.6f || hy < -sh * 0.6f || hy > sh * 1.6f) continue;
+
+            const float lineFade = std::clamp(1.0f - (e.dist - 140.0f) / 280.0f, 0.72f, 1.0f);
+            const float bH = std::clamp(std::fabs(ry - hy) * 1.12f, 12.0f * uiScale, sh * 0.72f);
+            const float bW = std::max(6.0f, bH * 0.56f);
+            const float x0 = rx - bW * 0.5f;
+            const float y0 = std::min(hy, ry) - bH * 0.06f;
+
+            if (cfg.esp_line) {
+                const float sy = (cfg.esp_line_target == 0) ? (76.0f * uiScale) : (cfg.esp_line_target == 1 ? sh * 0.5f : sh);
+                bg->AddLine(ImVec2(sw * 0.5f, sy), ImVec2(hx, hy), WithAlphaU32(baseCol, 0.58f * lineFade), 1.25f * uiScale);
+            }
+
+            if (cfg.esp_skeleton && e.skel_cnt > 0) {
+                const float sThick = std::clamp(cfg.skel_thick * uiScale, 1.1f, 3.4f);
+                const float headR  = std::clamp(bH * 0.105f, 2.8f, 5.8f * uiScale);
+                const ImU32 sCol   = WithAlphaU32(baseCol, 0.92f * lineFade);
+                bg->AddCircle(ImVec2(hx, hy), headR, sCol, 14, sThick);
+                for (int si = 0; si < e.skel_cnt; ++si) {
+                    float ax = 0, ay = 0, bx = 0, by = 0;
+                    if (WorldToScreenVP(live_vp, e.skel[si].a, sw, sh, ax, ay) &&
+                        WorldToScreenVP(live_vp, e.skel[si].b, sw, sh, bx, by)) {
+                        bg->AddLine(ImVec2(ax, ay), ImVec2(bx, by), sCol, sThick);
+                    }
+                }
+            }
+
+            float nameplateLift = 0.0f;
+            if (cfg.esp_filled_box) {
+                bg->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + bW, y0 + bH), WithAlphaU32(baseCol, 0.14f * lineFade), 2.0f);
+            }
+            if (cfg.esp_box) {
+                const ImU32 edgeCol = WithAlphaU32(baseCol, 0.96f * lineFade);
+                if (useGhibli) {
+                    nameplateLift = DrawGhibliKitsuneBox(bg, x0, y0, bW, bH, edgeCol, boxThick, animTime);
+                } else if (cfg.esp_box_style == 1) {
+                    const ImU32 shCol = IM_COL32(0, 0, 0, static_cast<int>(185.0f * lineFade));
+                    bg->AddRect(ImVec2(x0, y0), ImVec2(x0 + bW, y0 + bH), shCol, 0.0f, 0, boxThick + 1.3f);
+                    bg->AddRect(ImVec2(x0, y0), ImVec2(x0 + bW, y0 + bH), edgeCol, 0.0f, 0, boxThick);
+                } else {
+                    const float lW = std::max(4.0f, bW * 0.24f);
+                    const float lH = std::max(4.0f, bH * 0.19f);
+                    const ImU32 shCol = IM_COL32(0, 0, 0, static_cast<int>(185.0f * lineFade));
+                    const ImVec2 corners[8][2] = {
+                        {ImVec2(x0, y0),           ImVec2(x0 + lW, y0)},
+                        {ImVec2(x0, y0),           ImVec2(x0, y0 + lH)},
+                        {ImVec2(x0 + bW, y0),      ImVec2(x0 + bW - lW, y0)},
+                        {ImVec2(x0 + bW, y0),      ImVec2(x0 + bW, y0 + lH)},
+                        {ImVec2(x0, y0 + bH),      ImVec2(x0 + lW, y0 + bH)},
+                        {ImVec2(x0, y0 + bH),      ImVec2(x0, y0 + bH - lH)},
+                        {ImVec2(x0 + bW, y0 + bH), ImVec2(x0 + bW - lW, y0 + bH)},
+                        {ImVec2(x0 + bW, y0 + bH), ImVec2(x0 + bW, y0 + bH - lH)}
+                    };
+                    for (int ci = 0; ci < 8; ++ci) {
+                        bg->AddLine(corners[ci][0], corners[ci][1], shCol, boxThick + 1.2f);
+                        bg->AddLine(corners[ci][0], corners[ci][1], edgeCol, boxThick);
+                    }
+                }
+            }
+
+            const bool showSkill = cfg.esp_skill && !e.skill_tag.empty();
+            if (cfg.esp_name || cfg.esp_distance || cfg.esp_health || showSkill) {
+                const int curHp = std::clamp(static_cast<int>(std::lround(e.hp / std::max(1.0f, e.max_hp) * 100.0f)), 0, 100);
+                char dTxt[20];
+                std::snprintf(dTxt, sizeof(dTxt), "%dm", static_cast<int>(std::lround(e.dist)));
+                std::string nameStr = e.nick;
+                if (showSkill) nameStr += " [" + e.skill_tag + "]";
+                const float anchorY = y0 - nameplateLift;
+
+                if (useGhibli && (cfg.esp_name || showSkill)) {
+                    DrawGhibliNameplate(bg, hx, anchorY, nameStr.c_str(), dTxt, cfg.esp_distance,
+                                        cfg.esp_health, curHp, baseCol, uiScale);
+                } else {
+                    const bool hasText = cfg.esp_name || cfg.esp_distance || showSkill;
+                    if (!hasText && cfg.esp_health) {
+                        const float barW = std::clamp(bW, 36.0f * uiScale, 60.0f * uiScale);
+                        const float barH = 4.2f * uiScale;
+                        const float bx = hx - barW * 0.5f, by = anchorY - barH - 5.0f * uiScale;
+                        const float hpW = barW * static_cast<float>(curHp) / 100.0f;
+                        const ImU32 hCol = IM_COL32(std::min(510 * (100 - curHp) / 100, 255),
+                                                    std::min(510 * curHp / 100, 255), 55, 255);
+                        bg->AddRectFilled(ImVec2(bx - 1.0f, by - 1.0f), ImVec2(bx + barW + 1.0f, by + barH + 1.0f), IM_COL32(8, 10, 14, 225), 2.5f);
+                        if (hpW > 0.5f) bg->AddRectFilled(ImVec2(bx, by), ImVec2(bx + hpW, by + barH), hCol, 2.0f);
+                    } else if (hasText) {
+                        const float namePx = 15.5f * uiScale, distPx = 14.0f * uiScale;
+                        const float padX = 7.0f * uiScale, padY = 3.2f * uiScale, gapX = 6.0f * uiScale;
+                        const float dotSpace = 10.5f * uiScale;
+                        const bool showN = cfg.esp_name || showSkill;
+                        const ImVec2 nameSz = showN ? CalcTextSz(nameStr.c_str(), namePx, true) : ImVec2(0.0f, 0.0f);
+                        const ImVec2 distSz = cfg.esp_distance ? CalcTextSz(dTxt, distPx, false) : ImVec2(0.0f, 0.0f);
+                        const float rowW = dotSpace + nameSz.x + distSz.x + ((showN && cfg.esp_distance) ? gapX : 0.0f);
+                        const float rowH = std::max(nameSz.y, distSz.y);
+                        const float hpExtra = cfg.esp_health ? (6.8f * uiScale) : 0.0f;
+                        const float pillW = std::max(54.0f * uiScale, rowW + padX * 2.0f);
+                        const float pillH = rowH + padY * 2.0f + hpExtra;
+                        const float bx = hx - pillW * 0.5f, by = anchorY - pillH - 6.0f * uiScale;
+
+                        bg->AddRectFilled(ImVec2(bx, by), ImVec2(bx + pillW, by + pillH), IM_COL32(10, 12, 18, 222), 5.0f * uiScale);
+                        bg->AddRect(ImVec2(bx, by), ImVec2(bx + pillW, by + pillH), WithAlphaU32(baseCol, 0.85f), 5.0f * uiScale, 0, 1.15f);
+
+                        float curX = bx + padX;
+                        const float midY = by + padY + rowH * 0.5f;
+                        const float dotR = 3.2f * uiScale;
+                        if (e.is_bot) bg->AddCircle(ImVec2(curX + dotR, midY), dotR, baseCol, 12, 1.4f * uiScale);
+                        else          bg->AddCircleFilled(ImVec2(curX + dotR, midY), dotR, baseCol, 12);
+                        curX += dotSpace;
+
+                        if (showN) {
+                            DrawUiText(bg, ImVec2(curX, by + padY), namePx, IM_COL32(252, 254, 255, 255), nameStr.c_str(), true);
+                            curX += nameSz.x + gapX;
+                        }
+                        if (cfg.esp_distance) {
+                            DrawUiText(bg, ImVec2(curX, by + padY + (rowH - distSz.y) * 0.5f), distPx, baseCol, dTxt, false);
+                        }
+                        if (cfg.esp_health) {
+                            const float barW = pillW - padX * 2.0f, barH = 3.5f * uiScale;
+                            const float barY = by + pillH - barH - 2.5f * uiScale;
+                            const float hpW = barW * static_cast<float>(curHp) / 100.0f;
+                            const ImU32 hCol = IM_COL32(std::min(510 * (100 - curHp) / 100, 255),
+                                                        std::min(510 * curHp / 100, 255), 55, 255);
+                            bg->AddRectFilled(ImVec2(bx + padX, barY), ImVec2(bx + padX + barW, barY + barH), IM_COL32(255, 255, 255, 42), 2.0f);
+                            if (hpW > 0.5f) bg->AddRectFilled(ImVec2(bx + padX, barY), ImVec2(bx + padX + hpW, barY + barH), hCol, 2.0f);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cfg.esp_alert && off_cnt > 0) {
+            constexpr int kMaxArrows = 6;
+            if (off_cnt > kMaxArrows) {
+                std::partial_sort(offscreen, offscreen + kMaxArrows, offscreen + off_cnt,
+                    [](const OffscreenArrowCand& a, const OffscreenArrowCand& b) { return a.distM < b.distM; });
+                off_cnt = kMaxArrows;
+            }
+            for (int ai = 0; ai < off_cnt; ++ai) {
+                DrawOffscreenEnemyArrow(bg, sw, sh, uiScale, offscreen[ai].dx, offscreen[ai].dy, offscreen[ai].distM, offscreen[ai].col);
+            }
+        }
+
+        if (cfg.esp_count) {
+            char pT[16], bT[16];
+            std::snprintf(pT, sizeof(pT), "%d", real_players);
+            std::snprintf(bT, sizeof(bT), "%d", bot_cnt);
+            const float numPx = 20.0f * uiScale, lblPx = 13.0f * uiScale;
+            const ImVec2 pSz = CalcTextSz(pT, numPx, true), bSz = CalcTextSz(bT, numPx, true);
+            const ImVec2 plSz = CalcTextSz("PLY", lblPx, false), btSz = CalcTextSz("BOT", lblPx, false);
+            const float pillH = 34.0f * uiScale, padX = 14.0f * uiScale;
+            const float dotR = 4.4f * uiScale, dotAdv = 13.0f * uiScale, lblGap = 6.0f * uiScale, midGap = 20.0f * uiScale;
+            const float pillW = padX * 2.0f + dotAdv + plSz.x + lblGap + pSz.x + midGap + dotAdv + btSz.x + lblGap + bSz.x;
+            const float px = (sw - pillW) * 0.5f;
+            const float py = 74.0f * S;
+            const float r = pillH * 0.5f;
+
+            bg->AddRectFilled(ImVec2(px, py), ImVec2(px + pillW, py + pillH), IM_COL32(12, 14, 20, 226), r);
+            bg->AddRect(ImVec2(px, py), ImVec2(px + pillW, py + pillH), IM_COL32(255, 255, 255, 72), r, 0, 1.25f);
+            float cx = px + padX;
+            const float cy = py + pillH * 0.5f;
+            bg->AddCircleFilled(ImVec2(cx + dotR, cy), dotR, IM_COL32(244, 72, 84, 255), 14);
+            cx += dotAdv;
+            DrawUiText(bg, ImVec2(cx, cy - plSz.y * 0.5f), lblPx, IM_COL32(196, 204, 218, 240), "PLY", false);
+            cx += plSz.x + lblGap;
+            DrawUiText(bg, ImVec2(cx, cy - pSz.y * 0.5f), numPx, IM_COL32(255, 255, 255, 255), pT, true);
+            cx += pSz.x + midGap * 0.5f;
+            bg->AddLine(ImVec2(cx, py + 7.0f * uiScale), ImVec2(cx, py + pillH - 7.0f * uiScale), IM_COL32(255, 255, 255, 58), 1.2f);
+            cx += midGap * 0.5f;
+            bg->AddCircleFilled(ImVec2(cx + dotR, cy), dotR, botCol, 14);
+            cx += dotAdv;
+            DrawUiText(bg, ImVec2(cx, cy - btSz.y * 0.5f), lblPx, IM_COL32(196, 204, 218, 240), "BOT", false);
+            cx += btSz.x + lblGap;
+            DrawUiText(bg, ImVec2(cx, cy - bSz.y * 0.5f), numPx, IM_COL32(255, 255, 255, 255), bT, true);
+        }
+
+        if (cfg.esp_threat_warn && closest_m <= cfg.threat_dist_m) {
+            char tb[48];
+            std::snprintf(tb, sizeof(tb), "THREAT NEARBY: %.0fm", closest_m);
+            const float wPx = 15.5f * uiScale;
+            const ImVec2 tsz = CalcTextSz(tb, wPx, true);
+            const float pX = 14.0f * uiScale, pY = 5.0f * uiScale;
+            const float pw = tsz.x + pX * 2.0f, ph = tsz.y + pY * 2.0f;
+            const float bx = (sw - pw) * 0.5f, by = cfg.esp_count ? (116.0f * S) : (76.0f * S);
+            const float pulse = 0.78f + 0.22f * std::sin(animTime * 6.5f);
+            bg->AddRectFilled(ImVec2(bx, by), ImVec2(bx + pw, by + ph), IM_COL32(132, 16, 24, static_cast<int>(232.0f * pulse)), ph * 0.5f);
+            bg->AddRect(ImVec2(bx, by), ImVec2(bx + pw, by + ph), IM_COL32(255, 86, 98, 250), ph * 0.5f, 0, 1.4f);
+            DrawUiText(bg, ImVec2(bx + pX, by + pY), wPx, IM_COL32(255, 245, 246, 255), tb, true);
+        }
+    }
+
+    if (cfg.radar_enabled && ws.has_local_pos) {
+        const float rsz = cfg.radar_size * S;
+        if (g_eng.radar_x < 0.0f) { g_eng.radar_x = sw - rsz - 24.0f * S; g_eng.radar_y = 90.0f * S; }
+        g_eng.radar_x = std::clamp(g_eng.radar_x, 8.0f * S, std::max(8.0f * S, sw - rsz - 8.0f * S));
+        g_eng.radar_y = std::clamp(g_eng.radar_y, 8.0f * S, std::max(8.0f * S, sh - rsz - 8.0f * S));
+        const ImVec2 ctr(g_eng.radar_x + rsz * 0.5f, g_eng.radar_y + rsz * 0.5f);
+        const float rad = rsz * 0.5f;
+
+        bg->AddCircleFilled(ctr, rad, IM_COL32(12, 16, 24, 195), 48);
+        bg->AddCircle(ctr, rad, WithAlphaU32(accent, 0.85f), 48, 1.8f * S);
+        bg->AddCircle(ctr, rad * 0.5f, IM_COL32(255, 255, 255, 40), 36, 1.0f);
+        bg->AddLine(ImVec2(ctr.x - rad, ctr.y), ImVec2(ctr.x + rad, ctr.y), IM_COL32(255, 255, 255, 32), 1.0f);
+        bg->AddLine(ImVec2(ctr.x, ctr.y - rad), ImVec2(ctr.x, ctr.y + rad), IM_COL32(255, 255, 255, 32), 1.0f);
+        bg->AddCircleFilled(ctr, 3.8f * S, IM_COL32(72, 232, 148, 255), 14);
+
+        for (const auto& e : ws.enemies) {
+            const float dx = e.root.x - ws.local_pos.x;
+            const float dz = e.root.z - ws.local_pos.z;
+            float rx = dx, ry = -dz;
+            if (cfg.radar_rotate) {
+                const float fwd = dx * ws.cam_fwd_x + dz * ws.cam_fwd_z;
+                const float right = dx * (-ws.cam_fwd_z) + dz * ws.cam_fwd_x;
+                rx = right;
+                ry = -fwd;
+            }
+            const float scale = (rad - 8.0f * S) / std::max(20.0f, cfg.radar_range);
+            float px = rx * scale, py = ry * scale;
+            const float len = std::sqrt(px * px + py * py);
+            if (len > rad - 6.0f * S) { px *= (rad - 6.0f * S) / len; py *= (rad - 6.0f * S) / len; }
+            const ImU32 dc = e.is_bot ? botCol : playerCol;
+            bg->AddCircleFilled(ImVec2(ctr.x + px, ctr.y + py), 4.0f * S, dc, 14);
+        }
+    }
+}
+
+
+// =========================================================================
+// StudioUI Dynamic Island + 5-Tab Glass Menu (Critical Ops v1.0)
+// =========================================================================
+static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws, float sw, float sh, float S) {
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    const bool dark = IsDarkTheme(cfg.theme_id);
+    const ImU32 accent = ThemeAccentCol(cfg.theme_id);
+    const float op = std::clamp(cfg.ui_alpha, 0.55f, 1.0f);
+
+    if (cfg.radar_enabled && ws.has_local_pos && g_eng.radar_x >= 0.0f) {
+        const float rsz = cfg.radar_size * S;
+        ImGui::SetNextWindowPos(ImVec2(g_eng.radar_x, g_eng.radar_y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(rsz, rsz), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        if (ImGui::Begin("##dc_r_drag", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::InvisibleButton("##dc_r_hit", ImVec2(rsz, rsz));
+            if (ImGui::IsItemActivated()) {
+                g_eng.dragging_radar = true;
+                g_eng.radar_off_x = ImGui::GetIO().MousePos.x - g_eng.radar_x;
+                g_eng.radar_off_y = ImGui::GetIO().MousePos.y - g_eng.radar_y;
+            }
+            if (g_eng.dragging_radar) {
+                if (ImGui::IsMouseDown(0)) {
+                    g_eng.radar_x = ImGui::GetIO().MousePos.x - g_eng.radar_off_x;
+                    g_eng.radar_y = ImGui::GetIO().MousePos.y - g_eng.radar_off_y;
+                } else {
+                    g_eng.dragging_radar = false;
+                }
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    }
+
+    {
+        const bool collapsed_stealth = (!cfg.menu_open && cfg.pill_mode == 1);
+        const bool collapsed_ghost   = (!cfg.menu_open && cfg.pill_mode == 2);
+        const float pillW = 246.0f * S, pillH = 46.0f * S, halo = 12.0f * S;
+        const ImVec2 winSz = collapsed_stealth ? ImVec2(120.0f * S, 56.0f * S)
+                           : collapsed_ghost   ? ImVec2(180.0f * S, 58.0f * S)
+                                               : ImVec2(pillW + halo * 2.0f, pillH + halo * 2.0f);
+        const float baseX = (sw - winSz.x) * 0.5f;
+        const float baseY = (collapsed_stealth || collapsed_ghost) ? (6.0f * S) : (14.0f * S);
+        const ImVec2 winPos(std::clamp(baseX + g_eng.pill_off_x, 2.0f, std::max(2.0f, sw - winSz.x - 2.0f)),
+                            std::clamp(baseY + g_eng.pill_off_y, 2.0f, std::max(2.0f, sh - winSz.y - 2.0f)));
+
+        ImGui::SetNextWindowPos(winPos, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(winSz, ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        if (ImGui::Begin("##dc_bar", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            ImGui::SetCursorScreenPos(winPos);
+            ImGui::InvisibleButton("##dc_bar_btn", winSz);
+            if (ImGui::IsItemActivated()) g_eng.dragging_pill = false;
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0, 12.0f * S)) {
+                g_eng.dragging_pill = true;
+                g_eng.pill_off_x += ImGui::GetIO().MouseDelta.x;
+                g_eng.pill_off_y += ImGui::GetIO().MouseDelta.y;
+            }
+            if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(0) && !g_eng.dragging_pill) {
+                cfg.menu_open = !cfg.menu_open;
+                g_eng.cfg_dirty.store(true, std::memory_order_release);
+            }
+
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            const ImU32 dotCol = (g_eng.record_pid.load() > 0)
+                ? WithAlphaU32(IM_COL32(255, 68, 84, 255), op)
+                : (ws.cops_pid > 0 ? WithAlphaU32(IM_COL32(74, 222, 128, 255), op)
+                                   : WithAlphaU32(IM_COL32(246, 178, 56, 255), op));
+
+            if (collapsed_ghost) {
+                /* 0 pixels drawn when menu is closed */
+            } else if (collapsed_stealth) {
+                const ImVec2 ctr(winPos.x + winSz.x * 0.5f, winPos.y + 18.0f * S);
+                d->AddCircleFilled(ctr, 6.2f * S, IM_COL32(16, 18, 26, 56), 16);
+                d->AddCircleFilled(ctr, 3.6f * S, WithAlphaU32(dotCol, 0.28f), 14);
+            } else {
+                const ImVec2 p(winPos.x + halo, winPos.y + halo);
+                const ImVec2 q(p.x + pillW, p.y + pillH);
+                const ImU32 fill = WithAlphaU32(IM_COL32(16, 18, 26, 255), 0.95f * op);
+                const ImU32 brd  = WithAlphaU32(cfg.menu_open ? accent : IM_COL32(255, 255, 255, 255),
+                                                (cfg.menu_open ? 0.80f : 0.18f) * op);
+                const ImU32 inkP = WithAlphaU32(IM_COL32(246, 248, 254, 255), 0.98f * op);
+                DrawStudioRect(d, p, q, pillH * 0.5f, fill, brd, 1.35f, true, op, true);
+
+                const char* lbl = cfg.menu_open ? "Tap to Close Menu" : "Tap to Open Menu";
+                const float lpx = 15.0f * S;
+                const ImVec2 tsz = CalcTextSz(lbl, lpx, true);
+                const float dotR = 4.6f * S;
+                const float totalW = dotR * 2.0f + 10.0f * S + tsz.x;
+                const float sx = p.x + (pillW - totalW) * 0.5f;
+                const float cy = p.y + pillH * 0.5f;
+                d->AddCircleFilled(ImVec2(sx + dotR, cy), dotR, dotCol, 16);
+                DrawUiText(d, ImVec2(sx + dotR * 2.0f + 10.0f * S, cy - tsz.y * 0.5f), lpx, inkP, lbl, true);
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    }
+
+    {
+        std::string tm;
+        {
+            std::lock_guard<std::mutex> lk(g_eng.toast_mtx);
+            if (!g_eng.toast_msg.empty() && std::chrono::steady_clock::now() < g_eng.toast_until) tm = g_eng.toast_msg;
+        }
+        if (!tm.empty() && !cfg.hide_toasts) {
+            ImFont* f = g_eng.body_font ? g_eng.body_font : ImGui::GetFont();
+            const ImVec2 tsz = f->CalcTextSizeA(13.0f * S, FLT_MAX, 0.0f, tm.c_str());
+            const float tx = (sw - tsz.x) * 0.5f, ty = sh - 68.0f * S;
+            fg->AddRectFilled(ImVec2(tx - 16.0f * S, ty - 7.0f * S), ImVec2(tx + tsz.x + 16.0f * S, ty + tsz.y + 7.0f * S),
+                              IM_COL32(16, 20, 30, 230), 14.0f * S);
+            DrawUiText(fg, ImVec2(tx, ty), 13.0f * S, IM_COL32(250, 252, 255, 255), tm.c_str(), false);
+        }
+    }
+
+    if (!cfg.menu_open) return;
+
+    const float mw = std::min(sw - 22.0f * S, 660.0f * S);
+    const float mh = std::min(sh - 96.0f * S, 456.0f * S);
+    if (g_eng.menu_x < 0.0f) { g_eng.menu_x = (sw - mw) * 0.5f; g_eng.menu_y = std::max(72.0f * S, (sh - mh) * 0.5f); }
+    g_eng.menu_x = std::clamp(g_eng.menu_x, 8.0f * S, std::max(8.0f * S, sw - mw - 8.0f * S));
+    g_eng.menu_y = std::clamp(g_eng.menu_y, 68.0f * S, std::max(68.0f * S, sh - mh - 8.0f * S));
+
+    const ImVec2 pos(g_eng.menu_x, g_eng.menu_y);
+    const ImU32 cardBg  = WithAlphaU32(dark ? IM_COL32(18, 22, 32, 246) : IM_COL32(248, 250, 255, 246), op);
+    const ImU32 panelBg = WithAlphaU32(dark ? IM_COL32(26, 30, 44, 242) : IM_COL32(238, 242, 250, 242), op);
+    const ImU32 trackBg = WithAlphaU32(dark ? IM_COL32(46, 52, 70, 255) : IM_COL32(214, 220, 234, 255), op);
+    const ImU32 border  = WithAlphaU32(dark ? IM_COL32(72, 82, 108, 175) : IM_COL32(198, 206, 224, 210), op);
+    const ImU32 ink     = dark ? IM_COL32(244, 246, 255, 255) : IM_COL32(18, 24, 36, 255);
+    const ImU32 muted   = dark ? IM_COL32(162, 172, 198, 255) : IM_COL32(96, 106, 128, 255);
+
+    ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(mw, mh), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+
+    if (ImGui::Begin("##dc_win", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        DrawStudioRect(dl, pos, ImVec2(pos.x + mw, pos.y + mh), 18.0f * S, cardBg, border, 1.25f, dark, op, true);
+
+        const float topH = 54.0f * S;
+        ImGui::SetCursorScreenPos(pos);
+        ImGui::InvisibleButton("##dc_drag", ImVec2(148.0f * S, topH));
+        if (ImGui::IsItemActivated()) {
+            g_eng.dragging_menu = true;
+            g_eng.drag_off_x = ImGui::GetIO().MousePos.x - g_eng.menu_x;
+            g_eng.drag_off_y = ImGui::GetIO().MousePos.y - g_eng.menu_y;
+        }
+        if (g_eng.dragging_menu) {
+            if (ImGui::IsMouseDown(0)) {
+                g_eng.menu_x = ImGui::GetIO().MousePos.x - g_eng.drag_off_x;
+                g_eng.menu_y = ImGui::GetIO().MousePos.y - g_eng.drag_off_y;
+            } else {
+                g_eng.dragging_menu = false;
+            }
+        }
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 1.0", true);
+
+        static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
+        const float tabW = 76.0f * S, tabH = 34.0f * S;
+        float tx = pos.x + mw - (5 * tabW + 4 * 5.0f * S) - 12.0f * S;
+        for (int i = 0; i < 5; ++i) {
+            const bool sel = (cfg.active_page == i);
+            ImGui::SetCursorScreenPos(ImVec2(tx, pos.y + 10.0f * S));
+            char tid[24]; std::snprintf(tid, sizeof(tid), "##ctab_%d", i);
+            if (DrawPillBtn(dl, tid, kTabs[i], tabW, tabH, S,
+                            sel ? WithAlphaU32(accent, op) : panelBg,
+                            sel ? IM_COL32(255, 255, 255, 255) : ink, sel ? 0 : border, nullptr)) {
+                cfg.active_page = i;
+            }
+            tx += tabW + 5.0f * S;
+        }
+
+        const float pad = 14.0f * S;
+        const float bodyY = pos.y + topH + 4.0f * S;
+        const float bodyH = mh - topH - 18.0f * S;
+        const float colW = (mw - pad * 3.0f) * 0.5f;
+
+        const ImVec2 lp0(pos.x + pad, bodyY);
+        const ImVec2 rp0(pos.x + pad * 2.0f + colW, bodyY);
+        dl->AddRectFilled(lp0, ImVec2(lp0.x + colW, bodyY + bodyH), panelBg, 14.0f * S);
+        dl->AddRectFilled(rp0, ImVec2(rp0.x + colW, bodyY + bodyH), panelBg, 14.0f * S);
+
+        const ImVec2 lPanePos(lp0.x + 10.0f * S, bodyY + 10.0f * S);
+        const ImVec2 lPaneSz(colW - 20.0f * S, bodyH - 20.0f * S);
+        ImGui::SetCursorScreenPos(lPanePos);
+        if (ImGui::BeginChild("##dc_left", lPaneSz, false, ImGuiWindowFlags_NoScrollbar)) {
+            UpdateSmoothTouchScroll(g_eng.scroll_l, lPanePos, lPaneSz, S, cfg.active_page);
+            ImDrawList* ld = ImGui::GetWindowDrawList();
+            const float lw = lPaneSz.x - 4.0f * S;
+            const float rh = 46.0f * S;
+            if (cfg.active_page == 0) {
+                char buf[128];
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Live Engine Telemetry", true);
+                ImGui::Dummy(ImVec2(1, 24.0f * S));
+                std::snprintf(buf, sizeof(buf), "Status: %s", ws.status.c_str());
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, muted, buf); ImGui::Dummy(ImVec2(1, 19.0f * S));
+                std::snprintf(buf, sizeof(buf), "PID: %d | LocalTeam: %d", ws.cops_pid, ws.local_team);
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, muted, buf); ImGui::Dummy(ImVec2(1, 19.0f * S));
+                std::snprintf(buf, sizeof(buf), "Profile: %s (%s)", ws.ini_loaded ? "LOADED" : "BUILT-IN",
+                              ws.ini_ver.empty() ? "Stage9" : ws.ini_ver.c_str());
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, ws.ini_loaded ? IM_COL32(48, 200, 118, 255) : muted, buf);
+                ImGui::Dummy(ImVec2(1, 19.0f * S));
+                std::snprintf(buf, sizeof(buf), "VP:src%d | Enemies:%zu (dict=%d t=%d)",
+                              ws.vp_source, ws.enemies.size(), ws.raw_dict_cnt, ws.drop_team);
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.6f * S, muted, buf); ImGui::Dummy(ImVec2(1, 26.0f * S));
+
+                if (DrawPillBtn(ld, "##p_combat", "Quick Preset: Combat ESP", lw, 44.0f * S, S,
+                                WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_l)) {
+                    cfg.esp_enabled = true; cfg.esp_box = true; cfg.esp_skeleton = true;
+                    cfg.esp_name = true; cfg.esp_distance = true;
+                    cfg.esp_count = true; cfg.esp_alert = true;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    SetToast("Preset: Combat ESP ON");
+                }
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
+                if (DrawPillBtn(ld, "##p_alloff", "Panic: All OFF (Restore Vanilla)", lw, 44.0f * S, S,
+                                trackBg, ink, border, &g_eng.scroll_l)) {
+                    cfg.esp_enabled = false; cfg.radar_enabled = false; cfg.esp_threat_warn = false;
+                    cfg.crosshair_fov = false; cfg.aa_native_enabled = false;
+                    cfg.aim_lock_enabled = false; cfg.recoil_enabled = false;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    SetToast("All OFF + Vanilla Restored");
+                }
+            } else if (cfg.active_page == 1) {
+                DrawToggleRow(ld, "##v_en",   "Master ESP",       cfg.esp_enabled,    lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_box",  "2D Box",           cfg.esp_box,        lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_fill", "Filled Box",       cfg.esp_filled_box, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_skel", "3D Skeleton",      cfg.esp_skeleton,   lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_nm",   "Operator Tag",     cfg.esp_name,       lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_dist", "Distance",         cfg.esp_distance,   lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##v_ffa",  "FFA / Show All",   cfg.esp_ffa_all,    lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+            } else if (cfg.active_page == 2) {
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Native 5-Getter COW Assist", true);
+                ImGui::Dummy(ImVec2(1, 20.0f * S));
+                char aabuf[96];
+                std::snprintf(aabuf, sizeof(aabuf), "Status: %s", ws.aa_diag.c_str());
+                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.2f * S,
+                           ws.aa_native_active ? IM_COL32(58, 218, 128, 255) : muted, aabuf, true);
+                ImGui::Dummy(ImVec2(1, 18.0f * S));
+                DrawToggleRow(ld, "##aa_nat",  "Enable Native COW AA", cfg.aa_native_enabled, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawSliderRow(ld, "##aa_cn",   "Cone Radius",          cfg.aa_cone_radius,  3.0f, 18.0f, "%.1f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                DrawSliderRow(ld, "##aa_pl",   "Pull Multiplier",      cfg.aa_pull_mult,    0.5f,  6.0f, "%.2f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                DrawSliderRow(ld, "##aa_fr",   "Friction Strength",    cfg.aa_friction_str, 0.3f,  2.5f, "%.2f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                DrawSliderRow(ld, "##aa_mf",   "Max Friction (<=0.85)",cfg.aa_max_friction, 0.30f, 0.85f,"%.2f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                DrawSliderRow(ld, "##aa_lk",   "Lock Retention",       cfg.aa_lock_ret,     0.5f,  4.0f, "%.2fs",lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                const float pw3 = (lw - 10.0f * S) / 3.0f;
+                const ImVec2 ap0 = ImGui::GetCursorScreenPos();
+                if (DrawPillBtn(ld, "##aa_p1", "Legit", pw3, 36.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
+                    cfg.aa_cone_radius = 5.0f; cfg.aa_pull_mult = 1.2f; cfg.aa_friction_str = 0.60f;
+                    cfg.aa_max_friction = 0.65f; cfg.aa_lock_ret = 0.85f;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    SetToast("AA Preset: Legit");
+                }
+                ImGui::SetCursorScreenPos(ImVec2(ap0.x + pw3 + 5.0f * S, ap0.y));
+                if (DrawPillBtn(ld, "##aa_p2", "Strong", pw3, 36.0f * S, S, WithAlphaU32(accent, op), IM_COL32(255,255,255,255), 0, &g_eng.scroll_l)) {
+                    cfg.aa_cone_radius = 8.5f; cfg.aa_pull_mult = 2.4f; cfg.aa_friction_str = 1.10f;
+                    cfg.aa_max_friction = 0.78f; cfg.aa_lock_ret = 1.50f;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    SetToast("AA Preset: Strong");
+                }
+                ImGui::SetCursorScreenPos(ImVec2(ap0.x + (pw3 + 5.0f * S) * 2.0f, ap0.y));
+                if (DrawPillBtn(ld, "##aa_p3", "Hyper", pw3, 36.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
+                    cfg.aa_cone_radius = 14.0f; cfg.aa_pull_mult = 4.2f; cfg.aa_friction_str = 1.85f;
+                    cfg.aa_max_friction = 0.85f; cfg.aa_lock_ret = 2.50f;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    SetToast("AA Preset: Hyper Sticky");
+                }
+                ImGui::SetCursorScreenPos(ImVec2(ap0.x, ap0.y + 42.0f * S));
+            } else if (cfg.active_page == 3) {
+                DrawToggleRow(ld, "##r_en",   "2D Circular Radar", cfg.radar_enabled, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                DrawToggleRow(ld, "##r_rot",  "Rotate With View",  cfg.radar_rotate,  lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                DrawSliderRow(ld, "##r_rng",  "Radar Range",       cfg.radar_range, 30.0f, 220.0f, "%.0fm",  lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                DrawSliderRow(ld, "##r_sz",   "Radar Size",        cfg.radar_size, 120.0f, 280.0f, "%.0fpx", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+            } else {
+                if (DrawToggleRow(ld, "##s_sp", "Protected Layer (Screen Hide)", cfg.streamproof, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l)) {
+                    g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
+                }
+                DrawToggleRow(ld, "##s_ht", "Hide Toast Banners", cfg.hide_toasts, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                static const char* kPillLbl[3] = { "Pill: Full Island", "Pill: Stealth Dot", "Pill: Ghost (Invisible)" };
+                if (DrawPillBtn(ld, "##s_pm", kPillLbl[std::clamp(cfg.pill_mode, 0, 2)], lw, 40.0f * S, S,
+                                cfg.pill_mode > 0 ? WithAlphaU32(accent, op) : trackBg,
+                                cfg.pill_mode > 0 ? IM_COL32(255, 255, 255, 255) : ink, cfg.pill_mode > 0 ? 0 : border, &g_eng.scroll_l)) {
+                    cfg.pill_mode = (cfg.pill_mode + 1) % 3;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    if (cfg.pill_mode == 2) SetToast("Ghost Pill: tap top-center to reopen");
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                DrawToggleRow(ld, "##s_td",   "Touch Debug Dot",  cfg.show_touch_dot, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                if (DrawToggleRow(ld, "##s_st", "Stretch Screen", cfg.stretch_enabled, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l)) {
+                    ApplyStretchScreenState(cfg.stretch_enabled, cfg.stretch_preset);
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                DrawSliderRow(ld, "##s_op",   "UI Opacity",       cfg.ui_alpha, 0.55f, 1.0f, "%.2f", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                static const char* kRotLbl[5] = { "Touch Rot: Auto", "Touch Rot: 0 deg", "Touch Rot: 90 deg", "Touch Rot: 180 deg", "Touch Rot: 270 deg" };
+                const int ridx = std::clamp(cfg.touch_rot_override + 1, 0, 4);
+                if (DrawPillBtn(ld, "##s_rot", kRotLbl[ridx], lw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
+                    cfg.touch_rot_override = (cfg.touch_rot_override >= 3) ? -1 : (cfg.touch_rot_override + 1);
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
+                const bool sealed = g_eng.hook_sealed.load(std::memory_order_acquire);
+                if (DrawPillBtn(ld, "##s_seal",
+                                sealed ? "Hook Sealed" : "Seal Kernel Hook",
+                                lw, 40.0f * S, S,
+                                sealed ? trackBg : WithAlphaU32(accent, op),
+                                sealed ? ink : IM_COL32(255, 255, 255, 255),
+                                sealed ? border : 0,
+                                &g_eng.scroll_l)) {
+                    if (!sealed) {
+                        g_eng.seal_hook_req.store(true, std::memory_order_release);
+                        g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    } else {
+                        SetToast("Already sealed for this boot", 1800);
+                    }
+                }
+            }
+            ImGui::Dummy(ImVec2(1, 10.0f * S));
+        }
+        ImGui::EndChild();
+
+        const ImVec2 rPanePos(rp0.x + 10.0f * S, bodyY + 10.0f * S);
+        const ImVec2 rPaneSz(colW - 20.0f * S, bodyH - 20.0f * S);
+        ImGui::SetCursorScreenPos(rPanePos);
+        if (ImGui::BeginChild("##dc_right", rPaneSz, false, ImGuiWindowFlags_NoScrollbar)) {
+            UpdateSmoothTouchScroll(g_eng.scroll_r, rPanePos, rPaneSz, S, cfg.active_page);
+            ImDrawList* rd = ImGui::GetWindowDrawList();
+            const float rw = rPaneSz.x - 4.0f * S;
+            const float rh = 46.0f * S;
+            if (cfg.active_page == 0) {
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Quick Actions", true);
+                ImGui::Dummy(ImVec2(1, 24.0f * S));
+                if (DrawPillBtn(rd, "##h_ini", "Reload C-OPS Profile", rw, 42.0f * S, S,
+                                WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
+                    g_eng.reload_ini_req.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 9.0f * S));
+                if (DrawPillBtn(rd, "##h_sav", "Save Config", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    SaveConfigToFile(cfg);
+                }
+                ImGui::Dummy(ImVec2(1, 9.0f * S));
+                const bool isRec = (g_eng.record_pid.load() > 0);
+                if (DrawPillBtn(rd, "##h_rec", isRec ? "Stop Screen Record" : "Start Screen Record", rw, 42.0f * S, S,
+                                isRec ? IM_COL32(226, 56, 72, 255) : trackBg,
+                                isRec ? IM_COL32(255, 255, 255, 255) : ink, border, &g_eng.scroll_r)) {
+                    ToggleRootScreenRecord();
+                }
+                ImGui::Dummy(ImVec2(1, 9.0f * S));
+                if (DrawPillBtn(rd, "##h_prb", "Save Diag Log", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    g_eng.dump_probe_req.store(true, std::memory_order_release);
+                }
+            } else if (cfg.active_page == 1) {
+                DrawToggleRow(rd, "##v_ln",   "Snaplines",        cfg.esp_line,        rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_cnt",  "Enemy Counter",    cfg.esp_count,       rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_alrt", "Offscreen Arrows", cfg.esp_alert,       rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_thr",  "Threat Warning",   cfg.esp_threat_warn, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##v_xh",   "Crosshair / FOV",  cfg.crosshair_fov,   rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                if (DrawPillBtn(rd, "##v_sty", cfg.esp_style == 0 ? "ESP Theme: Classic" : "ESP Theme: Ghibli",
+                                rw, 42.0f * S, S, WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
+                    cfg.esp_style = (cfg.esp_style == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                static const char* kPCol[5] = { "Enemy: Sky Blue", "Enemy: Crimson", "Enemy: Sakura", "Enemy: Gold", "Enemy: White" };
+                static const char* kBCol[4] = { "Ally: Emerald", "Ally: Cyan", "Ally: Amber", "Ally: Lavender" };
+                const float cw2 = (rw - 8.0f * S) * 0.5f;
+                const ImVec2 cp0 = ImGui::GetCursorScreenPos();
+                if (DrawPillBtn(rd, "##v_pcol", kPCol[std::clamp(cfg.player_col_id, 0, 4)],
+                                cw2, 38.0f * S, S, trackBg, PlayerPresetColor(cfg.player_col_id), border, &g_eng.scroll_r)) {
+                    cfg.player_col_id = (cfg.player_col_id + 1) % 5;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(cp0.x + cw2 + 8.0f * S, cp0.y));
+                if (DrawPillBtn(rd, "##v_bcol", kBCol[std::clamp(cfg.bot_col_id, 0, 3)],
+                                cw2, 38.0f * S, S, trackBg, BotPresetColor(cfg.bot_col_id), border, &g_eng.scroll_r)) {
+                    cfg.bot_col_id = (cfg.bot_col_id + 1) % 4;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(cp0.x, cp0.y + 46.0f * S));
+                if (DrawPillBtn(rd, "##v_bst", cfg.esp_box_style == 0 ? "Classic Box: Corner" : "Classic Box: Full",
+                                rw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.esp_box_style = (cfg.esp_box_style == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                static const char* kLineLbl[3] = { "Snapline: Top", "Snapline: Center", "Snapline: Bottom" };
+                if (DrawPillBtn(rd, "##v_lnt", kLineLbl[std::clamp(cfg.esp_line_target, 0, 2)],
+                                rw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.esp_line_target = (cfg.esp_line_target + 1) % 3;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                DrawSliderRow(rd, "##v_md", "Max ESP Distance", cfg.max_dist, 40.0f, 400.0f, "%.0fm", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##v_st", "Skeleton Width",   cfg.skel_thick, 1.0f, 3.5f, "%.1fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##v_fv", "FOV Circle Size",  cfg.fov_radius, 40.0f, 320.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+            } else if (cfg.active_page == 2) {
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Soft Aimlock (Pitch/Yaw)", true);
+                ImGui::Dummy(ImVec2(1, 20.0f * S));
+                DrawToggleRow(rd, "##al_en",  "Enable Soft Aimlock", cfg.aim_lock_enabled, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##al_tch", "Only While Touching", cfg.aim_touch_only,   rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                if (DrawPillBtn(rd, "##al_bn", cfg.aim_target_bone == 0 ? "Target Bone: Head" : "Target Bone: Chest",
+                                rw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.aim_target_bone = (cfg.aim_target_bone == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                DrawSliderRow(rd, "##al_sm", "Lock Smoothness", cfg.aim_smooth, 0.04f, 0.45f, "%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##al_fv", "Lock FOV Radius", cfg.fov_radius, 40.0f, 320.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Recoil Dampener", true);
+                ImGui::Dummy(ImVec2(1, 20.0f * S));
+                DrawToggleRow(rd, "##rc_en", "Enable Recoil Control", cfg.recoil_enabled, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##rc_rd", "Recoil Reduction",      cfg.recoil_reduce, 0.0f, 1.0f, "%.2f", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                ImGui::Dummy(ImVec2(1, 8.0f * S));
+                if (DrawPillBtn(rd, "##cb_off", "Restore All Combat (OFF)", rw, 40.0f * S, S,
+                                IM_COL32(214, 54, 70, 255), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
+                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false; cfg.recoil_enabled = false;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    SetToast("Restoring Vanilla C-OPS Combat...");
+                }
+            } else if (cfg.active_page == 3) {
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Radar Position (or Drag)", true);
+                ImGui::Dummy(ImVec2(1, 24.0f * S));
+                if (DrawPillBtn(rd, "##r_tl", "Snap Top-Left", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    g_eng.radar_x = 24.0f * S; g_eng.radar_y = 90.0f * S;
+                }
+                ImGui::Dummy(ImVec2(1, 9.0f * S));
+                if (DrawPillBtn(rd, "##r_tr", "Snap Top-Right", rw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    g_eng.radar_x = sw - cfg.radar_size * S - 24.0f * S; g_eng.radar_y = 90.0f * S;
+                }
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
+                DrawSliderRow(rd, "##r_td", "Threat Alert Dist", cfg.threat_dist_m, 8.0f, 80.0f, "%.0fm", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+            } else {
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Studio Theme", true);
+                ImGui::Dummy(ImVec2(1, 22.0f * S));
+                static const char* kTh[THEME_COUNT] = { "Dawn", "Sky", "Night", "Amber", "Cyan", "Emerald", "Light Glass", "Sakura" };
+                const float tw = (rw - 8.0f * S) * 0.5f, th = 36.0f * S;
+                for (int ti = 0; ti < THEME_COUNT; ti += 2) {
+                    const ImVec2 r0 = ImGui::GetCursorScreenPos();
+                    for (int k = 0; k < 2 && (ti + k) < THEME_COUNT; ++k) {
+                        const int idx = ti + k;
+                        ImGui::SetCursorScreenPos(ImVec2(r0.x + k * (tw + 8.0f * S), r0.y));
+                        char bid[24]; std::snprintf(bid, sizeof(bid), "##th_%d", idx);
+                        const bool sel = (cfg.theme_id == idx);
+                        if (DrawPillBtn(rd, bid, kTh[idx], tw, th, S,
+                                        sel ? WithAlphaU32(ThemeAccentCol(idx), op) : trackBg,
+                                        sel ? IM_COL32(255, 255, 255, 255) : ink, sel ? 0 : border, &g_eng.scroll_r)) {
+                            cfg.theme_id = idx;
+                        }
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + th + 7.0f * S));
+                }
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
+                const ImVec2 b0 = ImGui::GetCursorScreenPos();
+                if (DrawPillBtn(rd, "##s_rst", "Reset Defaults", tw, 42.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    const int kt = cfg.theme_id; const float ka = cfg.ui_alpha;
+                    cfg = OverlayConfig{}; cfg.menu_open = true; cfg.active_page = 4;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                    cfg.theme_id = kt; cfg.ui_alpha = ka;
+                    g_eng.pill_off_x = 0.0f; g_eng.pill_off_y = 0.0f;
+                    ApplyStretchScreenState(false, 0);
+                    SetToast("Defaults restored (All OFF)");
+                }
+                ImGui::SetCursorScreenPos(ImVec2(b0.x + tw + 8.0f * S, b0.y));
+                if (DrawPillBtn(rd, "##s_exit", "Exit Menu", tw, 42.0f * S, S,
+                                IM_COL32(220, 48, 66, 255), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
+                    g_eng.exit_requested.store(true); g_eng.running.store(false);
+                }
+            }
+            ImGui::Dummy(ImVec2(1, 10.0f * S));
+        }
+        ImGui::EndChild();
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
+// =========================================================================
+// EGL + GLES3 Render Thread (0ms Live Camera VP Projection)
+// =========================================================================
+static void RenderThreadMain() {
+    prctl(PR_SET_NAME, "RenderThread", 0, 0, 0);
+    EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, nullptr, nullptr)) { g_eng.running.store(false); return; }
+
+    const EGLint cfg_attr[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE
+    };
+    EGLConfig egl_cfg = nullptr; EGLint num_cfg = 0;
+    if (!eglChooseConfig(dpy, cfg_attr, &egl_cfg, 1, &num_cfg) || num_cfg < 1) { eglTerminate(dpy); g_eng.running.store(false); return; }
+    const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    EGLContext ctx = eglCreateContext(dpy, egl_cfg, EGL_NO_CONTEXT, ctx_attr);
+    if (ctx == EGL_NO_CONTEXT) { eglTerminate(dpy); g_eng.running.store(false); return; }
+
+    EGLSurface egl_surf = EGL_NO_SURFACE;
+    auto bind_win = [&](ANativeWindow* w) -> bool {
+        if (egl_surf != EGL_NO_SURFACE) {
+            eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            eglDestroySurface(dpy, egl_surf);
+            egl_surf = EGL_NO_SURFACE;
+        }
+        if (!w) return false;
+        egl_surf = eglCreateWindowSurface(dpy, egl_cfg, w, nullptr);
+        if (egl_surf == EGL_NO_SURFACE || !eglMakeCurrent(dpy, egl_surf, egl_surf, ctx)) return false;
+        eglSwapInterval(dpy, 1);
+        return true;
+    };
+    {
+        std::lock_guard<std::mutex> lk(g_eng.win_mtx);
+        if (!bind_win(g_eng.active_win)) { eglDestroyContext(dpy, ctx); eglTerminate(dpy); g_eng.running.store(false); return; }
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.MouseDragThreshold = 10.0f;
+
+    ImFontConfig fc; fc.FontDataOwnedByAtlas = false; fc.OversampleH = 2; fc.OversampleV = 1;
+    g_eng.body_font  = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(StudioUI::RegularFontData), StudioUI::RegularFontDataSize, 24.0f, &fc);
+    g_eng.title_font = io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(StudioUI::HeadingFontData), StudioUI::HeadingFontDataSize, 26.0f, &fc);
+    if (!g_eng.body_font) g_eng.body_font = io.Fonts->AddFontDefault();
+    if (!g_eng.title_font) g_eng.title_font = g_eng.body_font;
+    io.FontDefault = g_eng.body_font;
+    ImGui::GetStyle().ScrollbarSize = 12.0f;
+    ImGui::GetStyle().ScrollbarRounding = 6.0f;
+    ImGui_ImplOpenGL3_Init("#version 300 es");
+
+    byte_mem::Client cam_cli;
+    for (int attempt = 0; attempt < 20 && g_eng.running.load(std::memory_order_relaxed); ++attempt) {
+        const int shared = g_eng.shared_drv_fd.exchange(-1, std::memory_order_acq_rel);
+        if (shared >= 0) { cam_cli.AdoptFd(shared); break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    if (!cam_cli.IsOpen() && !g_eng.hook_sealed.load(std::memory_order_acquire)) {
+        if (!cam_cli.Open(g_eng.dev_path)) {
+            const std::string fb = DC_STR("/dev/diag_ipc0");
+            cam_cli.Open(fb);
+        }
+    }
+    int32_t cam_cli_pid = 0;
+
+    auto prev_tp = std::chrono::steady_clock::now();
+    while (g_eng.running.load(std::memory_order_relaxed)) {
+        {
+            std::lock_guard<std::mutex> lk(g_eng.win_mtx);
+            if (g_eng.has_pending_win) {
+                ANativeWindow* old = g_eng.active_win;
+                g_eng.active_win = g_eng.pending_win;
+                g_eng.pending_win = nullptr;
+                g_eng.has_pending_win = false;
+                bind_win(g_eng.active_win);
+                if (old) ANativeWindow_release(old);
+            }
+        }
+        const auto now_tp = std::chrono::steady_clock::now();
+        io.DeltaTime = std::clamp(std::chrono::duration<float>(now_tp - prev_tp).count(), 1.0f / 240.0f, 0.1f);
+        prev_tp = now_tp;
+
+        const int w = g_eng.screen_w.load(std::memory_order_relaxed);
+        const int h = g_eng.screen_h.load(std::memory_order_relaxed);
+        if (w <= 0 || h <= 0) { std::this_thread::sleep_for(std::chrono::milliseconds(16)); continue; }
+        io.DisplaySize = ImVec2(static_cast<float>(w), static_cast<float>(h));
+
+        std::vector<TouchEvent> tevs;
+        bool has_more_touch = false;
+        bool t_active = false; float t_x = 0.0f, t_y = 0.0f;
+        {
+            std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
+            t_active = g_eng.touch_active; t_x = g_eng.last_touch_x; t_y = g_eng.last_touch_y;
+            if (!g_eng.touch_queue.empty()) {
+                size_t take = 0;
+                const bool first_down = g_eng.touch_queue[0].down;
+                while (take < g_eng.touch_queue.size() && g_eng.touch_queue[take].down == first_down) ++take;
+                tevs.assign(g_eng.touch_queue.begin(), g_eng.touch_queue.begin() + static_cast<ptrdiff_t>(take));
+                g_eng.touch_queue.erase(g_eng.touch_queue.begin(), g_eng.touch_queue.begin() + static_cast<ptrdiff_t>(take));
+                has_more_touch = !g_eng.touch_queue.empty();
+            }
+        }
+        if (has_more_touch) g_eng.touch_dirty.store(true, std::memory_order_release);
+        for (const auto& te : tevs) {
+            io.AddMousePosEvent(te.x, te.y);
+            io.AddMouseButtonEvent(0, te.down);
+        }
+
+        OverlayConfig cfg{};
+        { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
+        WorldSnapshot ws{};
+        { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); ws = g_eng.snap; }
+
+        // 0ms Render-Time VP Refresh
+        float live_vp[16]{};
+        bool has_live_vp = ws.has_vp;
+        if (has_live_vp) std::memcpy(live_vp, ws.vp, sizeof(live_vp));
+        if (cfg.esp_enabled && ws.cops_pid > 0 && cam_cli.IsOpen()) {
+            if (cam_cli_pid != ws.cops_pid) { cam_cli.SetTargetPid(ws.cops_pid); cam_cli_pid = ws.cops_pid; }
+            if ((ws.vp_source == 1 || ws.vp_source == 2) && byte_mem::Client::IsLikelyUserPtr(ws.native_cam)) {
+                int dummy_src = 0;
+                float fresh[16]{};
+                if (ReadNativeCameraVP(cam_cli, ws.native_cam,
+                                       g_eng.active_w2c_off.load(std::memory_order_relaxed),
+                                       g_eng.active_proj_off.load(std::memory_order_relaxed),
+                                       g_eng.active_prev_vp_off.load(std::memory_order_relaxed),
+                                       fresh, dummy_src)) {
+                    std::memcpy(live_vp, fresh, sizeof(live_vp));
+                    has_live_vp = true;
+                }
+            } else if (ws.vp_source == 3 && byte_mem::Client::IsLikelyUserPtr(ws.cam_static_fields)) {
+                float fresh[16]{};
+                if (cam_cli.ReadRaw(ws.cam_static_fields + ws.vp_static_off, fresh, sizeof(fresh)) &&
+                    IsPlausibleVPMatrix(fresh)) {
+                    std::memcpy(live_vp, fresh, sizeof(live_vp));
+                    has_live_vp = true;
+                }
+            }
+        }
+
+        // 120Hz Micro-Extrapolation
+        if (cfg.esp_enabled && !ws.enemies.empty() && ws.snap_tp.time_since_epoch().count() > 0) {
+            const float render_dt = std::clamp(std::chrono::duration<float>(now_tp - ws.snap_tp).count(), 0.0f, 0.040f);
+            if (render_dt > 0.001f) {
+                for (auto& e : ws.enemies) {
+                    const float spd2 = e.vel.x * e.vel.x + e.vel.y * e.vel.y + e.vel.z * e.vel.z;
+                    if (spd2 < 0.04f || spd2 > 225.0f) continue;
+                    const float dx = e.vel.x * render_dt, dy = e.vel.y * render_dt, dz = e.vel.z * render_dt;
+                    e.head.x += dx; e.head.y += dy; e.head.z += dz;
+                    e.root.x += dx; e.root.y += dy; e.root.z += dz;
+                    for (int si = 0; si < e.skel_cnt; ++si) {
+                        e.skel[si].a.x += dx; e.skel[si].a.y += dy; e.skel[si].a.z += dz;
+                        e.skel[si].b.x += dx; e.skel[si].b.y += dy; e.skel[si].b.z += dz;
+                    }
+                }
+            }
+        }
+
+        const float sw = static_cast<float>(w), sh = static_cast<float>(h);
+        const float S = std::clamp(std::min(sw, sh) / 720.0f, 0.85f, 1.55f);
+        const float animTime = static_cast<float>(std::chrono::duration<double>(now_tp.time_since_epoch()).count());
+
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui::NewFrame();
+
+        DrawEspAndRadar(ws, live_vp, has_live_vp, cfg, sw, sh, S, animTime);
+        DrawDynamicIslandAndMenu(cfg, ws, sw, sh, S);
+        if (cfg.show_touch_dot && t_active) {
+            ImGui::GetForegroundDrawList()->AddCircleFilled(ImVec2(t_x, t_y), 8.0f * S, IM_COL32(255, 92, 92, 220), 16);
+        }
+
+        g_eng.streamproof_flag.store(cfg.streamproof, std::memory_order_relaxed);
+        { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); g_eng.cfg = cfg; }
+
+        ImGui::Render();
+        glViewport(0, 0, w, h);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+        {
+            std::lock_guard<std::mutex> lk(g_eng.shot_mtx);
+            if (g_eng.shot_req) {
+                g_eng.shot_req = false;
+                g_eng.shot_w = w; g_eng.shot_h = h;
+                g_eng.shot_rgba.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
+                glFinish();
+                glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_eng.shot_rgba.data());
+                g_eng.shot_ready = true;
+            }
+        }
+
+        eglSwapBuffers(dpy, egl_surf);
+        const bool any_vis = cfg.esp_enabled || cfg.radar_enabled || cfg.menu_open || cfg.crosshair_fov || cfg.esp_threat_warn;
+        if (!any_vis && !has_more_touch && !g_eng.touch_dirty.exchange(false, std::memory_order_acq_rel)) {
+            for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
+                if (g_eng.touch_dirty.load(std::memory_order_acquire) ||
+                    g_eng.cfg_dirty.load(std::memory_order_relaxed)) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(6));
+            }
+        }
+    }
+
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui::DestroyContext();
+    if (egl_surf != EGL_NO_SURFACE) {
+        eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroySurface(dpy, egl_surf);
+    }
+    eglDestroyContext(dpy, ctx);
+    eglTerminate(dpy);
+    std::lock_guard<std::mutex> lk(g_eng.win_mtx);
+    if (g_eng.active_win)  { ANativeWindow_release(g_eng.active_win);  g_eng.active_win = nullptr; }
+    if (g_eng.pending_win) { ANativeWindow_release(g_eng.pending_win); g_eng.pending_win = nullptr; }
+}
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jint JNICALL Java_DisplayCompositorHost_nativeStart(
+    JNIEnv* env, jclass, jstring jdev, jobject jsurface, jint w, jint h, jint rot) {
+    if (g_eng.running.load()) return 0;
+    const char* cdev = env->GetStringUTFChars(jdev, nullptr);
+    g_eng.dev_path = cdev ? cdev : "";
+    if (cdev) env->ReleaseStringUTFChars(jdev, cdev);
+    {
+        std::lock_guard<std::mutex> lk(g_eng.cfg_mtx);
+        LoadConfigFromFile(g_eng.cfg);
+        g_eng.streamproof_flag.store(g_eng.cfg.streamproof, std::memory_order_relaxed);
+    }
+    ANativeWindow* win = ANativeWindow_fromSurface(env, jsurface);
+    if (!win) return -1;
+    g_eng.screen_w.store(w); g_eng.screen_h.store(h); g_eng.display_rot.store(rot);
+    { std::lock_guard<std::mutex> lk(g_eng.win_mtx); g_eng.active_win = win; g_eng.pending_win = nullptr; g_eng.has_pending_win = false; }
+    g_eng.exit_requested.store(false);
+    g_eng.shared_drv_fd.store(-1, std::memory_order_release);
+    g_eng.seal_hook_req.store(false, std::memory_order_release);
+    g_eng.hook_sealed.store(false, std::memory_order_release);
+    g_eng.running.store(true);
+    g_eng.touch_thread  = std::thread(TouchThreadMain);
+    g_eng.reader_thread = std::thread(ReaderThreadMain);
+    g_eng.render_thread = std::thread(RenderThreadMain);
+    return 0;
+}
+
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeSwapSurface(
+    JNIEnv* env, jclass, jobject jsurface, jint w, jint h, jint rot) {
+    ANativeWindow* win = ANativeWindow_fromSurface(env, jsurface);
+    if (!win) return;
+    g_eng.screen_w.store(w); g_eng.screen_h.store(h); g_eng.display_rot.store(rot);
+    std::lock_guard<std::mutex> lk(g_eng.win_mtx);
+    if (g_eng.pending_win) ANativeWindow_release(g_eng.pending_win);
+    g_eng.pending_win = win; g_eng.has_pending_win = true;
+}
+
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeStop(JNIEnv*, jclass) {
+    g_eng.running.store(false);
+    if (g_eng.render_thread.joinable()) g_eng.render_thread.join();
+    if (g_eng.reader_thread.joinable()) g_eng.reader_thread.join();
+    if (g_eng.touch_thread.joinable())  g_eng.touch_thread.join();
+    {
+        const int rem = g_eng.shared_drv_fd.exchange(-1, std::memory_order_acq_rel);
+        if (rem >= 0) ::close(rem);
+    }
+    g_eng.seal_hook_req.store(false, std::memory_order_release);
+    if (g_eng.stretch_applied.exchange(false))
+        std::system(DC_STR("wm size reset >/dev/null 2>&1").c_str());
+}
+
+JNIEXPORT jboolean JNICALL Java_DisplayCompositorHost_nativeIsRunning(JNIEnv*, jclass) {
+    return g_eng.running.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL Java_DisplayCompositorHost_nativeIsProtected(JNIEnv*, jclass) {
+    return g_eng.streamproof_flag.load(std::memory_order_relaxed) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_DisplayCompositorHost_nativeTakeFrame(
+    JNIEnv* env, jclass, jintArray jmeta) {
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0; bool inc = true;
+    {
+        std::lock_guard<std::mutex> lk(g_eng.shot_mtx);
+        if (!g_eng.shot_ready) return nullptr;
+        g_eng.shot_ready = false;
+        w = g_eng.shot_w; h = g_eng.shot_h; inc = g_eng.shot_include_overlay;
+        rgba.swap(g_eng.shot_rgba);
+    }
+    if (jmeta && env->GetArrayLength(jmeta) >= 3) {
+        jint meta[3] = { w, h, inc ? 1 : 0 };
+        env->SetIntArrayRegion(jmeta, 0, 3, meta);
+    }
+    const jsize len = static_cast<jsize>(rgba.size());
+    jbyteArray out = env->NewByteArray(len);
+    if (out && len > 0) env->SetByteArrayRegion(out, 0, len, reinterpret_cast<const jbyte*>(rgba.data()));
+    return out;
+}
+
+JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeNotifyToast(
+    JNIEnv* env, jclass, jstring jmsg) {
+    if (!jmsg) return;
+    const char* cmsg = env->GetStringUTFChars(jmsg, nullptr);
+    if (cmsg) { SetToast(cmsg, 3000); env->ReleaseStringUTFChars(jmsg, cmsg); }
+}
+
+} // extern "C"
