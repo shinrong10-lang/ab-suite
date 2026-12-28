@@ -170,7 +170,7 @@ struct OverlayConfig {
     int esp_box_style = 0; // 0=Corner, 1=Full Box
     bool esp_filled_box = false;
     bool esp_skeleton = false;
-    int esp_skel_mode = 0; // 0=Live Animated Rig (pruned Unity 6000 bones), 1=Static Mannequin
+    int esp_skel_mode = 0; // 0=Smart Live (14-bone Unity rig + occlusion stride), 1=Pure Unity Rig, 2=Static
     float skel_thick = 1.6f;
     bool esp_health = false;
     bool esp_name = false;
@@ -239,9 +239,15 @@ struct EnemySnap {
     int64_t detected_team = -1;
     uint8_t team_flag91 = 0;
     bool has_real_rig = false;
+    bool rig_animating = false;
     int rig_bone_cnt = 0;
     int rig_my_idx = -1;
     int rig_sub_cnt = 0;
+    float facing_x = 0.0f;
+    float facing_z = 1.0f;
+    bool has_facing = false;
+    float stride_phase = 0.0f;
+    float stride_amp = 0.0f;
     std::string nick;
     std::string skill_tag;
     byte_mem::Vec3 head{};
@@ -588,7 +594,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.esp_box_style = std::clamp(gi("esp_box_style", 0), 0, 1);
     c.esp_filled_box = gi("esp_filled_box", 0) != 0;
     c.esp_skeleton = gi("esp_skeleton", 0) != 0;
-    c.esp_skel_mode = std::clamp(gi("esp_skel_mode", 0), 0, 1);
+    c.esp_skel_mode = std::clamp(gi("esp_skel_mode", 0), 0, 2);
     c.skel_thick = std::clamp(gf("skel_thick", 1.6f), 1.0f, 3.5f);
     c.esp_health = gi("esp_health", 0) != 0;
     c.esp_name = gi("esp_name", 0) != 0;
@@ -1552,9 +1558,24 @@ static bool ReadPlayerInfoNameDeep(const byte_mem::Client& cli, uint64_t pinfo,
     return false;
 }
 
-// Unity 6000 Subtree-Window 3D Rig Skeleton Reader (v3 — supports ANY my_idx 0..65535!):
-//   Walks my_idx's ancestor chain to world space, then reads a 128-node local window [my_idx..my_idx+128]
-//   from TransformHierarchy to reconstruct ONLY this character's real animated bone skeleton!
+// Unity 6000 Canonical 5-Chain 14-Bone Rig Reader (v4):
+//   Extracts ONLY the 5 anatomical chains from the 81-bone Unity hierarchy:
+//     1) Spine -> Chest -> Neck -> Head
+//     2) L_Thigh -> L_Knee -> L_Foot   &   3) R_Thigh -> R_Knee -> R_Foot
+//     4) L_Shoulder -> L_Elbow -> L_Hand & 5) R_Shoulder -> R_Elbow -> R_Hand
+//   Eliminates parallel hitbox/twist/holster/finger clutter (<=16 clean segments, never 27!).
+//   Also outputs character-local pose signature + facing direction + non-bind-pose flag so
+//   occluded (Animator-culled) enemies can be animated smoothly in 3D until they un-cull!
+struct RigPoseSummary {
+    bool valid = false;
+    bool non_bind_pose = false;
+    byte_mem::Vec3 facing{0.0f, 0.0f, 1.0f};
+    bool has_facing = false;
+    // Character-local relative positions of key extremities (for frame-to-frame motion detection)
+    byte_mem::Vec3 rel_pts[5]{}; // 0=head, 1=arm0_end, 2=arm1_end, 3=leg0_end, 4=leg1_end
+    int rel_cnt = 0;
+};
+
 static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                                          const uint64_t* cand_trs, int cand_cnt,
                                          const RuntimeCopsOffsets& co,
@@ -1562,7 +1583,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                                          BoneSeg3D out_segs[kMaxSkelSegs], int& out_seg_cnt,
                                          byte_mem::Vec3& out_live_head, bool& out_has_live_head,
                                          float& out_live_feet_y, bool& out_has_live_feet,
-                                         int& out_rig_bones, int& out_my_idx, int& out_sub_cnt) {
+                                         int& out_rig_bones, int& out_my_idx, int& out_sub_cnt,
+                                         RigPoseSummary* out_pose = nullptr) {
     out_seg_cnt = 0;
     out_has_live_head = false;
     out_has_live_feet = false;
@@ -1570,6 +1592,7 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
     out_rig_bones = 0;
     out_my_idx = -1;
     out_sub_cnt = 0;
+    if (out_pose) *out_pose = RigPoseSummary{};
 
     static constexpr int kWinLen = 128;
     struct Quat4 { float x, y, z, w; };
@@ -1591,16 +1614,20 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             v.z + q.w * tz + (q.x * ty - q.y * tx)
         };
     };
+    auto q_inv_rot = [&](const Quat4& q, const byte_mem::Vec3& v) -> byte_mem::Vec3 {
+        return q_rot(Quat4{ -q.x, -q.y, -q.z, q.w }, v);
+    };
 
     uint64_t tried_key[16]{};
     int tried_n = 0;
 
     BoneSeg3D best_segs[kMaxSkelSegs]{};
-    int best_seg_cnt = 0, best_bones = 0;
+    int best_seg_cnt = 0, best_bones = 0, best_quality = -1;
     byte_mem::Vec3 best_head{};
     bool best_has_head = false;
     float best_feet_y = root_ref.y;
     bool best_has_feet = false;
+    RigPoseSummary best_pose{};
 
     for (int ci = 0; ci < cand_cnt; ++ci) {
         uint64_t mtr = byte_mem::Client::UntagUserPtr(cand_trs[ci]);
@@ -1624,7 +1651,6 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         p_indices  = byte_mem::Client::UntagUserPtr(p_indices);
         if (!byte_mem::Client::IsLikelyUserPtr(p_matrices) || !byte_mem::Client::IsLikelyUserPtr(p_indices)) continue;
 
-        // Stay on this character's local transform index (never climb out into shared scene containers!)
         const int32_t my_idx = raw_idx;
         if (out_my_idx < 0) out_my_idx = my_idx;
 
@@ -1672,7 +1698,6 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         if (sub_cnt > out_sub_cnt) out_sub_cnt = sub_cnt;
         if (sub_cnt < 10 || sub_cnt >= 120) continue;
 
-        // Compute world TRS of my_idx's parent chain up to root (-1)
         int32_t anc_ids[32]{};
         int anc_cnt = 0;
         int32_t cur_anc = win_p[0];
@@ -1758,10 +1783,13 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
             return dh <= 0.90f;
         };
 
-        // Pass 1: find feet/head, direct child counts, and total descendant counts inside body box
+        // Pass 1: build per-node adjacency & bottom-up subtree stats inside body box
         bool in_box[kWinLen]{};
         int child_cnt[kWinLen]{};
         int desc_cnt[kWinLen]{};
+        float sub_min_y[kWinLen]{};
+        float sub_max_y[kWinLen]{};
+        bool sub_has_head[kWinLen]{};
         int head_idx = -1;
         float top_head_y = -1e9f;
         float min_feet_y = 1e9f;
@@ -1771,6 +1799,8 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         for (int j = 0; j < win_n; ++j) {
             if (!wvalid[j] || !in_body_box(wpos[j])) continue;
             in_box[j] = true;
+            sub_min_y[j] = wpos[j].y;
+            sub_max_y[j] = wpos[j].y;
             if (depth[j] > max_depth) max_depth = depth[j];
             if (j > 0) {
                 const int pj = win_p[j] - my_idx;
@@ -1782,28 +1812,33 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                 min_feet_y = wpos[j].y;
                 got_feet = true;
             }
-            // Tight centerline head filter (handles crouch down to 0.65m, rejects raised rifle sights)
             if (j > 0 && dy >= 0.65f && dy <= 1.88f && dh <= 0.26f && depth[j] <= 10 && wpos[j].y > top_head_y) {
                 top_head_y = wpos[j].y;
                 head_idx = j;
             }
         }
+        if (head_idx < 0) continue;
+        sub_has_head[head_idx] = true;
 
         const float feet_base_y = got_feet ? min_feet_y : root_ref.y;
-        // Accumulate descendant counts bottom-up by depth
         for (int d = max_depth; d >= 1; --d) {
             for (int j = 1; j < win_n; ++j) {
                 if (!in_box[j] || depth[j] != d) continue;
                 const int pj = win_p[j] - my_idx;
-                if (pj >= 0 && pj < win_n && in_box[pj]) desc_cnt[pj] += 1 + desc_cnt[j];
+                if (pj >= 0 && pj < win_n && in_box[pj]) {
+                    desc_cnt[pj] += 1 + desc_cnt[j];
+                    if (sub_min_y[j] < sub_min_y[pj]) sub_min_y[pj] = sub_min_y[j];
+                    if (sub_max_y[j] > sub_max_y[pj]) sub_max_y[pj] = sub_max_y[j];
+                    if (sub_has_head[j]) sub_has_head[pj] = true;
+                }
             }
         }
 
-        // Locate Hips/Pelvis root (node with highest descendant count in pelvis band [0.30m..1.30m])
+        // Locate Hips/Pelvis fork: highest descendant count in pelvis band [0.30m..1.30m] that contains head
         int hips_idx = -1;
         int best_hips_desc = -1;
         for (int j = 0; j < win_n; ++j) {
-            if (!in_box[j] || desc_cnt[j] < 6) continue;
+            if (!in_box[j] || desc_cnt[j] < 8 || !sub_has_head[j]) continue;
             const float dy = wpos[j].y - feet_base_y;
             const float dh = std::hypot(wpos[j].x - root_ref.x, wpos[j].z - root_ref.z);
             if (dy >= 0.30f && dy <= 1.30f && dh <= 0.35f) {
@@ -1814,67 +1849,214 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
                 }
             }
         }
+        if (hips_idx < 0) continue;
 
-        // Pass 2: Hips-rooted walk with short-bone bridging & weapon/finger subtree pruning
-        BoneSeg3D cur_segs[kMaxSkelSegs]{};
-        int cur_cnt = 0;
-        if (hips_idx >= 0) {
-            int anchor[kWinLen];
-            for (int j = 0; j < kWinLen; ++j) anchor[j] = -1;
-            anchor[hips_idx] = hips_idx;
-            const int hips_depth = depth[hips_idx];
-
-            for (int d = hips_depth + 1; d <= std::min(max_depth, hips_depth + 7); ++d) {
-                const int rel_d = d - hips_depth;
-                for (int j = 1; j < win_n; ++j) {
-                    if (!in_box[j] || depth[j] != d) continue;
-                    const int pj = win_p[j] - my_idx;
-                    if (pj < 0 || pj >= win_n) continue;
-                    const int anc = anchor[pj];
-                    if (anc < 0) continue;
-
-                    const float dy = wpos[j].y - feet_base_y;
-                    const float seg_len = Vec3Dist(wpos[anc], wpos[j]);
-
-                    // Prune finger bursts / weapon attachments branching off Hand (high fan-out parent)
-                    if (child_cnt[pj] >= 4 && j != head_idx && desc_cnt[j] <= 2 && dy > 0.28f) continue;
-                    // Prune pouch / holster / prop leaf bones hanging off pelvis/torso
-                    if (desc_cnt[j] == 0 && j != head_idx && dy > 0.30f && rel_d <= 5) continue;
-
-                    // Bridge short helper/clavicle/twist joints (< 7.5cm) to their parent anchor so limbs stay connected!
-                    if (seg_len < 0.075f) {
-                        anchor[j] = anc;
-                        continue;
-                    }
-                    if (seg_len > 0.56f) continue;
-
-                    if (cur_cnt < kMaxSkelSegs) cur_segs[cur_cnt++] = BoneSeg3D{ wpos[anc], wpos[j] };
-                    anchor[j] = j;
-                }
-            }
-        } else {
-            // Fallback if hips node wasn't isolated
+        // Unwrap single-child pivot wrappers (e.g., Armature -> Hips -> Pelvis) until hips actually forks!
+        for (int unwrap = 0; unwrap < 3; ++unwrap) {
+            int real_kids = 0, sole_kid = -1;
             for (int j = 1; j < win_n; ++j) {
-                if (!in_box[j]) continue;
-                const int pj = win_p[j] - my_idx;
-                if (pj < 0 || pj >= win_n || !in_box[pj]) continue;
-                const float seg_len = Vec3Dist(wpos[pj], wpos[j]);
-                if (seg_len < 0.085f || seg_len > 0.54f) continue;
-                if (pj == 0 && (wpos[j].y - wpos[0].y) > 0.45f) continue;
-                const float dy = wpos[j].y - feet_base_y;
-                if (child_cnt[j] == 0 && j != head_idx && dy > 0.28f && depth[j] > 8) continue;
-                if (cur_cnt < kMaxSkelSegs) cur_segs[cur_cnt++] = BoneSeg3D{ wpos[pj], wpos[j] };
+                if (!in_box[j] || (win_p[j] - my_idx) != hips_idx) continue;
+                if (desc_cnt[j] >= 2) { ++real_kids; sole_kid = j; }
+            }
+            if (real_kids == 1 && sole_kid >= 0 && sub_has_head[sole_kid] &&
+                Vec3Dist(wpos[hips_idx], wpos[sole_kid]) < 0.16f) {
+                hips_idx = sole_kid;
+            } else {
+                break;
             }
         }
 
-        if (cur_cnt > best_seg_cnt) {
+        // Collect direct children of hips_idx (unwrapping 1-level zero-offset pivot if a leg/spine wrapper exists)
+        int spine_child = -1;
+        struct LegCand { int idx; float min_y; int desc; };
+        LegCand leg_cands[12]{};
+        int leg_cand_n = 0;
+
+        for (int j = 1; j < win_n; ++j) {
+            if (!in_box[j] || (win_p[j] - my_idx) != hips_idx) continue;
+            if (sub_has_head[j]) {
+                if (spine_child < 0 || desc_cnt[j] > desc_cnt[spine_child]) spine_child = j;
+            } else if (sub_min_y[j] <= wpos[hips_idx].y - 0.28f && desc_cnt[j] >= 1) {
+                if (leg_cand_n < 12) leg_cands[leg_cand_n++] = LegCand{ j, sub_min_y[j], desc_cnt[j] };
+            }
+        }
+        if (spine_child < 0) continue;
+
+        // Sort leg candidates: prefer lowest reach to ground + richest bone chain (rejects short holsters/hitboxes)
+        std::sort(leg_cands, leg_cands + leg_cand_n, [](const LegCand& a, const LegCand& b) {
+            if (std::fabs(a.min_y - b.min_y) > 0.08f) return a.min_y < b.min_y;
+            return a.desc > b.desc;
+        });
+
+        BoneSeg3D cur_segs[kMaxSkelSegs]{};
+        int cur_cnt = 0;
+        auto push_seg = [&](const byte_mem::Vec3& a, const byte_mem::Vec3& b) {
+            const float d = Vec3Dist(a, b);
+            if (cur_cnt < kMaxSkelSegs && d >= 0.045f && d <= 0.65f) {
+                cur_segs[cur_cnt++] = BoneSeg3D{ a, b };
+            }
+        };
+
+        // 1) Walk up to 2 Leg chains (Hips -> Thigh -> Knee -> Foot, max 3 segments per leg!)
+        byte_mem::Vec3 leg_ends[2]{};
+        byte_mem::Vec3 leg_hips[2]{};
+        int leg_built = 0;
+        for (int li = 0; li < std::min(leg_cand_n, 2); ++li) {
+            int prev = hips_idx;
+            int cur = leg_cands[li].idx;
+            leg_hips[leg_built] = wpos[cur];
+            int emitted = 0;
+            for (int step = 0; step < 6 && cur >= 0 && emitted < 3; ++step) {
+                const float d = Vec3Dist(wpos[prev], wpos[cur]);
+                if (d >= 0.075f && d <= 0.58f) {
+                    push_seg(wpos[prev], wpos[cur]);
+                    prev = cur;
+                    ++emitted;
+                }
+                leg_ends[leg_built] = wpos[cur];
+                // Stop once we reach ankle/foot band
+                if (wpos[cur].y <= feet_base_y + 0.16f && emitted >= 2) break;
+
+                // Pick SINGLE best continuing bone down the leg (lowest sub_min_y, skipping twist/hitbox leaves)
+                int best_ch = -1;
+                float best_sc = -1e9f;
+                for (int j = 1; j < win_n; ++j) {
+                    if (!in_box[j] || (win_p[j] - my_idx) != cur) continue;
+                    const float cd = Vec3Dist(wpos[prev], wpos[j]);
+                    if (cd > 0.58f) continue;
+                    const float drop = wpos[cur].y - sub_min_y[j];
+                    const float sc = drop * 6.0f + std::min(desc_cnt[j], 6) * 0.45f + ((cd >= 0.12f) ? 1.5f : 0.0f);
+                    if (sc > best_sc) { best_sc = sc; best_ch = j; }
+                }
+                cur = best_ch;
+            }
+            if (emitted >= 2) ++leg_built;
+        }
+
+        // 2) Walk single Spine trunk up to Head, recording Arm branch candidates off Chest/UpperSpine
+        struct ArmCand { int attach; int root; int desc; float y; };
+        ArmCand arm_cands[16]{};
+        int arm_cand_n = 0;
+
+        int sp_prev = hips_idx;
+        int sp_cur = spine_child;
+        int chest_idx = spine_child;
+        for (int step = 0; step < 10 && sp_cur >= 0; ++step) {
+            const float d = Vec3Dist(wpos[sp_prev], wpos[sp_cur]);
+            if (d >= 0.075f || sp_cur == head_idx) {
+                push_seg(wpos[sp_prev], wpos[sp_cur]);
+                sp_prev = sp_cur;
+            }
+            if (sp_cur == head_idx) break;
+
+            int next_sp = -1;
+            for (int j = 1; j < win_n; ++j) {
+                if (!in_box[j] || (win_p[j] - my_idx) != sp_cur) continue;
+                if (sub_has_head[j]) {
+                    if (next_sp < 0 || desc_cnt[j] > desc_cnt[next_sp]) next_sp = j;
+                } else if (desc_cnt[j] >= 3) {
+                    // Multi-bone limb chain off torso (Arms have Hand+Fingers => high desc_cnt!)
+                    if (arm_cand_n < 16) arm_cands[arm_cand_n++] = ArmCand{ sp_prev, j, desc_cnt[j], wpos[j].y };
+                    chest_idx = sp_prev;
+                }
+            }
+            sp_cur = next_sp;
+        }
+        (void)chest_idx;
+
+        // 3) Pick TOP 2 Arm chains (highest desc_cnt -> guaranteed LeftArm & RightArm!)
+        std::sort(arm_cands, arm_cands + arm_cand_n, [](const ArmCand& a, const ArmCand& b) {
+            if (a.desc != b.desc) return a.desc > b.desc;
+            return a.y > b.y;
+        });
+
+        byte_mem::Vec3 arm_ends[2]{};
+        int arm_built = 0;
+        for (int ai = 0; ai < std::min(arm_cand_n, 2); ++ai) {
+            int prev = arm_cands[ai].attach;
+            int cur  = arm_cands[ai].root;
+            int emitted = 0;
+            for (int step = 0; step < 6 && cur >= 0 && emitted < 3; ++step) {
+                const float d = Vec3Dist(wpos[prev], wpos[cur]);
+                if (d >= 0.070f && d <= 0.48f) {
+                    push_seg(wpos[prev], wpos[cur]);
+                    prev = cur;
+                    ++emitted;
+                }
+                arm_ends[arm_built] = wpos[cur];
+                // Stop right at the Wrist/Hand (before finger fan-out!)
+                if (emitted >= 2 && child_cnt[cur] >= 3) break;
+
+                // Pick SINGLE primary arm continuation (highest desc_cnt -> follows Elbow -> Hand, skips twist/hitbox!)
+                int best_ch = -1;
+                float best_sc = -1e9f;
+                for (int j = 1; j < win_n; ++j) {
+                    if (!in_box[j] || (win_p[j] - my_idx) != cur) continue;
+                    const float cd = Vec3Dist(wpos[prev], wpos[j]);
+                    if (cd > 0.48f) continue;
+                    const float sc = static_cast<float>(desc_cnt[j]) * 3.0f + ((cd >= 0.12f) ? 2.0f : 0.0f);
+                    if (sc > best_sc) { best_sc = sc; best_ch = j; }
+                }
+                cur = best_ch;
+            }
+            if (emitted >= 2) ++arm_built;
+        }
+
+        // Quality score: prefer complete 5-chain humanoids (spine + 2 legs + 2 arms)
+        const int quality = leg_built * 20 + arm_built * 20 + cur_cnt;
+        if (cur_cnt >= 6 && quality > best_quality) {
+            best_quality = quality;
             best_seg_cnt = cur_cnt;
             best_bones = sub_cnt;
             std::memcpy(best_segs, cur_segs, static_cast<size_t>(cur_cnt) * sizeof(BoneSeg3D));
-            best_has_head = (head_idx >= 0);
-            if (best_has_head) best_head = wpos[head_idx];
+            best_has_head = true;
+            best_head = wpos[head_idx];
             best_has_feet = got_feet;
             if (got_feet) best_feet_y = min_feet_y;
+
+            // Compute RigPoseSummary (facing vector, local-space extremity signature, non-bind-pose check)
+            RigPoseSummary ps{};
+            ps.valid = true;
+            const byte_mem::Vec3 hips_p = wpos[hips_idx];
+            const Quat4 root_q = wrot[0];
+            const byte_mem::Vec3 fwd_w = q_rot(root_q, byte_mem::Vec3{ 0.0f, 0.0f, 1.0f });
+            const float fl = std::hypot(fwd_w.x, fwd_w.z);
+            if (fl > 0.25f) {
+                ps.facing = byte_mem::Vec3{ fwd_w.x / fl, 0.0f, fwd_w.z / fl };
+                ps.has_facing = true;
+            } else if (leg_built == 2) {
+                const float sx = leg_hips[1].x - leg_hips[0].x;
+                const float sz = leg_hips[1].z - leg_hips[0].z;
+                const float sl = std::hypot(sx, sz);
+                if (sl > 0.05f) {
+                    ps.facing = byte_mem::Vec3{ -sz / sl, 0.0f, sx / sl };
+                    ps.has_facing = true;
+                }
+            }
+            auto add_rel = [&](const byte_mem::Vec3& wp) {
+                if (ps.rel_cnt < 5) {
+                    const byte_mem::Vec3 diff{ wp.x - hips_p.x, wp.y - hips_p.y, wp.z - hips_p.z };
+                    ps.rel_pts[ps.rel_cnt++] = q_inv_rot(root_q, diff);
+                }
+            };
+            add_rel(wpos[head_idx]);
+            for (int a = 0; a < arm_built; ++a) add_rel(arm_ends[a]);
+            for (int l = 0; l < leg_built; ++l) add_rel(leg_ends[l]);
+
+            // Non-bind-pose test: in frozen A-pose, hands hang below hips+0.12m, feet are level & close, eye_h ~ 1.54m
+            const float cur_eye_h = wpos[head_idx].y - feet_base_y;
+            bool arms_raised = false;
+            for (int a = 0; a < arm_built; ++a) {
+                if (arm_ends[a].y > hips_p.y + 0.14f) arms_raised = true;
+            }
+            bool legs_striding = false;
+            if (leg_built == 2) {
+                const float foot_dy = std::fabs(leg_ends[0].y - leg_ends[1].y);
+                const float foot_dh = std::hypot(leg_ends[0].x - leg_ends[1].x, leg_ends[0].z - leg_ends[1].z);
+                if (foot_dy > 0.06f || foot_dh > 0.42f) legs_striding = true;
+            }
+            ps.non_bind_pose = (cur_eye_h < 1.32f) || arms_raised || legs_striding;
+            best_pose = ps;
         }
     }
 
@@ -1886,6 +2068,7 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         out_has_live_head = best_has_head;
         out_live_feet_y = best_feet_y;
         out_has_live_feet = best_has_feet;
+        if (out_pose) *out_pose = best_pose;
         return true;
     }
     return false;
@@ -2460,6 +2643,99 @@ static void BuildHumanoidSkeleton3D(const byte_mem::Vec3& head_ctr, const byte_m
     out_cnt = n;
 }
 
+// 3D Velocity-Driven Articulated Tactical Humanoid (used ONLY when Unity culls an occluded enemy's Animator!)
+// Animates natural running/walking leg stride + knee bend + tactical weapon-ready arms using real world yaw & velocity!
+static void BuildAnimatedHumanoidSkeleton3D(const byte_mem::Vec3& head_ctr, const byte_mem::Vec3& box_top,
+                                            const byte_mem::Vec3& root, const byte_mem::Vec3& vel,
+                                            float facing_x, float facing_z, bool has_facing,
+                                            float stride_phase, float stride_amp,
+                                            const byte_mem::Vec3& cam_pos,
+                                            BoneSeg3D out_segs[kMaxSkelSegs], int& out_cnt) {
+    const float h = std::clamp(box_top.y - root.y, 0.95f, 2.05f);
+    const bool crouched = (h < 1.38f);
+
+    // Determine character forward (fx, fz) & right (rx, rz) on XZ plane
+    const float hspd = std::hypot(vel.x, vel.z);
+    float fx = 0.0f, fz = 1.0f;
+    if (hspd > 0.45f) {
+        fx = vel.x / hspd;
+        fz = vel.z / hspd;
+    } else if (has_facing) {
+        fx = facing_x;
+        fz = facing_z;
+    } else {
+        const float cx = cam_pos.x - root.x, cz = cam_pos.z - root.z;
+        const float cl = std::hypot(cx, cz);
+        if (cl > 0.05f) { fx = cx / cl; fz = cz / cl; }
+    }
+    // Right vector in left-handed Unity XZ: cross(Up(0,1,0), Fwd(fx,0,fz)) = (fz, 0, -fx)
+    const float rx = fz, rz = -fx;
+
+    const float shW = h * 0.135f;
+    const float hpW = h * 0.082f;
+    const float amp = std::clamp(stride_amp, 0.0f, 1.0f);
+    const float s   = std::sin(stride_phase);
+    const float c   = std::cos(stride_phase);
+
+    // Subtle vertical run bob on hips/torso
+    const float bob = std::fabs(s) * 0.035f * amp;
+
+    auto base_pt = [&](float frac_y, float side, float fwd, float dy_extra = 0.0f) -> byte_mem::Vec3 {
+        const float bx = root.x + (head_ctr.x - root.x) * frac_y;
+        const float bz = root.z + (head_ctr.z - root.z) * frac_y;
+        return byte_mem::Vec3{
+            bx + rx * side + fx * fwd,
+            root.y + h * frac_y + dy_extra,
+            bz + rz * side + fz * fwd
+        };
+    };
+
+    const byte_mem::Vec3 head_p{ head_ctr.x, head_ctr.y + bob * 0.5f, head_ctr.z };
+    const byte_mem::Vec3 neck  = base_pt(0.84f, 0.0f, crouched ? 0.06f : 0.02f, bob * 0.6f);
+    const byte_mem::Vec3 chest = base_pt(0.69f, 0.0f, crouched ? 0.04f : 0.01f, bob * 0.8f);
+    const byte_mem::Vec3 hips  = base_pt(0.51f, 0.0f, crouched ? -0.04f : 0.0f, bob);
+
+    // Tactical weapon-ready arms (elbows bent forward, subtle run counter-sway)
+    const float arm_sway = s * 0.08f * amp;
+    const byte_mem::Vec3 lSh = base_pt(0.79f, -shW, 0.01f, bob * 0.7f);
+    const byte_mem::Vec3 rSh = base_pt(0.79f, +shW, 0.01f, bob * 0.7f);
+    const byte_mem::Vec3 lEl = base_pt(0.64f, -shW * 1.15f, 0.14f - arm_sway, bob * 0.5f);
+    const byte_mem::Vec3 rEl = base_pt(0.64f, +shW * 1.15f, 0.12f + arm_sway, bob * 0.5f);
+    const byte_mem::Vec3 lHa = base_pt(0.67f, -shW * 0.25f, 0.30f - arm_sway * 0.5f, bob * 0.4f);
+    const byte_mem::Vec3 rHa = base_pt(0.66f, +shW * 0.32f, 0.24f + arm_sway * 0.5f, bob * 0.4f);
+
+    // Articulated 3D legs (opposite phase L vs R, knee leads forward, foot lifts during forward swing)
+    const float stride_len = (crouched ? 0.24f : 0.38f) * amp;
+    const float knee_fwd_base = crouched ? 0.16f : 0.05f;
+
+    const float l_foot_f =  s * stride_len;
+    const float r_foot_f = -s * stride_len;
+    const float l_foot_y = std::max(0.0f,  c) * 0.14f * amp;
+    const float r_foot_y = std::max(0.0f, -c) * 0.14f * amp;
+    const float l_knee_f = knee_fwd_base + (l_foot_f * 0.55f) + std::max(0.0f,  c) * 0.14f * amp;
+    const float r_knee_f = knee_fwd_base + (r_foot_f * 0.55f) + std::max(0.0f, -c) * 0.14f * amp;
+
+    const byte_mem::Vec3 lHp = base_pt(0.49f, -hpW, crouched ? -0.04f : 0.0f, bob);
+    const byte_mem::Vec3 rHp = base_pt(0.49f, +hpW, crouched ? -0.04f : 0.0f, bob);
+    const byte_mem::Vec3 lKn = base_pt(0.26f, -hpW * 1.05f, l_knee_f, l_foot_y * 0.45f);
+    const byte_mem::Vec3 rKn = base_pt(0.26f, +hpW * 1.05f, r_knee_f, r_foot_y * 0.45f);
+    const byte_mem::Vec3 lFt = base_pt(0.02f, -hpW * 1.05f, l_foot_f, l_foot_y);
+    const byte_mem::Vec3 rFt = base_pt(0.02f, +hpW * 1.05f, r_foot_f, r_foot_y);
+
+    int n = 0;
+    auto seg = [&](const byte_mem::Vec3& a, const byte_mem::Vec3& b) {
+        if (n < kMaxSkelSegs) out_segs[n++] = BoneSeg3D{ a, b };
+    };
+    seg(head_p, neck);
+    seg(neck, chest);
+    seg(chest, hips);
+    seg(neck, lSh); seg(lSh, lEl); seg(lEl, lHa);
+    seg(neck, rSh); seg(rSh, rEl); seg(rEl, rHa);
+    seg(hips, lHp); seg(lHp, lKn); seg(lKn, lFt);
+    seg(hips, rHp); seg(rHp, rKn); seg(rKn, rFt);
+    out_cnt = n;
+}
+
 static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
     const std::string p = PathProbeOut();
     FILE* f = std::fopen(p.c_str(), "wb");
@@ -2508,12 +2784,13 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws) {
                  ws.enemies.size(), ws.raw_dict_cnt, ws.drop_inactive, ws.drop_team, ws.drop_pos, ws.drop_dist);
     for (size_t i = 0; i < ws.enemies.size(); ++i) {
         const auto& e = ws.enemies[i];
-        std::fprintf(f, "  [%zu] '%s' id=%d slot=%d acc=%d team=0x%llX t91=%u hp=%.0f rig=%d(%db/%ds/idx%d/sub%d) eyeH=%.2f dist=%.1fm head=(%.2f,%.2f,%.2f)\n",
+        const float spd = std::hypot(e.vel.x, e.vel.z);
+        std::fprintf(f, "  [%zu] '%s' id=%d slot=%d acc=%d team=0x%llX t91=%u hp=%.0f rig=%d(%db/%ds/anim%d/idx%d/sub%d) spd=%.1f eyeH=%.2f dist=%.1fm head=(%.2f,%.2f,%.2f)\n",
                      i, e.nick.c_str(), e.player_id, e.team_id, e.account_id,
                      static_cast<unsigned long long>(e.detected_team),
                      static_cast<unsigned>(e.team_flag91), e.hp,
-                     e.has_real_rig ? 1 : 0, e.rig_bone_cnt, e.skel_cnt, e.rig_my_idx, e.rig_sub_cnt,
-                     e.eye_h, e.dist, e.head.x, e.head.y, e.head.z);
+                     e.has_real_rig ? 1 : 0, e.rig_bone_cnt, e.skel_cnt, e.rig_animating ? 1 : 0, e.rig_my_idx, e.rig_sub_cnt,
+                     spd, e.eye_h, e.dist, e.head.x, e.head.y, e.head.z);
     }
     std::fclose(f);
     SetToast("Saved diag log");
@@ -2948,6 +3225,11 @@ static void ReaderThreadMain() {
     struct VelTrack {
         byte_mem::Vec3 pos{};
         byte_mem::Vec3 vel{};
+        float stride_phase = 0.0f;
+        float stride_amp = 0.0f;
+        byte_mem::Vec3 last_rel[5]{};
+        int last_rel_cnt = 0;
+        std::chrono::steady_clock::time_point last_rig_anim_tp{};
         std::chrono::steady_clock::time_point tp{};
         uint32_t last_seen = 0;
     };
@@ -3606,36 +3888,13 @@ static void ReaderThreadMain() {
                                         e.nick = nbuf;
                                     }
 
-                                    // Unity 6000 Subtree-Window 3D animated rig read (supports ANY my_idx!)
-                                    if ((cfg.esp_skeleton || cfg.aim_lock_enabled || dump_req) && dist_m <= 140.0f && rig_tr_cnt > 0) {
-                                        byte_mem::Vec3 live_head{};
-                                        bool has_lh = false, has_lf = false;
-                                        float live_feet_y = root_p.y;
-                                        int rig_bones = 0, my_idx = -1, sub_cnt = 0;
-                                        if (ReadLiveUnity6000RigSkeleton(cli, rig_trs, rig_tr_cnt, co, root_p,
-                                                                         e.skel, e.skel_cnt, live_head, has_lh,
-                                                                         live_feet_y, has_lf,
-                                                                         rig_bones, my_idx, sub_cnt)) {
-                                            e.has_real_rig = true;
-                                            e.rig_bone_cnt = rig_bones;
-                                            if (has_lf && std::fabs(live_feet_y - root_p.y) <= 0.45f) {
-                                                e.root.y = live_feet_y;
-                                            }
-                                            if (has_lh) {
-                                                e.head = live_head;
-                                                e.box_top = byte_mem::Vec3{ live_head.x, live_head.y + 0.15f, live_head.z };
-                                                e.eye_h = std::clamp(live_head.y - e.root.y, 0.70f, 1.85f);
-                                            }
-                                        }
-                                        e.rig_my_idx = my_idx;
-                                        e.rig_sub_cnt = sub_cnt;
-                                    }
-
-                                    // EMA velocity for silky 120Hz render-time micro-extrapolation
+                                    // EMA velocity + smooth locomotion stride phase (used for 120Hz extrapolation & occluded Animator fallback)
                                     auto& vt = vel_map[bc];
+                                    float step_dt = 0.010f;
                                     if (vt.last_seen != 0 && vt.tp.time_since_epoch().count() > 0) {
                                         const float dt = std::chrono::duration<float>(loop_start - vt.tp).count();
                                         if (dt > 0.002f && dt < 0.25f) {
+                                            step_dt = dt;
                                             const byte_mem::Vec3 inst{
                                                 (root_p.x - vt.pos.x) / dt,
                                                 (root_p.y - vt.pos.y) / dt,
@@ -3653,6 +3912,70 @@ static void ReaderThreadMain() {
                                     vt.tp = loop_start;
                                     vt.last_seen = frame_seq;
                                     e.vel = vt.vel;
+
+                                    const float hspd = std::hypot(vt.vel.x, vt.vel.z);
+                                    const float target_amp = (hspd > 0.35f) ? std::clamp((hspd - 0.35f) / 3.2f, 0.15f, 1.0f) : 0.0f;
+                                    vt.stride_amp += (target_amp - vt.stride_amp) * std::clamp(step_dt * 10.0f, 0.05f, 0.50f);
+                                    if (hspd > 0.35f) {
+                                        vt.stride_phase += std::clamp(hspd, 0.4f, 7.5f) * step_dt * 2.75f;
+                                        if (vt.stride_phase > 628.318f) vt.stride_phase -= 628.318f;
+                                    }
+                                    e.stride_phase = vt.stride_phase;
+                                    e.stride_amp   = vt.stride_amp;
+
+                                    // Unity 6000 Canonical 5-Chain 14-bone live rig read + Animator culling detection
+                                    if ((cfg.esp_skeleton || cfg.aim_lock_enabled || dump_req) && dist_m <= 140.0f && rig_tr_cnt > 0) {
+                                        byte_mem::Vec3 live_head{};
+                                        bool has_lh = false, has_lf = false;
+                                        float live_feet_y = root_p.y;
+                                        int rig_bones = 0, my_idx = -1, sub_cnt = 0;
+                                        RigPoseSummary pose{};
+                                        if (ReadLiveUnity6000RigSkeleton(cli, rig_trs, rig_tr_cnt, co, root_p,
+                                                                         e.skel, e.skel_cnt, live_head, has_lh,
+                                                                         live_feet_y, has_lf,
+                                                                         rig_bones, my_idx, sub_cnt, &pose)) {
+                                            e.has_real_rig = true;
+                                            e.rig_bone_cnt = rig_bones;
+                                            if (pose.has_facing) {
+                                                e.facing_x = pose.facing.x;
+                                                e.facing_z = pose.facing.z;
+                                                e.has_facing = true;
+                                            }
+                                            bool rig_moved = false;
+                                            if (pose.rel_cnt >= 3 && vt.last_rel_cnt == pose.rel_cnt) {
+                                                float max_delta = 0.0f;
+                                                for (int ri = 0; ri < pose.rel_cnt; ++ri) {
+                                                    const float dd = Vec3Dist(pose.rel_pts[ri], vt.last_rel[ri]);
+                                                    if (dd > max_delta) max_delta = dd;
+                                                }
+                                                if (max_delta > 0.015f) rig_moved = true;
+                                            }
+                                            for (int ri = 0; ri < pose.rel_cnt; ++ri) vt.last_rel[ri] = pose.rel_pts[ri];
+                                            vt.last_rel_cnt = pose.rel_cnt;
+
+                                            if (rig_moved || pose.non_bind_pose) {
+                                                vt.last_rig_anim_tp = loop_start;
+                                                e.rig_animating = true;
+                                            } else if (vt.last_rig_anim_tp.time_since_epoch().count() > 0 &&
+                                                       std::chrono::duration<float>(loop_start - vt.last_rig_anim_tp).count() < 0.65f) {
+                                                e.rig_animating = true;
+                                            } else {
+                                                e.rig_animating = false;
+                                            }
+
+                                            // Only let live_head overwrite eye_h when Unity Animator is actually active (never overwrite with culled A-pose!)
+                                            if (has_lf && std::fabs(live_feet_y - root_p.y) <= 0.45f) {
+                                                e.root.y = live_feet_y;
+                                            }
+                                            if (has_lh && e.rig_animating) {
+                                                e.head = live_head;
+                                                e.box_top = byte_mem::Vec3{ live_head.x, live_head.y + 0.15f, live_head.z };
+                                                e.eye_h = std::clamp(live_head.y - e.root.y, 0.70f, 1.85f);
+                                            }
+                                        }
+                                        e.rig_my_idx = my_idx;
+                                        e.rig_sub_cnt = sub_cnt;
+                                    }
 
                                     /* Skeleton built at 120Hz render time against live_cam_pos for zero skew/lag */
                                     ws.enemies.push_back(std::move(e));
@@ -4461,8 +4784,20 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
                 BoneSeg3D fallback_segs[kMaxSkelSegs]{};
                 const BoneSeg3D* segs_ptr = e.skel;
                 int skel_cnt = e.skel_cnt;
-                if (cfg.esp_skel_mode == 1 || !e.has_real_rig || skel_cnt < 4) {
+                if (cfg.esp_skel_mode == 2) {
                     BuildHumanoidSkeleton3D(e.head, e.box_top, e.root, live_cam_pos, fallback_segs, skel_cnt);
+                    segs_ptr = fallback_segs;
+                } else if (cfg.esp_skel_mode == 0 && (!e.has_real_rig || skel_cnt < 6 || !e.rig_animating)) {
+                    BuildAnimatedHumanoidSkeleton3D(e.head, e.box_top, e.root, e.vel,
+                                                    e.facing_x, e.facing_z, e.has_facing,
+                                                    e.stride_phase, e.stride_amp,
+                                                    live_cam_pos, fallback_segs, skel_cnt);
+                    segs_ptr = fallback_segs;
+                } else if (!e.has_real_rig || skel_cnt < 4) {
+                    BuildAnimatedHumanoidSkeleton3D(e.head, e.box_top, e.root, e.vel,
+                                                    e.facing_x, e.facing_z, e.has_facing,
+                                                    e.stride_phase, e.stride_amp,
+                                                    live_cam_pos, fallback_segs, skel_cnt);
                     segs_ptr = fallback_segs;
                 }
                 const float sThick = std::clamp(cfg.skel_thick * uiScale, 1.1f, 3.4f);
@@ -4839,7 +5174,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.3", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.4", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
@@ -5075,9 +5410,10 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                 }
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
-                if (DrawPillBtn(rd, "##v_skm", cfg.esp_skel_mode == 0 ? "Skeleton: Live Rig" : "Skeleton: Static",
+                static const char* kSkelLbl[3] = { "Skeleton: Smart Live", "Skeleton: Pure Unity", "Skeleton: Static" };
+                if (DrawPillBtn(rd, "##v_skm", kSkelLbl[std::clamp(cfg.esp_skel_mode, 0, 2)],
                                 rw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
-                    cfg.esp_skel_mode = (cfg.esp_skel_mode == 0) ? 1 : 0;
+                    cfg.esp_skel_mode = (cfg.esp_skel_mode + 1) % 3;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                 }
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
