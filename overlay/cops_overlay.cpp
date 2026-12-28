@@ -170,7 +170,7 @@ struct OverlayConfig {
     int esp_box_style = 0; // 0=Corner, 1=Full Box
     bool esp_filled_box = false;
     bool esp_skeleton = false;
-    int esp_skel_mode = 0; // 0=Clean Humanoid (rig-driven), 1=Raw Unity Rig
+    int esp_skel_mode = 0; // 0=Live Animated Rig (pruned Unity 6000 bones), 1=Static Mannequin
     float skel_thick = 1.6f;
     bool esp_health = false;
     bool esp_name = false;
@@ -1753,55 +1753,118 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
 
         auto in_body_box = [&](const byte_mem::Vec3& p) -> bool {
             const float dy = p.y - root_ref.y;
-            if (dy < -0.15f || dy > 2.00f) return false;
+            if (dy < -0.20f || dy > 2.05f) return false;
             const float dh = std::hypot(p.x - root_ref.x, p.z - root_ref.z);
-            return dh <= 0.80f;
+            return dh <= 0.90f;
         };
 
-        // Count direct children in body box so we can strip gun/pouch leaf clutter!
+        // Pass 1: find feet/head, direct child counts, and total descendant counts inside body box
+        bool in_box[kWinLen]{};
         int child_cnt[kWinLen]{};
+        int desc_cnt[kWinLen]{};
         int head_idx = -1;
         float top_head_y = -1e9f;
         float min_feet_y = 1e9f;
         bool got_feet = false;
+        int max_depth = 0;
 
-        for (int j = 1; j < win_n; ++j) {
+        for (int j = 0; j < win_n; ++j) {
             if (!wvalid[j] || !in_body_box(wpos[j])) continue;
-            const int pj = win_p[j] - my_idx;
-            if (pj >= 0 && pj < win_n && wvalid[pj]) ++child_cnt[pj];
-
+            in_box[j] = true;
+            if (depth[j] > max_depth) max_depth = depth[j];
+            if (j > 0) {
+                const int pj = win_p[j] - my_idx;
+                if (pj >= 0 && pj < win_n && wvalid[pj]) ++child_cnt[pj];
+            }
             const float dy = wpos[j].y - root_ref.y;
             const float dh = std::hypot(wpos[j].x - root_ref.x, wpos[j].z - root_ref.z);
-            if (dy >= -0.08f && dy <= 0.35f && dh <= 0.45f && wpos[j].y < min_feet_y) {
+            if (dy >= -0.10f && dy <= 0.35f && dh <= 0.50f && wpos[j].y < min_feet_y) {
                 min_feet_y = wpos[j].y;
                 got_feet = true;
             }
-            // Tight centerline head filter (handles crouch down to 0.68m, rejects raised rifle sights)
-            if (dy >= 0.68f && dy <= 1.85f && dh <= 0.25f && depth[j] <= 10 && wpos[j].y > top_head_y) {
+            // Tight centerline head filter (handles crouch down to 0.65m, rejects raised rifle sights)
+            if (j > 0 && dy >= 0.65f && dy <= 1.88f && dh <= 0.26f && depth[j] <= 10 && wpos[j].y > top_head_y) {
                 top_head_y = wpos[j].y;
                 head_idx = j;
             }
         }
 
+        const float feet_base_y = got_feet ? min_feet_y : root_ref.y;
+        // Accumulate descendant counts bottom-up by depth
+        for (int d = max_depth; d >= 1; --d) {
+            for (int j = 1; j < win_n; ++j) {
+                if (!in_box[j] || depth[j] != d) continue;
+                const int pj = win_p[j] - my_idx;
+                if (pj >= 0 && pj < win_n && in_box[pj]) desc_cnt[pj] += 1 + desc_cnt[j];
+            }
+        }
+
+        // Locate Hips/Pelvis root (node with highest descendant count in pelvis band [0.30m..1.30m])
+        int hips_idx = -1;
+        int best_hips_desc = -1;
+        for (int j = 0; j < win_n; ++j) {
+            if (!in_box[j] || desc_cnt[j] < 6) continue;
+            const float dy = wpos[j].y - feet_base_y;
+            const float dh = std::hypot(wpos[j].x - root_ref.x, wpos[j].z - root_ref.z);
+            if (dy >= 0.30f && dy <= 1.30f && dh <= 0.35f) {
+                if (desc_cnt[j] > best_hips_desc ||
+                    (desc_cnt[j] == best_hips_desc && hips_idx >= 0 && depth[j] < depth[hips_idx])) {
+                    best_hips_desc = desc_cnt[j];
+                    hips_idx = j;
+                }
+            }
+        }
+
+        // Pass 2: Hips-rooted walk with short-bone bridging & weapon/finger subtree pruning
         BoneSeg3D cur_segs[kMaxSkelSegs]{};
         int cur_cnt = 0;
-        for (int j = 1; j < win_n; ++j) {
-            if (!wvalid[j]) continue;
-            const int pj = win_p[j] - my_idx;
-            if (pj < 0 || pj >= win_n || !wvalid[pj]) continue;
-            if (!in_body_box(wpos[j]) || !in_body_box(wpos[pj])) continue;
+        if (hips_idx >= 0) {
+            int anchor[kWinLen];
+            for (int j = 0; j < kWinLen; ++j) anchor[j] = -1;
+            anchor[hips_idx] = hips_idx;
+            const int hips_depth = depth[hips_idx];
 
-            const float seg_len = Vec3Dist(wpos[pj], wpos[j]);
-            // Raise min length from 7.5cm -> 10.5cm to cut finger/pouch/twist clutter
-            if (seg_len < 0.105f || seg_len > 0.52f) continue;
-            if (pj == 0 && (wpos[j].y - wpos[0].y) > 0.45f) continue;
+            for (int d = hips_depth + 1; d <= std::min(max_depth, hips_depth + 7); ++d) {
+                const int rel_d = d - hips_depth;
+                for (int j = 1; j < win_n; ++j) {
+                    if (!in_box[j] || depth[j] != d) continue;
+                    const int pj = win_p[j] - my_idx;
+                    if (pj < 0 || pj >= win_n) continue;
+                    const int anc = anchor[pj];
+                    if (anc < 0) continue;
 
-            // Drop deep weapon/accessory leaf bones sticking out from torso/hands
-            const float dy = wpos[j].y - root_ref.y;
-            const float dh = std::hypot(wpos[j].x - root_ref.x, wpos[j].z - root_ref.z);
-            if (child_cnt[j] == 0 && j != head_idx && dy > 0.28f && (dh > 0.36f || depth[j] > 9)) continue;
+                    const float dy = wpos[j].y - feet_base_y;
+                    const float seg_len = Vec3Dist(wpos[anc], wpos[j]);
 
-            if (cur_cnt < kMaxSkelSegs) cur_segs[cur_cnt++] = BoneSeg3D{ wpos[pj], wpos[j] };
+                    // Prune finger bursts / weapon attachments branching off Hand (high fan-out parent)
+                    if (child_cnt[pj] >= 4 && j != head_idx && desc_cnt[j] <= 2 && dy > 0.28f) continue;
+                    // Prune pouch / holster / prop leaf bones hanging off pelvis/torso
+                    if (desc_cnt[j] == 0 && j != head_idx && dy > 0.30f && rel_d <= 5) continue;
+
+                    // Bridge short helper/clavicle/twist joints (< 7.5cm) to their parent anchor so limbs stay connected!
+                    if (seg_len < 0.075f) {
+                        anchor[j] = anc;
+                        continue;
+                    }
+                    if (seg_len > 0.56f) continue;
+
+                    if (cur_cnt < kMaxSkelSegs) cur_segs[cur_cnt++] = BoneSeg3D{ wpos[anc], wpos[j] };
+                    anchor[j] = j;
+                }
+            }
+        } else {
+            // Fallback if hips node wasn't isolated
+            for (int j = 1; j < win_n; ++j) {
+                if (!in_box[j]) continue;
+                const int pj = win_p[j] - my_idx;
+                if (pj < 0 || pj >= win_n || !in_box[pj]) continue;
+                const float seg_len = Vec3Dist(wpos[pj], wpos[j]);
+                if (seg_len < 0.085f || seg_len > 0.54f) continue;
+                if (pj == 0 && (wpos[j].y - wpos[0].y) > 0.45f) continue;
+                const float dy = wpos[j].y - feet_base_y;
+                if (child_cnt[j] == 0 && j != head_idx && dy > 0.28f && depth[j] > 8) continue;
+                if (cur_cnt < kMaxSkelSegs) cur_segs[cur_cnt++] = BoneSeg3D{ wpos[pj], wpos[j] };
+            }
         }
 
         if (cur_cnt > best_seg_cnt) {
@@ -4398,7 +4461,7 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
                 BoneSeg3D fallback_segs[kMaxSkelSegs]{};
                 const BoneSeg3D* segs_ptr = e.skel;
                 int skel_cnt = e.skel_cnt;
-                if (cfg.esp_skel_mode == 0 || !e.has_real_rig || skel_cnt < 4) {
+                if (cfg.esp_skel_mode == 1 || !e.has_real_rig || skel_cnt < 4) {
                     BuildHumanoidSkeleton3D(e.head, e.box_top, e.root, live_cam_pos, fallback_segs, skel_cnt);
                     segs_ptr = fallback_segs;
                 }
@@ -4776,7 +4839,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.2", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.3", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
@@ -5012,7 +5075,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                 }
                 ImGui::Dummy(ImVec2(1, 8.0f * S));
-                if (DrawPillBtn(rd, "##v_skm", cfg.esp_skel_mode == 0 ? "Skeleton: Clean" : "Skeleton: Raw Rig",
+                if (DrawPillBtn(rd, "##v_skm", cfg.esp_skel_mode == 0 ? "Skeleton: Live Rig" : "Skeleton: Static",
                                 rw, 40.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
                     cfg.esp_skel_mode = (cfg.esp_skel_mode == 0) ? 1 : 0;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
