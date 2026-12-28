@@ -209,6 +209,15 @@ struct OverlayConfig {
     bool recoil_enabled   = false;
     float recoil_reduce   = 0.60f;  // 0.0 .. 1.0 (fraction of upward pitch kick damped)
 
+    // COW Silent Aim (runtime hook is never restored from persisted config)
+    bool  sa_enabled     = false;
+    bool  sa_vis_only    = true;
+    int   sa_gate_mode   = 0;      // 0 = UserCmd fire byte, 1 = right-touch gate
+    int   sa_btn_off     = 0;
+    int   sa_target_bone = 0;      // 0 = Head, 1 = Chest
+    float sa_fov_radius  = 75.0f;
+    float sa_max_deg     = 10.0f;
+
     // Draggable 2D Circular Mini-Radar (OFF on boot!)
     bool radar_enabled = false;
     bool radar_rotate  = true;
@@ -320,6 +329,12 @@ struct WorldSnapshot {
     std::string aa_diag = "VANILLA";
     bool aim_lock_locked = false;
     bool recoil_active = false;
+    bool     sa_active = false;
+    bool     sa_has_tgt = false;
+    uint32_t sa_hits = 0;
+    uint32_t sa_injs = 0;
+    uint64_t sa_cmd_lo = 0;
+    std::string sa_diag = "VANILLA";
     int team_det_src = 0;       // 0=none, 1=Sub0, 2=Sub1, 3=Sub2, 4=CharState, 5=RuntimeDecoded
     int team_det_off = -1;
     int team_det_kind = 0;      // 0=int32, 1=byte, 2=obscured_xor, 3=ptr64
@@ -559,6 +574,9 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "aim_touch_only=%d\naim_right_only=%d\naim_vis_only=%d\naim_target_bone=%d\naim_smooth=%.2f\nrecoil_reduce=%.2f\n",
                  c.aim_touch_only ? 1 : 0, c.aim_right_only ? 1 : 0, c.aim_vis_only ? 1 : 0,
                  c.aim_target_bone, c.aim_smooth, c.recoil_reduce);
+    std::fprintf(f, "sa_vis_only=%d\nsa_gate_mode=%d\nsa_btn_off=%d\nsa_bone=%d\nsa_fov=%.1f\nsa_max_deg=%.1f\n",
+                 c.sa_vis_only ? 1 : 0, c.sa_gate_mode, c.sa_btn_off, c.sa_target_bone,
+                 c.sa_fov_radius, c.sa_max_deg);
     std::fprintf(f, "radar_enabled=%d\nradar_rotate=%d\nradar_range=%.1f\nradar_size=%.1f\n",
                  c.radar_enabled ? 1 : 0, c.radar_rotate ? 1 : 0, c.radar_range, c.radar_size);
     std::fclose(f);
@@ -629,6 +647,13 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     c.aim_target_bone   = std::clamp(gi("aim_target_bone", 0), 0, 1);
     c.aim_smooth        = std::clamp(gf("aim_smooth", 0.44f), 0.05f, 0.90f);
     c.recoil_reduce     = std::clamp(gf("recoil_reduce", 0.60f), 0.0f, 1.0f);
+    c.sa_enabled        = false; // Never restore a live text hook from persisted config.
+    c.sa_vis_only       = gi("sa_vis_only", 1) != 0;
+    c.sa_gate_mode      = std::clamp(gi("sa_gate_mode", 0), 0, 1);
+    c.sa_btn_off        = std::clamp(gi("sa_btn_off", 0), 0, 15);
+    c.sa_target_bone    = std::clamp(gi("sa_bone", 0), 0, 1);
+    c.sa_fov_radius     = std::clamp(gf("sa_fov", 75.0f), 25.0f, 220.0f);
+    c.sa_max_deg        = std::clamp(gf("sa_max_deg", 10.0f), 3.0f, 18.0f);
 
     c.radar_enabled = gi("radar_enabled", 0) != 0;
     c.radar_rotate  = gi("radar_rotate", 1) != 0;
@@ -2876,6 +2901,9 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws, const WorldSnapshot* last
                  ws.look_yaw_sign, ws.look_pitch_sign);
     std::fprintf(f, "Profile INI  : %s (%s)\n", ws.ini_loaded ? "LOADED" : "DEFAULTS", ws.ini_ver.c_str());
     std::fprintf(f, "AA COW       : %s (drv=%d slots=%d)\n", ws.aa_diag.c_str(), ws.drv_has_cow ? 1 : 0, ws.aa_patched_cnt);
+    std::fprintf(f, "SilentAim    : %s (tgt=%d hits=%u inj=%u cmdLo=0x%016llx)\n",
+                 ws.sa_diag.c_str(), ws.sa_has_tgt ? 1 : 0, ws.sa_hits, ws.sa_injs,
+                 static_cast<unsigned long long>(ws.sa_cmd_lo));
     std::fprintf(f, "TeamAuto     : locked=%d src=%d off=0x%X kind=%d localVal=0x%llX\n",
                  ws.team_det_locked ? 1 : 0, ws.team_det_src,
                  ws.team_det_off >= 0 ? ws.team_det_off : 0,
@@ -3100,6 +3128,156 @@ static float WrapDeg180(float a) {
     while (a < -180.0f) a += 360.0f;
     return a;
 }
+
+// =========================================================================
+// COW Silent Aim Manager (libil2cpp.so 1.90.2.f3485)
+// IMPORTANT: RVAs and register assumptions are build-specific and not validated by this source.
+// =========================================================================
+#ifdef BYTE_NO_TEXT_PATCH
+struct CopsSilentAimState {
+    bool patched = false;
+    bool has_tgt = false;
+    uint32_t hits = 0, injs = 0;
+    uint64_t cmd_lo = 0;
+    std::string diag = "DISABLED (RO BUILD)";
+    void ClearForDeadProcess() { patched = has_tgt = false; hits = injs = 0; cmd_lo = 0; diag = "DISABLED (RO BUILD)"; }
+    void Restore(const byte_mem::Client&) { ClearForDeadProcess(); }
+    void Tick(const byte_mem::Client&, const OverlayConfig&, const WorldSnapshot&, bool, bool) {}
+};
+#else
+struct CopsSilentAimState {
+    static constexpr uint64_t kHookRva = 0x01ECE560ULL;
+    static constexpr uint64_t kCaveRva = 0x031C4B00ULL;
+    static constexpr uint64_t kDataRva = 0x03984F00ULL;
+    static constexpr uint32_t kOrigBl = 0x9432E4D2U;
+    static constexpr uint32_t kHookBl = 0x944BD968U;
+    struct alignas(8) CtrlBlock {
+        uint32_t active;
+        float pitch;
+        float yaw;
+        uint32_t btn_off;
+        uint32_t hit_cnt;
+        uint32_t inj_cnt;
+        uint64_t last_cmd_lo;
+    };
+    static_assert(sizeof(CtrlBlock) == 32, "CtrlBlock must be 32 bytes");
+    bool patched = false, has_tgt = false;
+    int32_t patched_pid = -1;
+    uint64_t hook_va = 0, cave_va = 0, data_va = 0;
+    uint32_t orig_insn = kOrigBl, hits = 0, injs = 0;
+    uint64_t cmd_lo = 0;
+    std::string diag = "VANILLA";
+
+    static void BuildTrampoline(uint32_t out[20]) {
+        static constexpr uint32_t code[20] = {
+            0x90003E08U, 0x913C0108U, 0xB9401109U, 0x11000529U, 0xB9001109U,
+            0xF94002AAU, 0xF9000D0AU, 0xB9400109U, 0x34000169U, 0x7100093FU,
+            0x54000080U, 0xB9400D0AU, 0x386A6AAAU, 0x340000CAU, 0xBD400500U,
+            0xBD400901U, 0xB9401509U, 0x11000529U, 0xB9001509U, 0xD65F03C0U
+        };
+        std::memcpy(out, code, sizeof(code));
+    }
+    void ClearForDeadProcess() {
+        patched = has_tgt = false; patched_pid = -1;
+        hook_va = cave_va = data_va = 0; hits = injs = 0; cmd_lo = 0; diag = "VANILLA";
+    }
+    void Restore(const byte_mem::Client& cli) {
+        if (!patched) return;
+        if (cli.IsOpen() && cli.TargetPid() == patched_pid) {
+            const uint32_t zero = 0;
+            if (data_va) cli.WriteRaw(data_va, &zero, sizeof(zero));
+            if (hook_va) cli.WriteTextPatch(hook_va, &orig_insn, sizeof(orig_insn));
+            if (cave_va) { uint32_t zeros[20]{}; cli.WriteTextPatch(cave_va, zeros, sizeof(zeros)); }
+        }
+        ClearForDeadProcess();
+    }
+    bool Install(const byte_mem::Client& cli, int32_t pid, uint64_t base) {
+        if (patched && patched_pid == pid) return true;
+        if (!cli.IsOpen() || !cli.HasTextPatch() || pid <= 0 || base == 0) { diag = "DRV/PID WAIT"; return false; }
+        const uint64_t hva = base + kHookRva, cva = base + kCaveRva, dva = base + kDataRva;
+        uint32_t cur = 0;
+        if (!cli.ReadTextPatch(hva, &cur, sizeof(cur))) { diag = "READ FAIL"; return false; }
+        if (cur != kOrigBl && cur != kHookBl) { diag = "SIG MISMATCH"; return false; }
+        CtrlBlock zero{};
+        if (!cli.WriteRaw(dva, &zero, sizeof(zero))) { diag = "BSS WRITE FAIL"; return false; }
+        uint32_t tramp[20]{}, verify[20]{};
+        BuildTrampoline(tramp);
+        if (!cli.WriteTextPatch(cva, tramp, sizeof(tramp)) ||
+            !cli.ReadTextPatch(cva, verify, sizeof(verify)) || std::memcmp(tramp, verify, sizeof(tramp)) != 0) {
+            diag = "CAVE PATCH FAIL"; return false;
+        }
+        const uint32_t hook = kHookBl;
+        uint32_t verify_hook = 0;
+        if (!cli.WriteTextPatch(hva, &hook, sizeof(hook)) ||
+            !cli.ReadTextPatch(hva, &verify_hook, sizeof(verify_hook)) || verify_hook != hook) {
+            diag = "HOOK PATCH FAIL"; return false;
+        }
+        patched = true; patched_pid = pid; hook_va = hva; cave_va = cva; data_va = dva;
+        orig_insn = kOrigBl; diag = "ARMED"; return true;
+    }
+    void Tick(const byte_mem::Client& cli, const OverlayConfig& cfg, const WorldSnapshot& ws,
+              bool right_touch, bool cal_ready) {
+        if (patched && ws.cops_pid != patched_pid) ClearForDeadProcess();
+        if (!cfg.sa_enabled) { if (patched) Restore(cli); else diag = "VANILLA"; has_tgt = false; return; }
+        if (!Install(cli, ws.cops_pid, ws.il2cpp_base)) { has_tgt = false; return; }
+        CtrlBlock cur{};
+        if (cli.ReadRaw(data_va, &cur, sizeof(cur))) { hits = cur.hit_cnt; injs = cur.inj_cnt; cmd_lo = cur.last_cmd_lo; }
+        struct CtrlInput { uint32_t active; float pitch; float yaw; uint32_t btn_off; } input{};
+        input.pitch = ws.local_cur_pitch; input.yaw = ws.local_cur_yaw;
+        input.btn_off = static_cast<uint32_t>(std::clamp(cfg.sa_btn_off, 0, 31));
+        has_tgt = false;
+        const bool gate_ok = cfg.sa_gate_mode == 0 || right_touch;
+        const bool vis_ok = !cfg.sa_vis_only || ws.aa_has_vis_target;
+        if (cal_ready && gate_ok && vis_ok && ws.has_vp && ws.has_w2c && !ws.enemies.empty() && IsPlausibleWorldCoord(ws.cam_pos)) {
+            const float sw = static_cast<float>(g_eng.screen_w.load(std::memory_order_relaxed));
+            const float sh = static_cast<float>(g_eng.screen_h.load(std::memory_order_relaxed));
+            if (sw > 10.0f && sh > 10.0f) {
+                const float scale = std::clamp(std::min(sw, sh) / 720.0f, 0.85f, 1.55f);
+                const float cx = sw * 0.5f, cy = sh * 0.5f;
+                const float radius = std::clamp(cfg.sa_fov_radius * scale, 20.0f, std::max(sw, sh) * 0.35f);
+                const float radius2 = radius * radius;
+                const EnemySnap* best = nullptr; byte_mem::Vec3 point{}; float best_score = FLT_MAX;
+                for (const auto& enemy : ws.enemies) {
+                    if (enemy.is_bot && !cfg.esp_ffa_all) continue;
+                    byte_mem::Vec3 candidate = enemy.head;
+                    if (cfg.sa_target_bone == 1) candidate = byte_mem::Vec3{
+                        (enemy.head.x + enemy.root.x) * 0.5f,
+                        enemy.root.y + enemy.eye_h * 0.72f,
+                        (enemy.head.z + enemy.root.z) * 0.5f };
+                    float sx = 0.0f, sy = 0.0f;
+                    if (!WorldToScreenVP(ws.vp, candidate, sw, sh, sx, sy)) continue;
+                    const float dxs = sx - cx, dys = sy - cy, d2 = dxs * dxs + dys * dys;
+                    if (d2 >= radius2) continue;
+                    float score = std::sqrt(d2);
+                    if (ws.aa_target && (enemy.pawn == ws.aa_target || enemy.player_view == ws.aa_target)) score *= 0.25f;
+                    if (score < best_score) { best_score = score; best = &enemy; point = candidate; }
+                }
+                if (best) {
+                    const float dx = point.x - ws.cam_pos.x, dy = point.y - ws.cam_pos.y, dz = point.z - ws.cam_pos.z;
+                    const float horizontal = std::hypot(dx, dz);
+                    if (horizontal > 0.2f) {
+                        const float err_yaw = WrapDeg180(std::atan2(dx, dz) * kRad2Deg - ws.cam_world_yaw);
+                        const float err_pitch = std::atan2(dy, horizontal) * kRad2Deg - ws.cam_world_pitch_up;
+                        const float angle = std::hypot(err_yaw, err_pitch);
+                        if (std::isfinite(angle) && angle <= std::clamp(cfg.sa_max_deg, 3.0f, 18.0f)) {
+                            input.pitch = std::clamp(ws.local_cur_pitch - err_pitch, -85.0f, 85.0f);
+                            input.yaw = ws.local_cur_yaw + err_yaw;
+                            input.active = cfg.sa_gate_mode == 0 ? 1U : 2U;
+                            has_tgt = true;
+                        }
+                    }
+                }
+            }
+        }
+        cli.WriteRaw(data_va, &input, sizeof(input));
+        char status[96];
+        std::snprintf(status, sizeof(status), "%s h=%u i=%u cmd=%04llX", has_tgt ? "LOCK" : "ARMED", hits, injs,
+                      static_cast<unsigned long long>(cmd_lo & 0xFFFFULL));
+        diag = status;
+    }
+};
+#endif /* BYTE_NO_TEXT_PATCH */
+
 
 // Instant Frame-1 Look-Angle Validator + Flick-Away Yield Guard
 struct LookAngleCalibrator {
@@ -3370,6 +3548,7 @@ static void ReaderThreadMain() {
     std::unordered_map<uint64_t, VelTrack> vel_map;
     uint32_t frame_seq = 0;
     CopsNativeAimAssistState aa_state{};
+    CopsSilentAimState sa_state{};
     LookAngleCalibrator look_cal{};
     TeamAutoDetector team_det{};
     CopsRuntimeIl2CppChain rt_chain{};
@@ -3407,7 +3586,7 @@ static void ReaderThreadMain() {
         const bool dump_req = g_eng.dump_probe_req.exchange(false, std::memory_order_acq_rel);
         const bool want_read = cfg.esp_enabled || cfg.radar_enabled || cfg.esp_threat_warn ||
                                cfg.aa_native_enabled || aa_state.patched ||
-                               cfg.aim_lock_enabled || cfg.recoil_enabled || dump_req;
+                               cfg.aim_lock_enabled || cfg.recoil_enabled || cfg.sa_enabled || sa_state.patched || dump_req;
         const bool want_telem = cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 2);
 
         if (!want_read && !want_telem) {
@@ -3447,6 +3626,7 @@ static void ReaderThreadMain() {
             const int32_t np = FindCopsPidAuto(co, found_pkg);
             if (np != cached_pid) {
                 aa_state.ClearForDeadProcess();
+                sa_state.ClearForDeadProcess();
                 look_cal.Reset();
                 team_det.Reset();
                 rt_chain.initialized = false;
@@ -4142,7 +4322,7 @@ static void ReaderThreadMain() {
                                     e.stride_amp   = vt.stride_amp;
 
                                     // Unity 6000 Canonical 5-Chain 14-bone live rig read (cached Hips Transform* fast-path!)
-                                    if ((cfg.esp_skeleton || cfg.aim_lock_enabled || dump_req) && dist_m <= 140.0f) {
+                                    if ((cfg.esp_skeleton || cfg.aim_lock_enabled || cfg.sa_enabled || dump_req) && dist_m <= 140.0f) {
                                         byte_mem::Vec3 live_head{}, live_root = root_p;
                                         bool has_lh = false, has_lf = false;
                                         float live_feet_y = root_p.y;
@@ -4319,7 +4499,14 @@ static void ReaderThreadMain() {
             is_touching = g_eng.touch_active;
             is_right_touch = g_eng.right_touch_active;
         }
-        if (cfg.aim_lock_enabled) {
+        sa_state.Tick(cli, cfg, ws, is_right_touch, cal_ready);
+        ws.sa_active = sa_state.patched;
+        ws.sa_has_tgt = sa_state.has_tgt;
+        ws.sa_hits = sa_state.hits;
+        ws.sa_injs = sa_state.injs;
+        ws.sa_cmd_lo = sa_state.cmd_lo;
+        ws.sa_diag = sa_state.diag;
+        if (cfg.aim_lock_enabled && !cfg.sa_enabled) {
             ws.aim_lock_locked = TickCopsSoftAimlock(cli, co, cfg, ws, look_cal, is_touching, is_right_touch, cal_ready);
         }
         if (cfg.recoil_enabled && !ws.aim_lock_locked) {
@@ -4349,7 +4536,7 @@ static void ReaderThreadMain() {
 
         { std::lock_guard<std::mutex> lk(g_eng.snap_mtx); g_eng.snap = std::move(ws); }
 
-        const int64_t target_us = (cfg.aim_lock_enabled || cfg.recoil_enabled) ? 5000 : 6000;
+        const int64_t target_us = (cfg.aim_lock_enabled || cfg.recoil_enabled || cfg.sa_enabled) ? 5000 : 6000;
         const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - loop_start).count();
         if (elapsed_us < target_us) {
@@ -4358,6 +4545,7 @@ static void ReaderThreadMain() {
     }
 
     // Automatic vanilla restoration on exit!
+    sa_state.Restore(cli);
     aa_state.Restore(cli);
 }
 
@@ -5000,6 +5188,12 @@ static void DrawEspAndRadar(const WorldSnapshot& ws, const float live_vp[16], bo
             xdl->AddLine(ImVec2(c.x + arm, c.y - arm), ImVec2(c.x - arm, c.y + arm), accent, 1.8f);
         }
     }
+    if (cfg.sa_enabled) {
+        ImDrawList* xdl = cfg.menu_open ? ImGui::GetForegroundDrawList() : bg;
+        const float sa_rad = std::clamp(cfg.sa_fov_radius * S, 16.0f, std::max(sw, sh) * 0.35f);
+        xdl->AddCircle(ImVec2(sw * 0.5f, sh * 0.5f), sa_rad,
+                       ws.sa_has_tgt ? IM_COL32(255, 200, 64, 220) : IM_COL32(255, 160, 48, 130), 64, 1.5f);
+    }
 
     int real_players = 0, bot_cnt = 0;
     float closest_m = 9999.0f;
@@ -5454,7 +5648,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.8", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 2.9", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
@@ -5518,7 +5712,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                                 trackBg, ink, border, &g_eng.scroll_l)) {
                     cfg.esp_enabled = false; cfg.radar_enabled = false; cfg.esp_threat_warn = false;
                     cfg.crosshair_fov = false; cfg.aa_native_enabled = false;
-                    cfg.aim_lock_enabled = false; cfg.recoil_enabled = false;
+                    cfg.aim_lock_enabled = false; cfg.recoil_enabled = false; cfg.sa_enabled = false;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                     SetToast("All OFF + Vanilla Restored");
                 }
@@ -5708,6 +5902,36 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawSliderRow(rd, "##v_st", "Skeleton Width",   cfg.skel_thick, 1.0f, 3.5f, "%.1fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
                 DrawSliderRow(rd, "##v_fv", "FOV Circle Size",  cfg.fov_radius, 40.0f, 320.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
             } else if (cfg.active_page == 2) {
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "COW Silent Aim (UserCmd)", true);
+                ImGui::Dummy(ImVec2(1, 20.0f * S));
+                DrawUiText(rd, ImGui::GetCursorScreenPos(), 11.8f * S,
+                           ws.sa_active ? IM_COL32(58, 218, 128, 255) : muted, ws.sa_diag.c_str(), true);
+                ImGui::Dummy(ImVec2(1, 18.0f * S));
+                DrawToggleRow(rd, "##sa_en",  "Enable Silent Aim",      cfg.sa_enabled,  rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                DrawToggleRow(rd, "##sa_vis", "SA Visible Only (LOS)",  cfg.sa_vis_only, rw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_r);
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                if (DrawPillBtn(rd, "##sa_gt", cfg.sa_gate_mode == 0 ? "Gate: Fire Button" : "Gate: Right Touch",
+                                rw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.sa_gate_mode = (cfg.sa_gate_mode == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                char sa_btn_label[40];
+                std::snprintf(sa_btn_label, sizeof(sa_btn_label), "Fire Byte Offset: +0x%02X", cfg.sa_btn_off);
+                if (DrawPillBtn(rd, "##sa_bo", sa_btn_label, rw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.sa_btn_off = (cfg.sa_btn_off + 1) % 10;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                if (DrawPillBtn(rd, "##sa_bn", cfg.sa_target_bone == 0 ? "SA Bone: Head" : "SA Bone: Chest",
+                                rw, 38.0f * S, S, trackBg, ink, border, &g_eng.scroll_r)) {
+                    cfg.sa_target_bone = (cfg.sa_target_bone == 0) ? 1 : 0;
+                    g_eng.cfg_dirty.store(true, std::memory_order_release);
+                }
+                ImGui::Dummy(ImVec2(1, 6.0f * S));
+                DrawSliderRow(rd, "##sa_fv", "SA FOV Radius", cfg.sa_fov_radius, 25.0f, 220.0f, "%.0fpx", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                DrawSliderRow(rd, "##sa_dg", "SA Max Angle",  cfg.sa_max_deg,     3.0f,  18.0f, "%.1fdeg", rw, S, accent, ink, muted, trackBg, op, g_eng.scroll_r);
+                ImGui::Dummy(ImVec2(1, 10.0f * S));
                 DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.2f * S, ink, "Safe Aimlock (Auto-Cal)", true);
                 ImGui::Dummy(ImVec2(1, 20.0f * S));
                 char calbuf[96];
@@ -5752,7 +5976,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
                 if (DrawPillBtn(rd, "##cb_off", "Restore All Combat (OFF)", rw, 40.0f * S, S,
                                 IM_COL32(214, 54, 70, 255), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
-                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false; cfg.recoil_enabled = false;
+                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false; cfg.recoil_enabled = false; cfg.sa_enabled = false;
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                     SetToast("Restoring Vanilla C-OPS Combat...");
                 }
@@ -6012,7 +6236,7 @@ static void RenderThreadMain() {
         }
 
         eglSwapBuffers(dpy, egl_surf);
-        const bool any_vis = cfg.esp_enabled || cfg.radar_enabled || cfg.menu_open || cfg.crosshair_fov || cfg.esp_threat_warn;
+        const bool any_vis = cfg.esp_enabled || cfg.radar_enabled || cfg.menu_open || cfg.crosshair_fov || cfg.esp_threat_warn || cfg.sa_enabled;
         if (!any_vis && !has_more_touch && !g_eng.touch_dirty.exchange(false, std::memory_order_acq_rel)) {
             for (int sl = 0; sl < 10 && g_eng.running.load(std::memory_order_relaxed); ++sl) {
                 if (g_eng.touch_dirty.load(std::memory_order_acquire) ||
