@@ -1986,10 +1986,19 @@ static bool ReadLiveUnity6000RigSkeleton(const byte_mem::Client& cli,
         }
         if (spine_child < 0 || leg_cand_n < 2) continue;
 
-        std::sort(leg_cands, leg_cands + leg_cand_n, [](const LegCand& a, const LegCand& b) {
-            if (std::fabs(a.min_y - b.min_y) > 0.08f) return a.min_y < b.min_y;
-            return a.desc > b.desc;
-        });
+        for (int i = 1; i < leg_cand_n; ++i) {
+            const LegCand key = leg_cands[i];
+            int j = i - 1;
+            while (j >= 0) {
+                const bool key_before = (std::fabs(key.min_y - leg_cands[j].min_y) > 0.08f)
+                                      ? (key.min_y < leg_cands[j].min_y)
+                                      : (key.desc > leg_cands[j].desc);
+                if (!key_before) break;
+                leg_cands[j + 1] = leg_cands[j];
+                --j;
+            }
+            leg_cands[j + 1] = key;
+        }
 
         // Synthesize visual pelvis anchor: if hips_idx itself sits on the ground (y < feet+0.35m),
         // place pelvis_pos cleanly at the midpoint of the two Thigh roots so legs NEVER dip to the floor!
@@ -2988,6 +2997,8 @@ struct CopsSilentAimState {
     uint32_t hits        = 0;
     uint32_t injs        = 0;
     uint32_t last_sent_active = 0xFFFFFFFFU;
+    bool     has_no_local_ts  = false;
+    std::chrono::steady_clock::time_point no_local_since{};
     std::string diag     = "VANILLA";
 
     static void BuildTrampoline(uint32_t out[17]) {
@@ -3021,16 +3032,22 @@ struct CopsSilentAimState {
         hook_va = cave_va = data_va = 0;
         hits = injs = 0;
         last_sent_active = 0xFFFFFFFFU;
+        has_no_local_ts = false;
         diag = "VANILLA";
     }
 
     void Restore(const byte_mem::Client& cli) {
         if (!patched) return;
         if (cli.IsOpen() && cli.TargetPid() == patched_pid) {
+            // 1) Immediately disarm active flag, then restore vanilla BL at 0x01ECE560 first
             const uint32_t zero = 0;
             if (data_va) cli.WriteRaw(data_va, &zero, sizeof(zero));
             if (hook_va) cli.WriteTextPatch(hook_va, &orig_insn, sizeof(orig_insn));
-            if (cave_va) { uint32_t zeros[20]{}; cli.WriteTextPatch(cave_va, zeros, sizeof(zeros)); }
+            // 2) Wait 1ms so any in-flight trampoline execution on the game thread returns cleanly
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // 3) Wipe trampoline cave (68B) and full 32B .bss control block back to 100% vanilla zeros
+            if (cave_va) { uint32_t zeros[17]{}; cli.WriteTextPatch(cave_va, zeros, sizeof(zeros)); }
+            if (data_va) { uint64_t zbuf[4]{};   cli.WriteRaw(data_va, zbuf, sizeof(zbuf)); }
         }
         ClearForDeadProcess();
     }
@@ -3072,9 +3089,52 @@ struct CopsSilentAimState {
         if (!cfg.sa_enabled) {
             if (patched) Restore(cli);
             else diag = (drv_has_cow == 0) ? "DRV UPDATE" : "VANILLA";
+            has_no_local_ts = false;
             has_tgt = false;
             return;
         }
+
+        // Match-End / Lobby Auto-Restore Guard:
+        //   Never leave COW .text or dirty .bss patched across end-of-match scene teardown / lobby return!
+        const bool match_alive   = (ws.master_inst != 0 && ws.char_dict_mgr != 0 && ws.has_vp);
+        const bool local_spawned = match_alive && (ws.local_char != 0 && ws.local_from_lvm);
+
+        if (!match_alive) {
+            if (patched) Restore(cli);
+            has_no_local_ts = false;
+            has_tgt = false;
+            diag = "STANDBY (LOBBY)";
+            return;
+        }
+
+        if (!local_spawned) {
+            has_tgt = false;
+            const auto now = std::chrono::steady_clock::now();
+            if (!has_no_local_ts) {
+                no_local_since = now;
+                has_no_local_ts = true;
+            }
+            if (patched) {
+                // Disarm active=0 immediately on frame 1 so 0 injections occur during death/scoreboard
+                if (last_sent_active != 0U && data_va) {
+                    const uint32_t zero = 0U;
+                    if (cli.WriteRaw(data_va, &zero, sizeof(zero))) last_sent_active = 0U;
+                }
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - no_local_since).count();
+                const int64_t unpatch_ms = ws.enemies.empty() ? 400 : 1500;
+                if (elapsed_ms >= unpatch_ms) {
+                    Restore(cli);
+                    diag = "STANDBY (WAIT SPAWN)";
+                } else {
+                    diag = "DISARMED (SPAWN WAIT)";
+                }
+            } else {
+                diag = "STANDBY (WAIT SPAWN)";
+            }
+            return;
+        }
+
+        has_no_local_ts = false;
         if (!Install(cli, ws.cops_pid, ws.il2cpp_base)) { has_tgt = false; return; }
 
         // Only read back hit/inj counters when menu or diag dump wants them (0 wasted read syscalls in combat!)
@@ -4324,6 +4384,8 @@ static void ReaderThreadMain() {
             }
         }
 
+        if (ws.master_inst == 0 && !vel_map.empty()) vel_map.clear();
+
         // Prune stale vel_map entries periodically
         if ((frame_seq % 120) == 0 && vel_map.size() > 64) {
             for (auto it = vel_map.begin(); it != vel_map.end(); ) {
@@ -5541,7 +5603,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.0", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.0.1", true);
 
         static const char* kTabs[5] = { "Home", "Visuals", "Combat", "Radar", "Settings" };
         const float tabW = 76.0f * S, tabH = 34.0f * S;
