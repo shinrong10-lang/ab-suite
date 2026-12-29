@@ -263,6 +263,8 @@ struct SkinCatalogEntry {
     uint64_t orig_dict_va = 0;
     uint32_t skin_id = 0;
     uint32_t weapon_id = 0;
+    uint8_t  tier = 1;       // Official Critical Ops rarity tier 1..7 (from OF63B5BBA5 attr+0x18)
+    bool     is_default = false;
     std::string skin_name;
     std::string full_name;
 };
@@ -270,6 +272,7 @@ struct SkinCatalogEntry {
 struct SkinWeaponGroup {
     uint32_t weapon_id = 0;
     uint32_t default_skin_id = 0;
+    uint8_t  category = 6;   // 1=Rifles, 2=SMGs, 3=Pistols, 4=Snipers, 5=Knives, 6=Heavy/Nades
     std::string weapon_name;
     std::vector<SkinCatalogEntry> skins;
 };
@@ -340,6 +343,8 @@ struct WorldSnapshot {
     int      skin_swapped_cnt = 0;
     int      skin_3d_swapped = 0;
     int      skin_total_skins = 0;
+    int      skin_tiered_cnt = 0;
+    uint32_t skin_cache_flushes = 0;
     uint32_t skin_hits = 0;
     std::string skin_last_seen;
     std::string skin_diag = "VANILLA";
@@ -405,6 +410,8 @@ struct EngineState {
     std::unordered_map<uint32_t, uint32_t> skin_sources; // optional weapon_id -> custom source_skin_id (default: Default)
     uint64_t skin_targets_ver = 1;
     int ui_selected_wpn_idx = 0;
+    int ui_skin_cat_filter = 0;   // 0=All, 1=Rifles, 2=SMGs, 3=Pistols, 4=Snipers, 5=Knives, 6=Heavy, 7=Active
+    int ui_skin_tier_filter = 0;  // 0=All, 1=T7, 2=T6, 3=T5, 4=T4-1
     bool ui_pick_source_mode = false;
     std::atomic<bool> stretch_applied{false};
     std::atomic<int> stretch_active_preset{-1};
@@ -2930,9 +2937,9 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws, const WorldSnapshot* last
     std::fprintf(f, "Profile INI  : %s (%s)\n", ws.ini_loaded ? "LOADED" : "DEFAULTS", ws.ini_ver.c_str());
     std::fprintf(f, "SilentAim    : %s (drv=%d tgt=%d hits=%u inj=%u)\n",
                  ws.sa_diag.c_str(), ws.drv_has_cow ? 1 : 0, ws.sa_has_tgt ? 1 : 0, ws.sa_hits, ws.sa_injs);
-    std::fprintf(f, "SkinChanger  : %s (active=%d catalog=%d swaps=%d 3dDicts=%d iconHits=%u last='%s')\n",
-                 ws.skin_diag.c_str(), ws.skin_active ? 1 : 0, ws.skin_total_skins,
-                 ws.skin_swapped_cnt, ws.skin_3d_swapped, ws.skin_hits, ws.skin_last_seen.c_str());
+    std::fprintf(f, "SkinChanger  : %s (active=%d catalog=%d tiers=%d swaps=%d 3dPairs=%d cacheFlush=%u iconHits=%u)\n",
+                 ws.skin_diag.c_str(), ws.skin_active ? 1 : 0, ws.skin_total_skins, ws.skin_tiered_cnt,
+                 ws.skin_swapped_cnt, ws.skin_3d_swapped, ws.skin_cache_flushes, ws.skin_hits);
     std::fprintf(f, "TeamAuto     : locked=%d src=%d off=0x%X kind=%d localVal=0x%llX\n",
                  ws.team_det_locked ? 1 : 0, ws.team_det_src,
                  ws.team_det_off >= 0 ? ws.team_det_off : 0,
@@ -3313,6 +3320,34 @@ static bool ReadClassNameSafe(const byte_mem::Client& cli, uint64_t cls, std::st
     return ReadAsciiCStringSafe(cli, np, nm, 56);
 }
 
+static uint8_t ClassifyWeaponCategory(uint32_t wid, const std::string& name) {
+    if (wid == 103U || name == "Knives" || name == "Kabar") return 5U; // Knives
+    // Rifles
+    if (wid == 4U || wid == 13707U || wid == 19U || wid == 9U || wid == 6U || wid == 7U || wid == 14680U || wid == 10U)
+        return 1U;
+    // SMGs
+    if (wid == 15U || wid == 106U || wid == 6712U || wid == 20U || wid == 4009U)
+        return 2U;
+    // Pistols
+    if (wid == 7519U || wid == 105U || wid == 8U || wid == 14U || wid == 21U || wid == 16U)
+        return 3U;
+    // Snipers / DMRs
+    if (wid == 5U || wid == 7073U || wid == 3078U || wid == 11U || wid == 6525U)
+        return 4U;
+    // Shotguns & Nades
+    return 6U;
+}
+
+static std::string FriendlyWeaponName(uint32_t wid, const std::string& raw) {
+    if (wid == 103U || raw == "Kabar") return "Knives";
+    if (raw == "IncendiaryGrenade")    return "Incendiary";
+    if (raw == "SmokeGrenade")         return "Smoke";
+    if (raw == "Super90")              return "Super 90";
+    if (raw == "SCARH")                return "SCAR-H";
+    if (raw == "URatio")               return "URatio";
+    return raw;
+}
+
 struct CopsSkinChangerState {
     static constexpr uint64_t kSvcLocSlotRva = 0x033680E8ULL; // O71DECF4F1.O52C07CC9B
     static constexpr uint64_t kHookRva       = 0x01A0E844ULL; // ApplySkinIfChanged (optional match-only 2D BuyMenu icons)
@@ -3327,16 +3362,14 @@ struct CopsSkinChangerState {
         uint32_t to_id;
     };
     struct alignas(8) RemapBlock {
-        uint32_t  enabled;             // +0x00: 0=off, 1=active
-        uint32_t  count;               // +0x04: 0..24 active pairs
-        uint32_t  hit_cnt;             // +0x08: incremented on every 2D icon apply
-        uint32_t  last_seen_skin_id;   // +0x0C: original w4 seen by game thread
-        RemapPair entries[kMaxRemaps]; // +0x10..+0xCF (192 bytes)
+        uint32_t  enabled;
+        uint32_t  count;
+        uint32_t  hit_cnt;
+        uint32_t  last_seen_skin_id;
+        RemapPair entries[kMaxRemaps];
     };
     static_assert(sizeof(RemapBlock) == 208, "RemapBlock must be 208 bytes");
 
-    // Bijective 2-object swap record: src_obj->+0x10 <-> tgt_obj->+0x10
-    // Keeps BOTH Dictionary* pointers 100% strongly rooted inside static ServiceLocator (ZERO GC orphans!)
     struct ActivePairSwap {
         uint32_t weapon_id = 0;
         uint32_t src_sid   = 0;
@@ -3357,14 +3390,19 @@ struct CopsSkinChangerState {
     uint32_t orig_insn        = kOrigInsn;
     uint32_t hits             = 0;
     uint32_t last_seen_id     = 0;
+    uint32_t cache_flushes    = 0;
+    uint32_t cache_salt_seq   = 1U;
     std::string last_seen_name;
     int      total_skins      = 0;
+    int      tiered_cnt       = 0;
     int      active_swaps     = 0;
     int      swapped_3d_cnt   = 0;
     uint64_t synced_ver       = 0;
     uint32_t poll_tick        = 0;
     uint64_t dict_klass_va    = 0;
-    std::string diag          = "VANILLA";
+    uint64_t cached_il2cpp    = 0;
+    uint64_t cached_il2cpp_e  = 0;
+    std::string diag          = "OFF";
 
     std::vector<SkinWeaponGroup> catalog;
     std::unordered_map<uint32_t, uint32_t>       skin_to_wid;
@@ -3372,7 +3410,7 @@ struct CopsSkinChangerState {
     std::unordered_map<uint32_t, uint64_t>       skin_to_obj;
     std::unordered_map<uint32_t, uint64_t>       skin_to_dict;
     std::unordered_map<uint32_t, uint32_t>       default_by_wid;
-    std::unordered_map<uint32_t, ActivePairSwap> active_pairs; // weapon_id -> active bijective swap
+    std::unordered_map<uint32_t, ActivePairSwap> active_pairs;
 
     static void BuildTrampoline(uint32_t out[25]) {
         static constexpr uint32_t kCode[25] = {
@@ -3392,12 +3430,15 @@ struct CopsSkinChangerState {
         hook_va = cave_va = data_va = 0;
         hits = 0;
         last_seen_id = 0;
+        cache_flushes = 0;
         last_seen_name.clear();
         total_skins = 0;
+        tiered_cnt = 0;
         active_swaps = 0;
         swapped_3d_cnt = 0;
         synced_ver = 0;
         dict_klass_va = 0;
+        cached_il2cpp = cached_il2cpp_e = 0;
         catalog.clear();
         skin_to_wid.clear();
         skin_to_name.clear();
@@ -3409,7 +3450,7 @@ struct CopsSkinChangerState {
             std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
             g_eng.skin_catalog.clear();
         }
-        diag = "VANILLA";
+        diag = "OFF";
     }
 
     bool VerifyDictAlive(const byte_mem::Client& cli, uint64_t dptr) const {
@@ -3419,65 +3460,15 @@ struct CopsSkinChangerState {
         return cli.Read<uint64_t>(dptr, cls) && byte_mem::Client::UntagUserPtr(cls) == dict_klass_va;
     }
 
-    void UndoPairSwap(const byte_mem::Client& cli, const ActivePairSwap& sw) {
-        if (!cli.IsOpen() || catalog_pid <= 0 || cli.TargetPid() != catalog_pid) return;
-        // Both src_dict & tgt_dict stayed strongly rooted (in tgt_obj & src_obj respectively)!
-        if (byte_mem::Client::IsLikelyUserPtr(sw.src_obj) && VerifyDictAlive(cli, sw.src_dict)) {
-            cli.WriteRaw(sw.src_obj + 0x10ULL, &sw.src_dict, sizeof(sw.src_dict));
-        }
-        if (byte_mem::Client::IsLikelyUserPtr(sw.tgt_obj) && VerifyDictAlive(cli, sw.tgt_dict)) {
-            cli.WriteRaw(sw.tgt_obj + 0x10ULL, &sw.tgt_dict, sizeof(sw.tgt_dict));
-        }
-    }
-
-    void Restore3DDicts(const byte_mem::Client& cli) {
-        if (active_pairs.empty()) { swapped_3d_cnt = 0; return; }
-        for (const auto& kv : active_pairs) UndoPairSwap(cli, kv.second);
-        active_pairs.clear();
-        swapped_3d_cnt = 0;
-    }
-
-    void RestoreIconHook(const byte_mem::Client& cli) {
-#ifdef BYTE_NO_TEXT_PATCH
-        (void)cli;
-        patched = false;
-#else
-        if (!patched) return;
-        if (cli.IsOpen() && cli.TargetPid() == patched_pid) {
-            // 1) Immediately disarm active flag, then restore original prologue at 0x01A0E844
-            const uint32_t zero = 0;
-            if (data_va) cli.WriteRaw(data_va, &zero, sizeof(zero));
-            if (hook_va) cli.WriteTextPatch(hook_va, &orig_insn, sizeof(orig_insn));
-            // 2) Safe 20ms drain so any concurrent Unity thread inside the cave finishes before wiping!
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            if (cave_va) { uint32_t zc[25]{}; cli.WriteTextPatch(cave_va, zc, sizeof(zc)); }
-            if (data_va) { RemapBlock zb{}; cli.WriteRaw(data_va, &zb, sizeof(zb)); }
-        }
-        patched = false;
-        patched_pid = -1;
-        hook_va = cave_va = data_va = 0;
-        hits = 0;
-#endif
-    }
-
-    void Restore(const byte_mem::Client& cli) {
-        RestoreIconHook(cli);
-        Restore3DDicts(cli);
-        active_swaps = 0;
-        synced_ver = 0;
-        diag = "VANILLA";
-    }
-
-    bool LoadCatalog(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, int32_t pid, uint64_t il2cpp_base, uint64_t il2cpp_end) {
-        if (pid <= 0 || il2cpp_base == 0) return false;
-        if (!active_pairs.empty() && catalog_pid == pid) Restore3DDicts(cli);
-
+    // Collect live ServiceLocator stores (order changes dynamically across Lobby/Match!)
+    bool GetServiceLocatorStores(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
+                                 uint64_t il2cpp_base, uint64_t il2cpp_end,
+                                 std::vector<uint64_t>& out_stores) const {
+        out_stores.clear();
+        if (il2cpp_base == 0) return false;
         uint64_t sf = 0;
         const uint64_t cls = ResolveIl2CppTypeInfo(cli, il2cpp_base, il2cpp_end, kSvcLocSlotRva, co.il2cpp_static_fields, sf);
-        if (cls == 0 || !byte_mem::Client::IsLikelyUserPtr(sf)) {
-            diag = "CATALOG WAIT";
-            return false;
-        }
+        if (cls == 0 || !byte_mem::Client::IsLikelyUserPtr(sf)) return false;
         uint64_t inst = 0, dict = 0, earr = 0;
         int32_t alen = 0;
         if (!cli.Read<uint64_t>(sf, inst) || !byte_mem::Client::IsLikelyUserPtr(inst)) return false;
@@ -3491,36 +3482,336 @@ struct CopsSkinChangerState {
         struct RefEntry24 { int32_t hash; int32_t next; uint64_t key; uint64_t val; };
         std::vector<RefEntry24> ents(static_cast<size_t>(alen));
         if (!cli.ReadRaw(earr + 0x20ULL, ents.data(), static_cast<uint32_t>(ents.size() * sizeof(RefEntry24)))) return false;
-
-        uint64_t skin_grp_arr = 0;
-        int32_t  skin_grp_len = 0;
         for (int i = 0; i < alen; ++i) {
             if (ents[i].hash < 0 || !byte_mem::Client::IsLikelyUserPtr(ents[i].val)) continue;
-            const uint64_t store = byte_mem::Client::UntagUserPtr(ents[i].val);
-            uint64_t garr = 0; int32_t glen = 0;
-            if (!cli.Read<uint64_t>(store + 0x10ULL, garr) || !byte_mem::Client::IsLikelyUserPtr(garr)) continue;
-            garr = byte_mem::Client::UntagUserPtr(garr);
-            if (!cli.Read<int32_t>(garr + 0x18ULL, glen) || glen <= 0 || glen > 256) continue;
-            std::vector<uint64_t> gp(static_cast<size_t>(std::min(glen, 16)), 0ULL);
-            if (!cli.ReadRaw(garr + 0x20ULL, gp.data(), static_cast<uint32_t>(gp.size() * 8))) continue;
-            bool match = false;
-            for (uint64_t p : gp) {
-                p = byte_mem::Client::UntagUserPtr(p);
-                if (!byte_mem::Client::IsLikelyUserPtr(p)) continue;
-                uint64_t iarr = 0, icls = 0; std::string inm;
-                if (cli.Read<uint64_t>(p + 0x10ULL, iarr) && byte_mem::Client::IsLikelyUserPtr(iarr) &&
-                    cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(iarr), icls) &&
-                    ReadClassNameSafe(cli, icls, inm) && inm.find("O7C2FB33C1") != std::string::npos) {
-                    match = true;
-                    break;
+            out_stores.push_back(byte_mem::Client::UntagUserPtr(ents[i].val));
+        }
+        return !out_stores.empty();
+    }
+
+    static bool IdentifyStoreInnerClass(const byte_mem::Client& cli, uint64_t store,
+                                        uint64_t& out_garr, int32_t& out_glen, std::string& out_cls) {
+        out_garr = 0; out_glen = 0; out_cls.clear();
+        uint64_t garr = 0; int32_t glen = 0;
+        if (!cli.Read<uint64_t>(store + 0x10ULL, garr) || !byte_mem::Client::IsLikelyUserPtr(garr)) return false;
+        garr = byte_mem::Client::UntagUserPtr(garr);
+        if (!cli.Read<int32_t>(garr + 0x18ULL, glen) || glen <= 0 || glen > 256) return false;
+        const int probe_n = std::min(glen, 16);
+        std::vector<uint64_t> gp(static_cast<size_t>(probe_n), 0ULL);
+        if (!cli.ReadRaw(garr + 0x20ULL, gp.data(), static_cast<uint32_t>(probe_n * 8))) return false;
+        for (uint64_t p : gp) {
+            p = byte_mem::Client::UntagUserPtr(p);
+            if (!byte_mem::Client::IsLikelyUserPtr(p)) continue;
+            uint64_t iarr = 0, icls = 0;
+            if (cli.Read<uint64_t>(p + 0x10ULL, iarr) && byte_mem::Client::IsLikelyUserPtr(iarr) &&
+                cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(iarr), icls) &&
+                ReadClassNameSafe(cli, icls, out_cls) && !out_cls.empty()) {
+                out_garr = garr;
+                out_glen = glen;
+                return true;
+            }
+            // Fallback: inspect first non-null element inside iarr if array class name was empty
+            if (byte_mem::Client::IsLikelyUserPtr(iarr)) {
+                int32_t ilen = 0; uint64_t elem0 = 0;
+                if (cli.Read<int32_t>(byte_mem::Client::UntagUserPtr(iarr) + 0x18ULL, ilen) && ilen > 0 &&
+                    cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(iarr) + 0x20ULL, elem0) &&
+                    byte_mem::Client::IsLikelyUserPtr(elem0) &&
+                    cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(elem0), icls) &&
+                    ReadClassNameSafe(cli, icls, out_cls) && !out_cls.empty()) {
+                    out_garr = garr;
+                    out_glen = glen;
+                    return true;
                 }
             }
-            if (match) { skin_grp_arr = garr; skin_grp_len = glen; break; }
         }
-        if (skin_grp_arr == 0) {
-            diag = "NO SKIN STORE";
+        return false;
+    }
+
+    // GC-Safe Mid-Match Cache Invalidation:
+    //   Salts ONLY the matching {key, hash} pair in Critical Ops's 3 runtime skin caches
+    //   (O458A5FA81 LoadedAssetCache, O2FF58DB9E BakedMatCache, O4C09527FE Built3DModelCache)
+    //   so the next buy/respawn misses cache and re-reads our swapped O7C2FB33C1+0x10!
+    //   Keeps values[], buckets[], prev, and next 100% untouched (ZERO GC orphans / ZERO teardown crash!).
+    void InvalidateSkinCaches(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
+                              uint32_t wid, uint32_t src_sid) {
+        if (!cli.IsOpen() || src_sid == 0 || cached_il2cpp == 0) return;
+        std::vector<uint64_t> stores;
+        if (!GetServiceLocatorStores(cli, co, cached_il2cpp, cached_il2cpp_e, stores)) return;
+
+        struct HashEnt16 { uint32_t key; uint32_t hash; int32_t prev; int32_t next; };
+        auto salt_hash_arr = [&](uint64_t harr, uint32_t target_key) {
+            harr = byte_mem::Client::UntagUserPtr(harr);
+            if (!byte_mem::Client::IsLikelyUserPtr(harr)) return;
+            int32_t hlen = 0;
+            if (!cli.Read<int32_t>(harr + 0x18ULL, hlen) || hlen <= 0 || hlen > 1024) return;
+            std::vector<HashEnt16> ents(static_cast<size_t>(hlen));
+            if (!cli.ReadRaw(harr + 0x20ULL, ents.data(), static_cast<uint32_t>(hlen * sizeof(HashEnt16)))) return;
+            for (int k = 0; k < hlen; ++k) {
+                if (ents[k].key == target_key && ents[k].hash == target_key) {
+                    const uint32_t tomb = 0x7FFE0000U | ((++cache_salt_seq) & 0x7FFFU);
+                    const uint32_t pair[2] = { tomb, tomb };
+                    if (cli.WriteRaw(harr + 0x20ULL + static_cast<uint64_t>(k) * sizeof(HashEnt16), pair, sizeof(pair))) {
+                        ++cache_flushes;
+                    }
+                }
+            }
+        };
+
+        for (uint64_t store : stores) {
+            uint64_t garr = 0; int32_t glen = 0; std::string cls_nm;
+            if (!IdentifyStoreInnerClass(cli, store, garr, glen, cls_nm)) continue;
+            const bool is_loaded_cache = (cls_nm.find("O458A5FA81") != std::string::npos);
+            const bool is_mat_cache    = (cls_nm.find("O2FF58DB9E") != std::string::npos);
+            const bool is_model_cache  = (cls_nm.find("O4C09527FE") != std::string::npos);
+            if (!is_loaded_cache && !is_mat_cache && !is_model_cache) continue;
+
+            // For flat skinId-keyed caches, also check outer OF69A18AC4[] (never touch weaponId keys!)
+            if ((is_mat_cache || is_model_cache) && src_sid != wid) {
+                uint64_t oent = 0;
+                if (cli.Read<uint64_t>(store + 0x18ULL, oent)) salt_hash_arr(oent, src_sid);
+            }
+
+            std::vector<uint64_t> gp(static_cast<size_t>(glen), 0ULL);
+            if (!cli.ReadRaw(garr + 0x20ULL, gp.data(), static_cast<uint32_t>(glen * 8))) continue;
+            for (int g = 0; g < glen; ++g) {
+                const uint64_t grp = byte_mem::Client::UntagUserPtr(gp[static_cast<size_t>(g)]);
+                if (!byte_mem::Client::IsLikelyUserPtr(grp)) continue;
+                int32_t gcnt = 0; uint32_t outer_k = 0;
+                cli.Read<int32_t>(grp + 0x28ULL, gcnt);
+                if (gcnt <= 0) continue;
+                if (is_loaded_cache) {
+                    cli.Read<uint32_t>(grp + 0x34ULL, outer_k);
+                    if (outer_k != wid) continue;
+                }
+                uint64_t ient = 0;
+                if (cli.Read<uint64_t>(grp + 0x18ULL, ient)) salt_hash_arr(ient, src_sid);
+            }
+        }
+    }
+
+    void UndoPairSwap(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, const ActivePairSwap& sw, bool flush_cache) {
+        if (!cli.IsOpen() || catalog_pid <= 0 || cli.TargetPid() != catalog_pid) return;
+        if (byte_mem::Client::IsLikelyUserPtr(sw.src_obj) && VerifyDictAlive(cli, sw.src_dict)) {
+            cli.WriteRaw(sw.src_obj + 0x10ULL, &sw.src_dict, sizeof(sw.src_dict));
+        }
+        if (byte_mem::Client::IsLikelyUserPtr(sw.tgt_obj) && VerifyDictAlive(cli, sw.tgt_dict)) {
+            cli.WriteRaw(sw.tgt_obj + 0x10ULL, &sw.tgt_dict, sizeof(sw.tgt_dict));
+        }
+        if (flush_cache) InvalidateSkinCaches(cli, co, sw.weapon_id, sw.src_sid);
+    }
+
+    void Restore3DDicts(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, bool flush_cache) {
+        if (active_pairs.empty()) { swapped_3d_cnt = 0; return; }
+        for (const auto& kv : active_pairs) UndoPairSwap(cli, co, kv.second, flush_cache);
+        active_pairs.clear();
+        swapped_3d_cnt = 0;
+    }
+
+    void RestoreIconHook(const byte_mem::Client& cli) {
+#ifdef BYTE_NO_TEXT_PATCH
+        (void)cli;
+        patched = false;
+#else
+        if (!patched) return;
+        if (cli.IsOpen() && cli.TargetPid() == patched_pid) {
+            const uint32_t zero = 0;
+            if (data_va) cli.WriteRaw(data_va, &zero, sizeof(zero));
+            if (hook_va) cli.WriteTextPatch(hook_va, &orig_insn, sizeof(orig_insn));
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (cave_va) { uint32_t zc[25]{}; cli.WriteTextPatch(cave_va, zc, sizeof(zc)); }
+            if (data_va) { RemapBlock zb{}; cli.WriteRaw(data_va, &zb, sizeof(zb)); }
+        }
+        patched = false;
+        patched_pid = -1;
+        hook_va = cave_va = data_va = 0;
+        hits = 0;
+#endif
+    }
+
+    void Restore(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, bool flush_cache = false) {
+        RestoreIconHook(cli);
+        Restore3DDicts(cli, co, flush_cache);
+        active_swaps = 0;
+        synced_ver = 0;
+        diag = "OFF";
+    }
+
+    // Batch-load official Critical Ops Rarity Tiers (T1..T7) from OF63B5BBA5[] store (type==3 WeaponSkin)
+    // Confirmed layout: OF63B5BBA5 +0x10=Dict, +0x18=skinId, +0x1C=type(3) -> Dict.ent[0].val(O0D476236F) +0x18=tier(1..7)
+    static void LoadWeaponTiers(const byte_mem::Client& cli, uint64_t item_garr, int32_t item_glen,
+                                std::unordered_map<uint32_t, uint8_t>& out_tiers) {
+        out_tiers.clear();
+        if (!byte_mem::Client::IsLikelyUserPtr(item_garr) || item_glen <= 0 || item_glen > 256) return;
+        std::vector<uint64_t> gp(static_cast<size_t>(item_glen), 0ULL);
+        if (!cli.ReadRaw(item_garr + 0x20ULL, gp.data(), static_cast<uint32_t>(item_glen * 8))) return;
+
+        struct ItemDictPair { uint32_t sid; uint64_t dict_va; };
+        std::vector<ItemDictPair> items;
+        items.reserve(3600);
+
+        std::vector<uint8_t> slab(BYTE_MAX_BATCH_OPS * 72U, 0U);
+        std::vector<byte_batch_item> batch;
+        batch.reserve(BYTE_MAX_BATCH_OPS);
+
+        for (int g = 0; g < item_glen; ++g) {
+            const uint64_t grp = byte_mem::Client::UntagUserPtr(gp[static_cast<size_t>(g)]);
+            if (!byte_mem::Client::IsLikelyUserPtr(grp)) continue;
+            uint32_t cat = 0;
+            cli.Read<uint32_t>(grp + 0x34ULL, cat);
+            if (cat != 3U) continue; // WeaponSkin group only!
+
+            uint64_t sarr = 0; int32_t slen = 0;
+            cli.Read<uint64_t>(grp + 0x10ULL, sarr);
+            sarr = byte_mem::Client::UntagUserPtr(sarr);
+            if (!byte_mem::Client::IsLikelyUserPtr(sarr) ||
+                !cli.Read<int32_t>(sarr + 0x18ULL, slen) || slen <= 0 || slen > 8192) continue;
+
+            std::vector<uint64_t> ptrs(static_cast<size_t>(slen), 0ULL);
+            if (!cli.ReadRaw(sarr + 0x20ULL, ptrs.data(), static_cast<uint32_t>(slen * 8))) continue;
+            std::vector<uint64_t> valid;
+            valid.reserve(static_cast<size_t>(slen));
+            for (uint64_t ip : ptrs) {
+                ip = byte_mem::Client::UntagUserPtr(ip);
+                if (byte_mem::Client::IsLikelyUserPtr(ip)) valid.push_back(ip);
+            }
+
+            // Pass 1: Read +0x10..+0x20 (dict_va, sid, itype)
+            for (size_t b0 = 0; b0 < valid.size(); b0 += BYTE_MAX_BATCH_OPS) {
+                batch.clear();
+                const size_t cnt = std::min<size_t>(BYTE_MAX_BATCH_OPS, valid.size() - b0);
+                for (size_t k = 0; k < cnt; ++k) {
+                    byte_batch_item it{};
+                    it.target_addr = valid[b0 + k] + 0x10ULL;
+                    it.user_buf    = reinterpret_cast<uint64_t>(slab.data() + k * 16U);
+                    it.size        = 16U;
+                    batch.push_back(it);
+                }
+                if (!cli.BatchRead(batch)) continue;
+                for (size_t k = 0; k < cnt; ++k) {
+                    if (batch[k].status != 0) continue;
+                    const uint8_t* p = slab.data() + k * 16U;
+                    uint64_t dp = 0; uint32_t sid = 0, itype = 0;
+                    std::memcpy(&dp, p, 8);
+                    std::memcpy(&sid, p + 8, 4);
+                    std::memcpy(&itype, p + 12, 4);
+                    dp = byte_mem::Client::UntagUserPtr(dp);
+                    if (itype == 3U && sid != 0 && byte_mem::Client::IsLikelyUserPtr(dp)) {
+                        items.push_back(ItemDictPair{ sid, dp });
+                    }
+                }
+            }
+        }
+        if (items.empty()) return;
+
+        // Pass 2: dict + 0x18 -> entries_arr*
+        std::vector<uint64_t> darrs(items.size(), 0ULL);
+        for (size_t b0 = 0; b0 < items.size(); b0 += BYTE_MAX_BATCH_OPS) {
+            batch.clear();
+            const size_t cnt = std::min<size_t>(BYTE_MAX_BATCH_OPS, items.size() - b0);
+            for (size_t k = 0; k < cnt; ++k) {
+                byte_batch_item it{};
+                it.target_addr = items[b0 + k].dict_va + 0x18ULL;
+                it.user_buf    = reinterpret_cast<uint64_t>(&darrs[b0 + k]);
+                it.size        = 8U;
+                batch.push_back(it);
+            }
+            cli.BatchRead(batch);
+            for (size_t k = 0; k < cnt; ++k) {
+                if (batch[k].status != 0) darrs[b0 + k] = 0;
+                else darrs[b0 + k] = byte_mem::Client::UntagUserPtr(darrs[b0 + k]);
+            }
+        }
+
+        // Pass 3: entries_arr + 0x20 -> first 2 Ent24 (48 bytes) -> attr*
+        struct Ent24 { int32_t hash; int32_t next; uint64_t key; uint64_t val; };
+        std::vector<uint64_t> attrs(items.size(), 0ULL);
+        for (size_t b0 = 0; b0 < items.size(); b0 += BYTE_MAX_BATCH_OPS) {
+            batch.clear();
+            std::vector<size_t> map_idx;
+            map_idx.reserve(BYTE_MAX_BATCH_OPS);
+            const size_t cnt = std::min<size_t>(BYTE_MAX_BATCH_OPS, items.size() - b0);
+            for (size_t k = 0; k < cnt; ++k) {
+                if (!byte_mem::Client::IsLikelyUserPtr(darrs[b0 + k])) continue;
+                byte_batch_item it{};
+                it.target_addr = darrs[b0 + k] + 0x20ULL;
+                it.user_buf    = reinterpret_cast<uint64_t>(slab.data() + map_idx.size() * 48U);
+                it.size        = 48U;
+                batch.push_back(it);
+                map_idx.push_back(b0 + k);
+            }
+            if (batch.empty() || !cli.BatchRead(batch)) continue;
+            for (size_t m = 0; m < map_idx.size(); ++m) {
+                if (batch[m].status != 0) continue;
+                Ent24 e[2]{};
+                std::memcpy(e, slab.data() + m * 48U, sizeof(e));
+                for (int j = 0; j < 2; ++j) {
+                    const uint64_t v = byte_mem::Client::UntagUserPtr(e[j].val);
+                    if (e[j].hash >= 0 && byte_mem::Client::IsLikelyUserPtr(v)) {
+                        attrs[map_idx[m]] = v;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Pass 4: attr + 0x18 -> uint32_t tier (1..7)
+        std::vector<uint32_t> tiers(items.size(), 0U);
+        for (size_t b0 = 0; b0 < items.size(); b0 += BYTE_MAX_BATCH_OPS) {
+            batch.clear();
+            std::vector<size_t> map_idx;
+            map_idx.reserve(BYTE_MAX_BATCH_OPS);
+            const size_t cnt = std::min<size_t>(BYTE_MAX_BATCH_OPS, items.size() - b0);
+            for (size_t k = 0; k < cnt; ++k) {
+                if (!byte_mem::Client::IsLikelyUserPtr(attrs[b0 + k])) continue;
+                byte_batch_item it{};
+                it.target_addr = attrs[b0 + k] + 0x18ULL;
+                it.user_buf    = reinterpret_cast<uint64_t>(&tiers[b0 + k]);
+                it.size        = 4U;
+                batch.push_back(it);
+                map_idx.push_back(b0 + k);
+            }
+            if (batch.empty() || !cli.BatchRead(batch)) continue;
+            for (size_t m = 0; m < map_idx.size(); ++m) {
+                if (batch[m].status != 0) continue;
+                const uint32_t t = tiers[map_idx[m]];
+                if (t >= 1U && t <= 7U) {
+                    out_tiers[items[map_idx[m]].sid] = static_cast<uint8_t>(t);
+                }
+            }
+        }
+    }
+
+    bool LoadCatalog(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, int32_t pid, uint64_t il2cpp_base, uint64_t il2cpp_end) {
+        if (pid <= 0 || il2cpp_base == 0) return false;
+        cached_il2cpp   = il2cpp_base;
+        cached_il2cpp_e = il2cpp_end;
+        if (!active_pairs.empty() && catalog_pid == pid) Restore3DDicts(cli, co, false);
+
+        std::vector<uint64_t> stores;
+        if (!GetServiceLocatorStores(cli, co, il2cpp_base, il2cpp_end, stores)) {
+            diag = "Loading...";
             return false;
         }
+
+        uint64_t skin_grp_arr = 0, item_grp_arr = 0;
+        int32_t  skin_grp_len = 0, item_grp_len = 0;
+        for (uint64_t store : stores) {
+            uint64_t garr = 0; int32_t glen = 0; std::string cls_nm;
+            if (!IdentifyStoreInnerClass(cli, store, garr, glen, cls_nm)) continue;
+            if (skin_grp_arr == 0 && cls_nm.find("O7C2FB33C1") != std::string::npos) {
+                skin_grp_arr = garr; skin_grp_len = glen;
+            } else if (item_grp_arr == 0 && cls_nm.find("OF63B5BBA5") != std::string::npos) {
+                item_grp_arr = garr; item_grp_len = glen;
+            }
+        }
+        if (skin_grp_arr == 0) {
+            diag = "Catalog not ready";
+            return false;
+        }
+
+        // Load official Rarity Tiers (T1..T7) from OF63B5BBA5[]
+        std::unordered_map<uint32_t, uint8_t> tier_map;
+        if (item_grp_arr != 0) LoadWeaponTiers(cli, item_grp_arr, item_grp_len, tier_map);
 
         std::vector<uint64_t> grp_ptrs(static_cast<size_t>(skin_grp_len), 0ULL);
         if (!cli.ReadRaw(skin_grp_arr + 0x20ULL, grp_ptrs.data(), static_cast<uint32_t>(skin_grp_len * 8))) return false;
@@ -3533,6 +3824,7 @@ struct CopsSkinChangerState {
         std::unordered_map<uint32_t, uint32_t>    new_def;
         uint64_t found_dict_cls = 0;
         int tot_sk = 0;
+        int tot_tiered = 0;
 
         std::vector<uint8_t> slab(BYTE_MAX_BATCH_OPS * 40U, 0U);
         std::vector<byte_batch_item> batch;
@@ -3561,6 +3853,7 @@ struct CopsSkinChangerState {
             SkinWeaponGroup grp{};
             grp.weapon_id = wid;
             grp.skins.reserve(valid_ptrs.size());
+            std::string raw_wpn_nm;
 
             for (size_t b0 = 0; b0 < valid_ptrs.size(); b0 += BYTE_MAX_BATCH_OPS) {
                 batch.clear();
@@ -3597,30 +3890,50 @@ struct CopsSkinChangerState {
                         wpn_pfx  = full_nm.substr(0, dash);
                         sk_short = full_nm.substr(dash + 1);
                     }
-                    if (grp.weapon_name.empty()) grp.weapon_name = wpn_pfx;
-                    if (grp.default_skin_id == 0 && full_nm.find("Default") != std::string::npos) {
-                        grp.default_skin_id = sid;
+                    if (raw_wpn_nm.empty()) raw_wpn_nm = wpn_pfx;
+
+                    const bool is_def = (full_nm.find("Default") != std::string::npos);
+                    if (grp.default_skin_id == 0 && is_def) grp.default_skin_id = sid;
+
+                    // For Knives (wid=103), keep the knife model prefix (e.g. "Karambit - Fade", "Balisong - ...")!
+                    if (wid == 103U && dash != std::string::npos && dash > 0 && dash + 1 < full_nm.size()) {
+                        sk_short = wpn_pfx + " - " + sk_short;
                     }
+
+                    uint8_t tier = 1U;
+                    auto it_t = tier_map.find(sid);
+                    if (it_t != tier_map.end()) {
+                        tier = it_t->second;
+                        ++tot_tiered;
+                    } else if (wid == 103U && !is_def) {
+                        tier = 6U;
+                    }
+
                     SkinCatalogEntry ent{};
                     ent.obj_va       = valid_ptrs[b0 + k];
                     ent.orig_dict_va = dptr;
                     ent.skin_id      = sid;
                     ent.weapon_id    = wid;
+                    ent.tier         = tier;
+                    ent.is_default   = is_def;
                     ent.skin_name    = sk_short;
                     ent.full_name    = full_nm;
                     grp.skins.push_back(std::move(ent));
                     new_s2w[sid] = wid;
-                    new_s2n[sid] = full_nm;
+                    new_s2n[sid] = sk_short;
                     new_s2o[sid] = valid_ptrs[b0 + k];
                     new_s2d[sid] = dptr;
                 }
             }
             if (grp.skins.size() < 2) continue;
-            if (grp.weapon_name.empty()) grp.weapon_name = "Wpn_" + std::to_string(wid);
+            if (raw_wpn_nm.empty()) raw_wpn_nm = "Weapon " + std::to_string(wid);
+            grp.weapon_name = FriendlyWeaponName(wid, raw_wpn_nm);
+            grp.category    = ClassifyWeaponCategory(wid, grp.weapon_name);
+
+            // Sort BEST-FIRST: highest Rarity Tier (T7 -> T1) at top, Default at bottom!
             std::sort(grp.skins.begin(), grp.skins.end(), [](const SkinCatalogEntry& a, const SkinCatalogEntry& b) {
-                const bool ad = (a.skin_name == "Default");
-                const bool bd = (b.skin_name == "Default");
-                if (ad != bd) return ad;
+                if (a.is_default != b.is_default) return !a.is_default;
+                if (a.tier != b.tier) return a.tier > b.tier;
                 return a.skin_name < b.skin_name;
             });
             if (grp.default_skin_id != 0) new_def[wid] = grp.default_skin_id;
@@ -3633,7 +3946,7 @@ struct CopsSkinChangerState {
         });
 
         if (new_cat.empty()) {
-            diag = "CATALOG EMPTY";
+            diag = "Catalog empty";
             return false;
         }
         catalog        = std::move(new_cat);
@@ -3644,6 +3957,7 @@ struct CopsSkinChangerState {
         default_by_wid = std::move(new_def);
         dict_klass_va  = found_dict_cls;
         total_skins    = tot_sk;
+        tiered_cnt     = tot_tiered;
         catalog_pid    = pid;
         synced_ver     = 0;
         {
@@ -3654,11 +3968,11 @@ struct CopsSkinChangerState {
         return true;
     }
 
-    // GC-Safe Bijective Pair-Swap: exchanges ONLY (src_obj->+0x10 <-> tgt_obj->+0x10) per weapon!
-    // Every Dictionary* stays strongly rooted in ServiceLocator -> ZERO GC orphans, ZERO heap corruption!
-    void Sync3DPairs(const byte_mem::Client& cli,
+    // GC-Safe Bijective Pair-Swap + Live Mid-Match Cache Invalidation!
+    void Sync3DPairs(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
                      const std::unordered_map<uint32_t, uint32_t>& targets,
-                     const std::unordered_map<uint32_t, uint32_t>& sources) {
+                     const std::unordered_map<uint32_t, uint32_t>& sources,
+                     bool in_match) {
         if (!cli.IsOpen() || catalog.empty()) return;
 
         // 1) Undo any active weapon swap that was removed or changed its (src, tgt) pair
@@ -3672,14 +3986,14 @@ struct CopsSkinChangerState {
 
             if (want_tgt == 0U || want_src == 0U || want_src == want_tgt ||
                 it->second.src_sid != want_src || it->second.tgt_sid != want_tgt) {
-                UndoPairSwap(cli, it->second);
+                UndoPairSwap(cli, co, it->second, in_match);
                 it = active_pairs.erase(it);
             } else {
                 ++it;
             }
         }
 
-        // 2) Apply new bijective pair swaps (2 pointer writes per weapon!)
+        // 2) Apply new bijective pair swaps + salt runtime caches if inside a match!
         for (const auto& kv : targets) {
             const uint32_t wid     = kv.first;
             const uint32_t tgt_sid = kv.second;
@@ -3700,7 +4014,6 @@ struct CopsSkinChangerState {
             if (src_obj == tgt_obj || src_d == tgt_d) continue;
             if (!VerifyDictAlive(cli, src_d) || !VerifyDictAlive(cli, tgt_d)) continue;
 
-            // Bijective exchange: src gets tgt_d, tgt holds src_d (both stay rooted in ServiceLocator!)
             if (cli.WriteRaw(src_obj + 0x10ULL, &tgt_d, sizeof(tgt_d)) &&
                 cli.WriteRaw(tgt_obj + 0x10ULL, &src_d, sizeof(src_d))) {
                 ActivePairSwap sw{};
@@ -3712,6 +4025,7 @@ struct CopsSkinChangerState {
                 sw.src_dict  = src_d;
                 sw.tgt_dict  = tgt_d;
                 active_pairs[wid] = sw;
+                if (in_match) InvalidateSkinCaches(cli, co, wid, src_sid);
             }
         }
         swapped_3d_cnt = static_cast<int>(active_pairs.size());
@@ -3778,6 +4092,8 @@ struct CopsSkinChangerState {
         if (patched && ws.cops_pid != patched_pid) ClearForDeadProcess();
         if (catalog_pid > 0 && ws.cops_pid != catalog_pid) ClearForDeadProcess();
 
+        const bool match_alive = (ws.master_inst != 0 && ws.char_dict_mgr != 0 && ws.has_vp);
+
         if (restore_req) {
             {
                 std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
@@ -3785,34 +4101,33 @@ struct CopsSkinChangerState {
                 g_eng.skin_sources.clear();
                 ++g_eng.skin_targets_ver;
             }
-            Restore3DDicts(cli);
+            Restore3DDicts(cli, co, match_alive);
             active_swaps = 0;
             synced_ver = 0;
-            SetToast("Cleared all skin swaps");
+            SetToast("All skins reset");
         }
 
         if (ws.cops_pid <= 0 || ws.il2cpp_base == 0) {
-            if (patched || !active_pairs.empty()) Restore(cli);
-            diag = "WAITING FOR GAME";
+            if (patched || !active_pairs.empty()) Restore(cli, co, false);
+            diag = "Waiting for game";
             return;
         }
+        cached_il2cpp   = ws.il2cpp_base;
+        cached_il2cpp_e = ws.il2cpp_end;
 
         const bool want_cat = scan_req || (catalog.empty() && (cfg.skin_enabled || (cfg.menu_open && cfg.active_page == 4)));
         if (want_cat) {
             if (LoadCatalog(cli, co, ws.cops_pid, ws.il2cpp_base, ws.il2cpp_end) && scan_req) {
-                SetToast("Loaded " + std::to_string(total_skins) + " 3D skins (" + std::to_string(catalog.size()) + " weapons)");
+                SetToast("Loaded " + std::to_string(total_skins) + " skins");
             }
         }
 
         if (!cfg.skin_enabled) {
-            if (patched || !active_pairs.empty()) Restore(cli);
-            else if (!catalog.empty()) diag = "READY (" + std::to_string(total_skins) + " skins | OFF)";
-            else diag = "VANILLA";
+            if (patched || !active_pairs.empty()) Restore(cli, co, match_alive);
+            else diag = "OFF";
             return;
         }
 
-        // Strict Match-Only Guard for optional 2D Icon COW .text hook (NEVER leave .text patched in Lobby / Leave Game!)
-        const bool match_alive = (ws.master_inst != 0 && ws.char_dict_mgr != 0 && ws.has_vp);
         bool icon_state_changed = false;
         if (cfg.skin_icon_hook && match_alive) {
             if (!patched && InstallIconHook(cli, ws.cops_pid, ws.il2cpp_base)) icon_state_changed = true;
@@ -3843,18 +4158,14 @@ struct CopsSkinChangerState {
             }
         }
         if (cur_ver != synced_ver || icon_state_changed) {
-            Sync3DPairs(cli, targets_copy, sources_copy);
+            Sync3DPairs(cli, co, targets_copy, sources_copy, match_alive);
             if (patched) SyncIconRemapTable(cli, targets_copy, sources_copy);
             active_swaps = static_cast<int>(targets_copy.size());
             synced_ver   = cur_ver;
         }
 
-        char db[96];
-        if (patched) {
-            std::snprintf(db, sizeof(db), "ACTIVE (%d 3D | %u icons)", swapped_3d_cnt, hits);
-        } else {
-            std::snprintf(db, sizeof(db), "ACTIVE (%d 3D | 0 .text)", swapped_3d_cnt);
-        }
+        char db[64];
+        std::snprintf(db, sizeof(db), "%d Active", swapped_3d_cnt);
         diag = db;
     }
 };
@@ -5122,9 +5433,11 @@ static void ReaderThreadMain() {
         ws.skin_diag        = skin_state.diag;
         ws.skin_swapped_cnt = skin_state.active_swaps;
         ws.skin_3d_swapped  = skin_state.swapped_3d_cnt;
-        ws.skin_total_skins = skin_state.total_skins;
-        ws.skin_hits        = skin_state.hits;
-        ws.skin_last_seen   = skin_state.last_seen_name;
+        ws.skin_total_skins   = skin_state.total_skins;
+        ws.skin_tiered_cnt    = skin_state.tiered_cnt;
+        ws.skin_cache_flushes = skin_state.cache_flushes;
+        ws.skin_hits          = skin_state.hits;
+        ws.skin_last_seen     = skin_state.last_seen_name;
 
         if (cfg.aim_lock_enabled && !cfg.sa_enabled) {
             ws.aim_lock_locked = TickCopsSoftAimlock(cli, co, cfg, ws, look_cal, is_touching, is_right_touch, cal_ready);
@@ -5166,7 +5479,7 @@ static void ReaderThreadMain() {
 
     // Automatic vanilla restoration on exit!
     sa_state.Restore(cli);
-    skin_state.Restore(cli);
+    skin_state.Restore(cli, co, false);
 }
 
 // =========================================================================
@@ -5357,6 +5670,61 @@ static bool DrawPillBtn(ImDrawList* dl, const char* id, const char* label, float
     if (border) dl->AddRect(p0, p1, border, h * 0.34f, 0, 1.1f);
     const ImVec2 tsz = CalcTextSz(label, 13.2f * S, true);
     DrawUiText(dl, ImVec2(p0.x + (w - tsz.x) * 0.5f, p0.y + (h - tsz.y) * 0.5f), 13.2f * S, fg, label, true);
+    return tap;
+}
+
+static ImU32 SkinTierColor(uint8_t tier) {
+    switch (tier) {
+        case 7:  return IM_COL32(255, 196, 48, 255);  // T7 Gold / Legendary
+        case 6:  return IM_COL32(244, 78, 92, 255);   // T6 Crimson / Special
+        case 5:  return IM_COL32(226, 88, 232, 255);  // T5 Magenta / Epic
+        case 4:  return IM_COL32(150, 110, 255, 255); // T4 Purple / Rare
+        case 3:  return IM_COL32(64, 174, 255, 255);  // T3 Sky Blue
+        case 2:  return IM_COL32(68, 214, 138, 255);  // T2 Green
+        default: return IM_COL32(158, 168, 186, 255); // T1 Gray
+    }
+}
+
+static bool DrawSkinItemRow(ImDrawList* dl, const char* id, uint8_t tier, const char* name,
+                            const char* right_tag, bool selected, float w, float h, float S,
+                            ImU32 accent, ImU32 trackBg, ImU32 ink, ImU32 border, float op,
+                            const ScrollState& sc) {
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + w, p0.y + h);
+    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool tap = IsScrollSafeTap(sc);
+    const bool pressed = ImGui::IsItemHovered() && ImGui::IsMouseDown(0) && !sc.dragging;
+    const ImU32 bg = selected ? WithAlphaU32(accent, op) : trackBg;
+    dl->AddRectFilled(p0, p1, pressed ? WithAlphaU32(bg, 0.80f) : bg, 9.0f * S);
+    if (!selected && border) dl->AddRect(p0, p1, border, 9.0f * S, 0, 1.0f);
+
+    const float cy = p0.y + h * 0.5f;
+    const ImU32 tcol = SkinTierColor(tier);
+    char tbuf[8];
+    std::snprintf(tbuf, sizeof(tbuf), "T%u", static_cast<unsigned>(tier));
+    const float bw = 30.0f * S, bh = 20.0f * S;
+    const ImVec2 bp0(p0.x + 8.0f * S, cy - bh * 0.5f);
+    const ImVec2 bp1(bp0.x + bw, bp0.y + bh);
+    dl->AddRectFilled(bp0, bp1, selected ? IM_COL32(0, 0, 0, 72) : WithAlphaU32(tcol, 0.22f), 6.0f * S);
+    dl->AddRect(bp0, bp1, WithAlphaU32(tcol, selected ? 0.95f : 0.85f), 6.0f * S, 0, 1.0f);
+    const ImVec2 tsz = CalcTextSz(tbuf, 11.2f * S, true);
+    DrawUiText(dl, ImVec2(bp0.x + (bw - tsz.x) * 0.5f, cy - tsz.y * 0.5f), 11.2f * S,
+               selected ? IM_COL32(255, 255, 255, 255) : tcol, tbuf, true);
+
+    float right_lim = p1.x - 10.0f * S;
+    if (right_tag && right_tag[0]) {
+        const ImVec2 rsz = CalcTextSz(right_tag, 11.2f * S, true);
+        right_lim -= (rsz.x + 8.0f * S);
+        DrawUiText(dl, ImVec2(p1.x - rsz.x - 10.0f * S, cy - rsz.y * 0.5f), 11.2f * S,
+                   selected ? IM_COL32(255, 255, 255, 235) : IM_COL32(58, 218, 128, 255), right_tag, true);
+    }
+
+    const float tx = bp1.x + 8.0f * S;
+    const float nfsz = 12.8f * S;
+    const ImVec2 nsz = CalcTextSz(name, nfsz, true);
+    dl->PushClipRect(ImVec2(tx, p0.y), ImVec2(std::max(tx + 4.0f, right_lim), p1.y), true);
+    DrawUiText(dl, ImVec2(tx, cy - nsz.y * 0.5f), nfsz, selected ? IM_COL32(255, 255, 255, 255) : ink, name, true);
+    dl->PopClipRect();
     return tap;
 }
 
@@ -6268,7 +6636,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.4", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.5", true);
 
         static const char* kTabs[6] = { "Home", "Visuals", "Combat", "Radar", "Skins", "Settings" };
         const float tabGap = 4.0f * S;
@@ -6398,65 +6766,111 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 DrawSliderRow(ld, "##r_rng",  "Radar Range",       cfg.radar_range, 30.0f, 220.0f, "%.0fm",  lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
                 DrawSliderRow(ld, "##r_sz",   "Radar Size",        cfg.radar_size, 120.0f, 280.0f, "%.0fpx", lw, S, accent, ink, muted, trackBg, op, g_eng.scroll_l);
             } else if (cfg.active_page == 4) {
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Any-Skin Changer (Lobby+Match)", true);
-                ImGui::Dummy(ImVec2(1, 21.0f * S));
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.2f * S,
+                const ImVec2 sh0 = ImGui::GetCursorScreenPos();
+                DrawUiText(ld, sh0, 14.5f * S, ink, "Skin Changer", true);
+                const ImVec2 stsz = CalcTextSz(ws.skin_diag.c_str(), 12.2f * S, true);
+                DrawUiText(ld, ImVec2(sh0.x + lw - stsz.x - 4.0f * S, sh0.y + 2.0f * S), 12.2f * S,
                            ws.skin_active ? IM_COL32(58, 218, 128, 255) : muted, ws.skin_diag.c_str(), true);
-                ImGui::Dummy(ImVec2(1, 18.0f * S));
-                DrawToggleRow(ld, "##sk_en", "Enable 3D Skin Changer",  cfg.skin_enabled,   lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
-                DrawToggleRow(ld, "##sk_ic", "BuyMenu Icons (Match)",   cfg.skin_icon_hook, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
+                ImGui::Dummy(ImVec2(1, 22.0f * S));
+
+                DrawToggleRow(ld, "##sk_en", "Enable Skins", cfg.skin_enabled, lw, 42.0f * S, S, accent, ink, trackBg, dark, op, g_eng.scroll_l);
                 ImGui::Dummy(ImVec2(1, 6.0f * S));
-                const float bw2 = (lw - 8.0f * S) * 0.5f;
+
+                const float bw2 = (lw - 6.0f * S) * 0.5f;
                 const ImVec2 sb0 = ImGui::GetCursorScreenPos();
-                if (DrawPillBtn(ld, "##sk_scn", "Reload Catalog", bw2, 38.0f * S, S,
-                                WithAlphaU32(accent, op), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_l)) {
+                if (DrawPillBtn(ld, "##sk_scn", "Reload", bw2, 34.0f * S, S, trackBg, ink, border, &g_eng.scroll_l)) {
                     g_eng.skin_scan_req.store(true, std::memory_order_release);
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                 }
-                ImGui::SetCursorScreenPos(ImVec2(sb0.x + bw2 + 8.0f * S, sb0.y));
-                if (DrawPillBtn(ld, "##sk_rst", "Clear Swaps", bw2, 38.0f * S, S,
+                ImGui::SetCursorScreenPos(ImVec2(sb0.x + bw2 + 6.0f * S, sb0.y));
+                if (DrawPillBtn(ld, "##sk_rst", "Reset All", bw2, 34.0f * S, S,
                                 ws.skin_swapped_cnt > 0 ? IM_COL32(214, 54, 70, 255) : trackBg,
-                                ws.skin_swapped_cnt > 0 ? IM_COL32(255, 255, 255, 255) : ink,
+                                ws.skin_swapped_cnt > 0 ? IM_COL32(255, 255, 255, 255) : muted,
                                 ws.skin_swapped_cnt > 0 ? 0 : border, &g_eng.scroll_l)) {
                     g_eng.skin_restore_req.store(true, std::memory_order_release);
                     g_eng.cfg_dirty.store(true, std::memory_order_release);
                 }
-                ImGui::SetCursorScreenPos(ImVec2(sb0.x, sb0.y + 44.0f * S));
-                if (!ws.skin_last_seen.empty()) {
-                    char lsbuf[64];
-                    std::snprintf(lsbuf, sizeof(lsbuf), "Seen: %s", ws.skin_last_seen.c_str());
-                    DrawUiText(ld, ImGui::GetCursorScreenPos(), 11.4f * S, muted, lsbuf, false);
-                    ImGui::Dummy(ImVec2(1, 16.0f * S));
-                }
+                ImGui::SetCursorScreenPos(ImVec2(sb0.x, sb0.y + 42.0f * S));
+
                 std::vector<SkinWeaponGroup> cat_copy;
                 std::unordered_map<uint32_t, uint32_t> tgt_copy;
-                int sel_wi = 0;
+                int sel_wi = 0, cat_f = 0;
                 {
                     std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
                     cat_copy = g_eng.skin_catalog;
                     tgt_copy = g_eng.skin_targets;
                     sel_wi   = g_eng.ui_selected_wpn_idx;
+                    cat_f    = g_eng.ui_skin_cat_filter;
                 }
-                char whdr[64];
-                std::snprintf(whdr, sizeof(whdr), "Weapons (%zu)", cat_copy.size());
-                DrawUiText(ld, ImGui::GetCursorScreenPos(), 13.0f * S, ink, whdr, true);
-                ImGui::Dummy(ImVec2(1, 20.0f * S));
+
+                // Neat 2x4 Category Filter Bar
+                static const char* kCats[8] = { "All", "Rifles", "SMGs", "Pistols", "Snipers", "Knives", "Heavy", "Active" };
+                const float cw4 = (lw - 12.0f * S) * 0.25f;
+                const float ch4 = 29.0f * S;
+                for (int r = 0; r < 2; ++r) {
+                    const ImVec2 r0 = ImGui::GetCursorScreenPos();
+                    for (int c = 0; c < 4; ++c) {
+                        const int ci = r * 4 + c;
+                        const bool csel = (cat_f == ci);
+                        ImGui::SetCursorScreenPos(ImVec2(r0.x + c * (cw4 + 4.0f * S), r0.y));
+                        char cid[24]; std::snprintf(cid, sizeof(cid), "##sk_cf_%d", ci);
+                        if (DrawPillBtn(ld, cid, kCats[ci], cw4, ch4, S * 0.88f,
+                                        csel ? WithAlphaU32(accent, op) : trackBg,
+                                        csel ? IM_COL32(255, 255, 255, 255) : ink,
+                                        csel ? 0 : border, &g_eng.scroll_l)) {
+                            std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
+                            g_eng.ui_skin_cat_filter = ci;
+                            cat_f = ci;
+                            // Auto-select first weapon in the chosen category (great for tapping Knives!)
+                            for (size_t wi = 0; wi < g_eng.skin_catalog.size(); ++wi) {
+                                const auto& g = g_eng.skin_catalog[wi];
+                                const bool ok = (ci == 0) ||
+                                                (ci == 7 && g_eng.skin_targets.count(g.weapon_id)) ||
+                                                (ci >= 1 && ci <= 6 && g.category == static_cast<uint8_t>(ci));
+                                if (ok) { g_eng.ui_selected_wpn_idx = static_cast<int>(wi); sel_wi = static_cast<int>(wi); break; }
+                            }
+                        }
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(r0.x, r0.y + ch4 + 4.0f * S));
+                }
+                ImGui::Dummy(ImVec2(1, 4.0f * S));
+
+                int shown_w = 0;
                 for (size_t wi = 0; wi < cat_copy.size(); ++wi) {
                     const auto& g = cat_copy[wi];
+                    const auto it_t = tgt_copy.find(g.weapon_id);
+                    const bool has_sw = (it_t != tgt_copy.end() && it_t->second != 0);
+                    if (cat_f == 7 && !has_sw) continue;
+                    if (cat_f >= 1 && cat_f <= 6 && g.category != static_cast<uint8_t>(cat_f)) continue;
+                    ++shown_w;
+
                     const bool is_sel = (static_cast<int>(wi) == sel_wi);
-                    const bool has_sw = (tgt_copy.find(g.weapon_id) != tgt_copy.end());
-                    char wlbl[64], wid_id[32];
-                    std::snprintf(wlbl, sizeof(wlbl), has_sw ? "%s (%zu) [ON]" : "%s (%zu)",
-                                  g.weapon_name.c_str(), g.skins.size());
-                    std::snprintf(wid_id, sizeof(wid_id), "##sk_w_%zu", wi);
-                    if (DrawPillBtn(ld, wid_id, wlbl, lw, 34.0f * S, S,
+                    std::string wlbl = g.weapon_name;
+                    if (has_sw) {
+                        for (const auto& s : g.skins) {
+                            if (s.skin_id == it_t->second) {
+                                wlbl += "  -  " + s.skin_name;
+                                break;
+                            }
+                        }
+                    } else {
+                        wlbl += " (" + std::to_string(g.skins.size()) + ")";
+                    }
+                    char wid_id[32]; std::snprintf(wid_id, sizeof(wid_id), "##sk_w_%zu", wi);
+                    if (DrawPillBtn(ld, wid_id, wlbl.c_str(), lw, 34.0f * S, S * 0.94f,
                                     is_sel ? WithAlphaU32(accent, op) : trackBg,
                                     is_sel ? IM_COL32(255, 255, 255, 255) : (has_sw ? IM_COL32(58, 218, 128, 255) : ink),
                                     is_sel ? 0 : border, &g_eng.scroll_l)) {
                         std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
                         g_eng.ui_selected_wpn_idx = static_cast<int>(wi);
+                        g_eng.ui_pick_source_mode = false;
                     }
                     ImGui::Dummy(ImVec2(1, 5.0f * S));
+                }
+                if (shown_w == 0) {
+                    DrawUiText(ld, ImGui::GetCursorScreenPos(), 12.0f * S, muted,
+                               cat_f == 7 ? "No active skins yet." : "Loading weapons...", false);
+                    ImGui::Dummy(ImVec2(1, 18.0f * S));
                 }
             } else {
                 if (DrawToggleRow(ld, "##s_sp", "Protected Layer (Screen Hide)", cfg.streamproof, lw, rh, S, accent, ink, trackBg, dark, op, g_eng.scroll_l)) {
@@ -6651,10 +7065,12 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
             } else if (cfg.active_page == 4) {
                 SkinWeaponGroup active_grp{};
                 uint32_t active_tgt_id = 0, active_src_id = 0;
+                int tier_f = 0;
                 bool has_grp = false, pick_src = false;
                 {
                     std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
                     pick_src = g_eng.ui_pick_source_mode;
+                    tier_f   = g_eng.ui_skin_tier_filter;
                     if (!g_eng.skin_catalog.empty()) {
                         const int idx = std::clamp(g_eng.ui_selected_wpn_idx, 0, static_cast<int>(g_eng.skin_catalog.size()) - 1);
                         active_grp = g_eng.skin_catalog[static_cast<size_t>(idx)];
@@ -6666,32 +7082,61 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     }
                 }
                 if (!has_grp) {
-                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "3D Skin Catalog", true);
-                    ImGui::Dummy(ImVec2(1, 24.0f * S));
-                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 12.4f * S, muted, "Loading 3,400+ skins from RAM...", false);
-                    ImGui::Dummy(ImVec2(1, 18.0f * S));
-                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 12.0f * S, muted, "Tap Reload Catalog on the left.", false);
+                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, "Skin List", true);
+                    ImGui::Dummy(ImVec2(1, 22.0f * S));
+                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 12.2f * S, muted, "Tap Reload on the left to load skins.", false);
                 } else {
-                    char hdr[80];
-                    std::snprintf(hdr, sizeof(hdr), "%s Skins (%zu)", active_grp.weapon_name.c_str(), active_grp.skins.size());
-                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 14.5f * S, ink, hdr, true);
+                    const ImVec2 rh0 = ImGui::GetCursorScreenPos();
+                    DrawUiText(rd, rh0, 14.5f * S, ink, active_grp.weapon_name.c_str(), true);
+                    char cntb[32]; std::snprintf(cntb, sizeof(cntb), "%zu skins", active_grp.skins.size());
+                    const ImVec2 csz = CalcTextSz(cntb, 12.0f * S, false);
+                    DrawUiText(rd, ImVec2(rh0.x + rw - csz.x - 4.0f * S, rh0.y + 2.0f * S), 12.0f * S, muted, cntb, false);
                     ImGui::Dummy(ImVec2(1, 20.0f * S));
-                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 11.4f * S, muted, "Pick BEFORE buying gun / joining match.", false);
+                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 11.4f * S, muted, "Applies on next buy or respawn.", false);
                     ImGui::Dummy(ImVec2(1, 16.0f * S));
+
+                    // Clean 1-row Rarity Tier Filter Bar (All | T7 | T6 | T5 | T4-1)
+                    static const char* kTiers[5] = { "All", "T7", "T6", "T5", "T4-1" };
+                    static const ImU32 kTCol[5]  = {
+                        0, IM_COL32(255, 196, 48, 255), IM_COL32(244, 78, 92, 255),
+                        IM_COL32(226, 88, 232, 255), IM_COL32(64, 174, 255, 255)
+                    };
+                    const float tw5 = (rw - 16.0f * S) * 0.20f;
+                    const float th5 = 28.0f * S;
+                    const ImVec2 tr0 = ImGui::GetCursorScreenPos();
+                    for (int ti = 0; ti < 5; ++ti) {
+                        const bool tsel = (tier_f == ti);
+                        ImGui::SetCursorScreenPos(ImVec2(tr0.x + ti * (tw5 + 4.0f * S), tr0.y));
+                        char tid[24]; std::snprintf(tid, sizeof(tid), "##sk_tf_%d", ti);
+                        const ImU32 fg_t = tsel ? IM_COL32(255, 255, 255, 255) : (ti == 0 ? ink : kTCol[ti]);
+                        if (DrawPillBtn(rd, tid, kTiers[ti], tw5, th5, S * 0.86f,
+                                        tsel ? WithAlphaU32(ti == 0 ? accent : kTCol[ti], op) : trackBg,
+                                        fg_t, tsel ? 0 : border, &g_eng.scroll_r)) {
+                            std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
+                            g_eng.ui_skin_tier_filter = ti;
+                            tier_f = ti;
+                        }
+                    }
+                    ImGui::SetCursorScreenPos(ImVec2(tr0.x, tr0.y + th5 + 6.0f * S));
+
+                    // Compact Source & Reset row
                     std::string src_nm = "Default";
                     for (const auto& s : active_grp.skins) if (s.skin_id == active_src_id) { src_nm = s.skin_name; break; }
-                    char sbtn[80];
-                    std::snprintf(sbtn, sizeof(sbtn), pick_src ? "Tap Equipped Skin Now..." : "Replace: %s", src_nm.c_str());
-                    if (DrawPillBtn(rd, "##sk_src_m", sbtn, rw, 34.0f * S, S,
+                    char sbtn[64];
+                    std::snprintf(sbtn, sizeof(sbtn), pick_src ? "Tap Equipped Skin..." : "From: %s", src_nm.c_str());
+                    const ImVec2 sr0 = ImGui::GetCursorScreenPos();
+                    const float reset_w = (active_tgt_id != 0) ? (74.0f * S) : 0.0f;
+                    const float src_w   = (active_tgt_id != 0) ? (rw - reset_w - 6.0f * S) : rw;
+                    if (DrawPillBtn(rd, "##sk_src_m", sbtn, src_w, 32.0f * S, S * 0.90f,
                                     pick_src ? IM_COL32(232, 152, 36, 255) : trackBg,
-                                    pick_src ? IM_COL32(255, 255, 255, 255) : ink,
+                                    pick_src ? IM_COL32(255, 255, 255, 255) : muted,
                                     pick_src ? 0 : border, &g_eng.scroll_r)) {
                         std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
                         g_eng.ui_pick_source_mode = !g_eng.ui_pick_source_mode;
                     }
-                    ImGui::Dummy(ImVec2(1, 6.0f * S));
                     if (active_tgt_id != 0) {
-                        if (DrawPillBtn(rd, "##sk_clr_w", "Reset Weapon to Vanilla", rw, 35.0f * S, S,
+                        ImGui::SetCursorScreenPos(ImVec2(sr0.x + src_w + 6.0f * S, sr0.y));
+                        if (DrawPillBtn(rd, "##sk_clr_w", "Reset", reset_w, 32.0f * S, S * 0.90f,
                                         IM_COL32(214, 54, 70, 255), IM_COL32(255, 255, 255, 255), 0, &g_eng.scroll_r)) {
                             std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
                             g_eng.skin_targets.erase(active_grp.weapon_id);
@@ -6699,35 +7144,45 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                             g_eng.ui_pick_source_mode = false;
                             ++g_eng.skin_targets_ver;
                             g_eng.cfg_dirty.store(true, std::memory_order_release);
-                            SetToast("Reset " + active_grp.weapon_name + " to Vanilla");
+                            SetToast("Reset " + active_grp.weapon_name);
                         }
-                        ImGui::Dummy(ImVec2(1, 8.0f * S));
                     }
+                    ImGui::SetCursorScreenPos(ImVec2(sr0.x, sr0.y + 38.0f * S));
+
+                    int shown_s = 0;
                     for (size_t si = 0; si < active_grp.skins.size(); ++si) {
                         const auto& sk = active_grp.skins[si];
+                        if (tier_f == 1 && sk.tier != 7U) continue;
+                        if (tier_f == 2 && sk.tier != 6U) continue;
+                        if (tier_f == 3 && sk.tier != 5U) continue;
+                        if (tier_f == 4 && sk.tier >= 5U) continue;
+                        ++shown_s;
+
                         const bool is_sel = pick_src ? (sk.skin_id == active_src_id) : (active_tgt_id != 0 && active_tgt_id == sk.skin_id);
-                        char bid[32];
-                        std::snprintf(bid, sizeof(bid), "##sk_it_%zu", si);
-                        if (DrawPillBtn(rd, bid, sk.skin_name.c_str(), rw, 35.0f * S, S,
-                                        is_sel ? WithAlphaU32(accent, op) : trackBg,
-                                        is_sel ? IM_COL32(255, 255, 255, 255) : ink,
-                                        is_sel ? 0 : border, &g_eng.scroll_r)) {
+                        const char* rtag = is_sel ? (pick_src ? "SRC" : "ON") : nullptr;
+                        char bid[32]; std::snprintf(bid, sizeof(bid), "##sk_it_%zu", si);
+                        if (DrawSkinItemRow(rd, bid, sk.tier, sk.skin_name.c_str(), rtag, is_sel,
+                                            rw, 34.0f * S, S, accent, trackBg, ink, border, op, g_eng.scroll_r)) {
                             std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
                             if (g_eng.ui_pick_source_mode) {
                                 g_eng.skin_sources[active_grp.weapon_id] = sk.skin_id;
                                 g_eng.ui_pick_source_mode = false;
-                                SetToast("Replace source: " + sk.skin_name);
+                                SetToast("From: " + sk.skin_name);
                             } else if (sk.skin_id == active_src_id) {
                                 g_eng.skin_targets.erase(active_grp.weapon_id);
-                                SetToast("Reset " + active_grp.weapon_name + " to Vanilla");
+                                SetToast("Reset " + active_grp.weapon_name);
                             } else {
                                 g_eng.skin_targets[active_grp.weapon_id] = sk.skin_id;
-                                SetToast("Set " + active_grp.weapon_name + " -> " + sk.skin_name);
+                                SetToast(active_grp.weapon_name + ": " + sk.skin_name);
                             }
                             ++g_eng.skin_targets_ver;
                             g_eng.cfg_dirty.store(true, std::memory_order_release);
                         }
-                        ImGui::Dummy(ImVec2(1, 5.0f * S));
+                        ImGui::Dummy(ImVec2(1, 4.0f * S));
+                    }
+                    if (shown_s == 0) {
+                        DrawUiText(rd, ImGui::GetCursorScreenPos(), 12.0f * S, muted, "No skins in this tier.", false);
+                        ImGui::Dummy(ImVec2(1, 18.0f * S));
                     }
                 }
             } else {
