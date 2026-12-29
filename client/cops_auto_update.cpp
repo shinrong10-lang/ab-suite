@@ -1498,17 +1498,6 @@ static uint64_t FindFuncStartInSeg(const uint32_t* code, size_t idx, uint64_t se
     return seg_rva_base + static_cast<uint64_t>(idx) * 4ULL;
 }
 
-static std::string FormatHexWords(const ExecImageView& img, uint64_t start_rva, size_t count) {
-    std::string out;
-    char buf[16];
-    for (size_t i = 0; i < count; ++i) {
-        uint32_t w = 0;
-        if (!img.ReadU32Rva(start_rva + static_cast<uint64_t>(i) * 4ULL, w)) break;
-        std::snprintf(buf, sizeof(buf), "%s%08X", i ? " " : "", w);
-        out += buf;
-    }
-    return out;
-}
 
 static bool ReadAsciiCString(const byte_mem::Client& cli, uint64_t ptr, std::string& out_s, size_t max_len = 64) {
     out_s.clear();
