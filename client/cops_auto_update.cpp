@@ -1826,11 +1826,9 @@ static void ProbeLobbySkinCatalogV14(const byte_mem::Client& cli,
                         // Grab first non-null skin's id/name AND any "-Default" skin's id/name
                         std::string first_nm, def_nm;
                         uint32_t first_id = 0, def_id = 0;
-                        int live_items = 0;
                         for (uint64_t ip : items) {
                             ip = byte_mem::Client::UntagUserPtr(ip);
                             if (!IsValidPtr(ip)) continue;
-                            ++live_items;
                             // Probe +0x10..+0x30 for skinId + Il2CppString* name
                             uint8_t sb[0x38]{};
                             if (!cli.ReadRaw(ip + 0x10ULL, sb, sizeof(sb))) continue;
