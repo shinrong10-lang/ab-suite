@@ -3510,17 +3510,24 @@ struct CopsSkinChangerState {
                 out_glen = glen;
                 return true;
             }
-            // Fallback: inspect first non-null element inside iarr if array class name was empty
+            // Fallback: inspect first non-null element (up to 16 slots) inside iarr if array class name was empty
             if (byte_mem::Client::IsLikelyUserPtr(iarr)) {
-                int32_t ilen = 0; uint64_t elem0 = 0;
-                if (cli.Read<int32_t>(byte_mem::Client::UntagUserPtr(iarr) + 0x18ULL, ilen) && ilen > 0 &&
-                    cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(iarr) + 0x20ULL, elem0) &&
-                    byte_mem::Client::IsLikelyUserPtr(elem0) &&
-                    cli.Read<uint64_t>(byte_mem::Client::UntagUserPtr(elem0), icls) &&
-                    ReadClassNameSafe(cli, icls, out_cls) && !out_cls.empty()) {
-                    out_garr = garr;
-                    out_glen = glen;
-                    return true;
+                const uint64_t uiarr = byte_mem::Client::UntagUserPtr(iarr);
+                int32_t ilen = 0;
+                if (cli.Read<int32_t>(uiarr + 0x18ULL, ilen) && ilen > 0) {
+                    const int en = std::min(ilen, 16);
+                    uint64_t elems[16]{};
+                    if (cli.ReadRaw(uiarr + 0x20ULL, elems, static_cast<uint32_t>(en * 8))) {
+                        for (int ei = 0; ei < en; ++ei) {
+                            const uint64_t el = byte_mem::Client::UntagUserPtr(elems[ei]);
+                            if (!byte_mem::Client::IsLikelyUserPtr(el)) continue;
+                            if (cli.Read<uint64_t>(el, icls) && ReadClassNameSafe(cli, icls, out_cls) && !out_cls.empty()) {
+                                out_garr = garr;
+                                out_glen = glen;
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3892,21 +3899,32 @@ struct CopsSkinChangerState {
                     }
                     if (raw_wpn_nm.empty()) raw_wpn_nm = wpn_pfx;
 
-                    const bool is_def = (full_nm.find("Default") != std::string::npos);
-                    if (grp.default_skin_id == 0 && is_def) grp.default_skin_id = sid;
-
-                    // For Knives (wid=103), keep the knife model prefix (e.g. "Karambit - Fade", "Balisong - ...")!
-                    if (wid == 103U && dash != std::string::npos && dash > 0 && dash + 1 < full_nm.size()) {
-                        sk_short = wpn_pfx + " - " + sk_short;
-                    }
+                    const bool has_def_str = (full_nm.find("Default") != std::string::npos);
 
                     uint8_t tier = 1U;
                     auto it_t = tier_map.find(sid);
                     if (it_t != tier_map.end()) {
                         tier = it_t->second;
                         ++tot_tiered;
-                    } else if (wid == 103U && !is_def) {
+                    } else if (wid == 103U && sid != 8039U && full_nm != "Knife-Default") {
                         tier = 6U;
+                    }
+
+                    // Starter default check: for Knives (wid=103), ONLY Knife-Default (sid=8039, T1) is the free starter knife!
+                    // Premium knife defaults (Kabar-Default=731, Kukri-Default, Remix-Default, etc.) are T6 models!
+                    const bool is_starter_def = (wid == 103U)
+                        ? (sid == 8039U || full_nm == "Knife-Default" || (has_def_str && tier == 1U))
+                        : (has_def_str && tier == 1U);
+
+                    if (is_starter_def) {
+                        grp.default_skin_id = sid;
+                    } else if (grp.default_skin_id == 0 && has_def_str) {
+                        grp.default_skin_id = sid;
+                    }
+
+                    // For Knives (wid=103), keep the knife model prefix (e.g. "Karambit - Fade", "Balisong - ...")!
+                    if (wid == 103U && dash != std::string::npos && dash > 0 && dash + 1 < full_nm.size()) {
+                        sk_short = wpn_pfx + " - " + sk_short;
                     }
 
                     SkinCatalogEntry ent{};
@@ -3915,7 +3933,7 @@ struct CopsSkinChangerState {
                     ent.skin_id      = sid;
                     ent.weapon_id    = wid;
                     ent.tier         = tier;
-                    ent.is_default   = is_def;
+                    ent.is_default   = is_starter_def;
                     ent.skin_name    = sk_short;
                     ent.full_name    = full_nm;
                     grp.skins.push_back(std::move(ent));
@@ -3971,8 +3989,7 @@ struct CopsSkinChangerState {
     // GC-Safe Bijective Pair-Swap + Live Mid-Match Cache Invalidation!
     void Sync3DPairs(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
                      const std::unordered_map<uint32_t, uint32_t>& targets,
-                     const std::unordered_map<uint32_t, uint32_t>& sources,
-                     bool in_match) {
+                     const std::unordered_map<uint32_t, uint32_t>& sources) {
         if (!cli.IsOpen() || catalog.empty()) return;
 
         // 1) Undo any active weapon swap that was removed or changed its (src, tgt) pair
@@ -3986,7 +4003,7 @@ struct CopsSkinChangerState {
 
             if (want_tgt == 0U || want_src == 0U || want_src == want_tgt ||
                 it->second.src_sid != want_src || it->second.tgt_sid != want_tgt) {
-                UndoPairSwap(cli, co, it->second, in_match);
+                UndoPairSwap(cli, co, it->second, true);
                 it = active_pairs.erase(it);
             } else {
                 ++it;
@@ -4025,7 +4042,7 @@ struct CopsSkinChangerState {
                 sw.src_dict  = src_d;
                 sw.tgt_dict  = tgt_d;
                 active_pairs[wid] = sw;
-                if (in_match) InvalidateSkinCaches(cli, co, wid, src_sid);
+                InvalidateSkinCaches(cli, co, wid, src_sid);
             }
         }
         swapped_3d_cnt = static_cast<int>(active_pairs.size());
@@ -4101,7 +4118,7 @@ struct CopsSkinChangerState {
                 g_eng.skin_sources.clear();
                 ++g_eng.skin_targets_ver;
             }
-            Restore3DDicts(cli, co, match_alive);
+            Restore3DDicts(cli, co, true);
             active_swaps = 0;
             synced_ver = 0;
             SetToast("All skins reset");
@@ -4123,7 +4140,7 @@ struct CopsSkinChangerState {
         }
 
         if (!cfg.skin_enabled) {
-            if (patched || !active_pairs.empty()) Restore(cli, co, match_alive);
+            if (patched || !active_pairs.empty()) Restore(cli, co, true);
             else diag = "OFF";
             return;
         }
@@ -4158,7 +4175,7 @@ struct CopsSkinChangerState {
             }
         }
         if (cur_ver != synced_ver || icon_state_changed) {
-            Sync3DPairs(cli, co, targets_copy, sources_copy, match_alive);
+            Sync3DPairs(cli, co, targets_copy, sources_copy);
             if (patched) SyncIconRemapTable(cli, targets_copy, sources_copy);
             active_swaps = static_cast<int>(targets_copy.size());
             synced_ver   = cur_ver;
@@ -6636,7 +6653,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.5", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.6", true);
 
         static const char* kTabs[6] = { "Home", "Visuals", "Combat", "Radar", "Skins", "Settings" };
         const float tabGap = 4.0f * S;
@@ -7123,7 +7140,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     std::string src_nm = "Default";
                     for (const auto& s : active_grp.skins) if (s.skin_id == active_src_id) { src_nm = s.skin_name; break; }
                     char sbtn[64];
-                    std::snprintf(sbtn, sizeof(sbtn), pick_src ? "Tap Equipped Skin..." : "From: %s", src_nm.c_str());
+                    std::snprintf(sbtn, sizeof(sbtn), pick_src ? "Tap Owned Skin (or Cancel)" : "From: %s", src_nm.c_str());
                     const ImVec2 sr0 = ImGui::GetCursorScreenPos();
                     const float reset_w = (active_tgt_id != 0) ? (74.0f * S) : 0.0f;
                     const float src_w   = (active_tgt_id != 0) ? (rw - reset_w - 6.0f * S) : rw;
