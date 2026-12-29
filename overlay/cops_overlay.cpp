@@ -3351,37 +3351,35 @@ struct CopsSkinChangerState {
     std::unordered_map<uint32_t, uint32_t>    default_by_wid;
     std::unordered_map<uint32_t, uint32_t>    equipped_by_wid;
 
-    static void BuildTrampoline(uint32_t out[27]) {
+    static void BuildTrampoline(uint32_t out[25]) {
         // Verified AArch64 leaf trampoline @ 0x031C4B80 -> RemapBlock @ 0x03984F20
-        // Clobbers only caller-saved x9..x13; preserves x0..x5 except remapping low 32b of x4 on match.
-        static constexpr uint32_t kCode[27] = {
-            0x90003E09U, // [ 0] adrp x9, 0x03984000
-            0x913C8129U, // [ 1] add  x9, x9, #0xF20      ; x9 = &RemapBlock
-            0xB940012AU, // [ 2] ldr  w10, [x9, #0]       ; enabled
-            0x340002CAU, // [ 3] cbz  w10, .orig
-            0x7100047FU, // [ 4] cmp  w3, #1              ; 1P / Lobby preview only
-            0x54000281U, // [ 5] b.ne .orig
-            0xD360FC8BU, // [ 6] lsr  x11, x4, #32        ; assetType
-            0xF100117FU, // [ 7] cmp  x11, #4             ; WeaponSkin == 4
-            0x54000221U, // [ 8] b.ne .orig
-            0xB940092AU, // [ 9] ldr  w10, [x9, #8]       ; hit_cnt++
-            0x1100054AU, // [10] add  w10, w10, #1
-            0xB900092AU, // [11] str  w10, [x9, #8]
-            0xB9000D24U, // [12] str  w4, [x9, #12]       ; last_seen_skin_id = orig w4
-            0xB940052AU, // [13] ldr  w10, [x9, #4]       ; count
-            0x3400016AU, // [14] cbz  w10, .orig
-            0x9100412BU, // [15] add  x11, x9, #16        ; &entries[0]
-            0xB940016CU, // [16] .loop: ldr w12, [x11, #0]
-            0x6B04019FU, // [17] cmp  w12, w4
-            0x540000A0U, // [18] b.eq .hit
-            0x9100216BU, // [19] add  x11, x11, #8
-            0x7100054AU, // [20] subs w10, w10, #1
-            0x54FFFF61U, // [21] b.ne .loop
-            0x14000003U, // [22] b    .orig
-            0xB940056DU, // [23] .hit: ldr w13, [x11, #4] ; to_id
-            0xB3407DA4U, // [24] bfi  x4, x13, #0, #32    ; replace low 32b of AssetId
-            0xF81C0FFEU, // [25] .orig: str x30, [sp, #-0x40]!
-            0x17A12718U, // [26] b    0x01A0E848
+        // Unconditional hit_cnt++ & last_seen_skin_id; no w3==1 gate; remaps any assetType==4.
+        static constexpr uint32_t kCode[25] = {
+            0x90003E09U,
+            0x913C8129U,
+            0xB940012AU,
+            0x3400028AU,
+            0xB940092AU,
+            0x1100054AU,
+            0xB900092AU,
+            0xB9000D24U,
+            0xD360FC8BU,
+            0xF100117FU,
+            0x540001A1U,
+            0xB940052AU,
+            0x3400016AU,
+            0x9100412BU,
+            0xB940016CU,
+            0x6B04019FU,
+            0x540000A0U,
+            0x9100216BU,
+            0x7100054AU,
+            0x54FFFF61U,
+            0x14000003U,
+            0xB940056DU,
+            0xB3407DA4U,
+            0xF81C0FFEU,
+            0x17A1271AU,
         };
         std::memcpy(out, kCode, sizeof(kCode));
     }
@@ -3421,7 +3419,7 @@ struct CopsSkinChangerState {
             if (data_va) cli.WriteRaw(data_va, &zero, sizeof(zero));
             if (hook_va) cli.WriteTextPatch(hook_va, &orig_insn, sizeof(orig_insn));
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            if (cave_va) { uint32_t zc[27]{}; cli.WriteTextPatch(cave_va, zc, sizeof(zc)); }
+            if (cave_va) { uint32_t zc[25]{}; cli.WriteTextPatch(cave_va, zc, sizeof(zc)); }
             if (data_va) { RemapBlock zb{}; cli.WriteRaw(data_va, &zb, sizeof(zb)); }
         }
         patched = false;
@@ -3622,7 +3620,7 @@ struct CopsSkinChangerState {
         RemapBlock zb{};
         if (!cli.WriteRaw(dva, &zb, sizeof(zb))) { diag = "BSS WRITE FAIL"; return false; }
 
-        uint32_t tramp[27]{}, verify[27]{};
+        uint32_t tramp[25]{}, verify[25]{};
         BuildTrampoline(tramp);
         if (!cli.WriteTextPatch(cva, tramp, sizeof(tramp)) ||
             !cli.ReadTextPatch(cva, verify, sizeof(verify)) || std::memcmp(tramp, verify, sizeof(tramp)) != 0) {
