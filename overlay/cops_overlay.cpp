@@ -348,6 +348,7 @@ struct WorldSnapshot {
     uint32_t skin_hits = 0;
     std::string skin_last_seen;
     std::string skin_diag = "VANILLA";
+    std::string skin_knife_diag;
     int team_det_src = 0;       // 0=none, 1=Sub0, 2=Sub1, 3=Sub2, 4=CharState, 5=RuntimeDecoded
     int team_det_off = -1;
     int team_det_kind = 0;      // 0=int32, 1=byte, 2=obscured_xor, 3=ptr64
@@ -2940,6 +2941,7 @@ static void DumpCopsLiveProbe(const WorldSnapshot& ws, const WorldSnapshot* last
     std::fprintf(f, "SkinChanger  : %s (active=%d catalog=%d tiers=%d swaps=%d 3dPairs=%d cacheFlush=%u iconHits=%u)\n",
                  ws.skin_diag.c_str(), ws.skin_active ? 1 : 0, ws.skin_total_skins, ws.skin_tiered_cnt,
                  ws.skin_swapped_cnt, ws.skin_3d_swapped, ws.skin_cache_flushes, ws.skin_hits);
+    if (!ws.skin_knife_diag.empty()) std::fprintf(f, "KnifeDict    : %s\n", ws.skin_knife_diag.c_str());
     std::fprintf(f, "TeamAuto     : locked=%d src=%d off=0x%X kind=%d localVal=0x%llX\n",
                  ws.team_det_locked ? 1 : 0, ws.team_det_src,
                  ws.team_det_off >= 0 ? ws.team_det_off : 0,
@@ -3402,7 +3404,11 @@ struct CopsSkinChangerState {
     uint64_t dict_klass_va    = 0;
     uint64_t cached_il2cpp    = 0;
     uint64_t cached_il2cpp_e  = 0;
+    bool     was_in_match     = false;
+    bool     knife_guard_on   = false;
+    std::chrono::steady_clock::time_point knife_guard_until{};
     std::string diag          = "OFF";
+    std::string knife_diag;
 
     std::vector<SkinWeaponGroup> catalog;
     std::unordered_map<uint32_t, uint32_t>       skin_to_wid;
@@ -3439,6 +3445,9 @@ struct CopsSkinChangerState {
         synced_ver = 0;
         dict_klass_va = 0;
         cached_il2cpp = cached_il2cpp_e = 0;
+        was_in_match = false;
+        knife_guard_on = false;
+        knife_diag.clear();
         catalog.clear();
         skin_to_wid.clear();
         skin_to_name.clear();
@@ -3916,7 +3925,9 @@ struct CopsSkinChangerState {
                         ? (sid == 8039U || full_nm == "Knife-Default" || (has_def_str && tier == 1U))
                         : (has_def_str && tier == 1U);
 
-                    if (is_starter_def) {
+                    if (wid == 103U && sid == 8039U) {
+                        grp.default_skin_id = sid;
+                    } else if (is_starter_def && (wid != 103U || grp.default_skin_id != 8039U)) {
                         grp.default_skin_id = sid;
                     } else if (grp.default_skin_id == 0 && has_def_str) {
                         grp.default_skin_id = sid;
@@ -3986,34 +3997,79 @@ struct CopsSkinChangerState {
         return true;
     }
 
-    // GC-Safe Bijective Pair-Swap + Live Mid-Match Cache Invalidation!
+    static std::string InspectSkinObjDict(const byte_mem::Client& cli, uint32_t sid, uint64_t obj_va, uint64_t orig_dict) {
+        if (!byte_mem::Client::IsLikelyUserPtr(obj_va)) return "null";
+        uint64_t cur_d = 0, p28 = 0;
+        cli.Read<uint64_t>(obj_va + 0x10ULL, cur_d);
+        cli.Read<uint64_t>(obj_va + 0x28ULL, p28);
+        cur_d = byte_mem::Client::UntagUserPtr(cur_d);
+        p28   = byte_mem::Client::UntagUserPtr(p28);
+        const uint64_t dptr = byte_mem::Client::IsLikelyUserPtr(orig_dict) ? orig_dict : cur_d;
+        int32_t dcnt = -1, dlen = 0; uint64_t darr = 0;
+        if (byte_mem::Client::IsLikelyUserPtr(dptr)) {
+            cli.Read<uint64_t>(dptr + 0x18ULL, darr);
+            cli.Read<int32_t>(dptr + 0x20ULL, dcnt);
+            darr = byte_mem::Client::UntagUserPtr(darr);
+            if (byte_mem::Client::IsLikelyUserPtr(darr)) cli.Read<int32_t>(darr + 0x18ULL, dlen);
+        }
+        char hdr[96];
+        std::snprintf(hdr, sizeof(hdr), "sid=%u(cnt=%d,sw=%d,p28=%d)[", sid, dcnt,
+                      (cur_d != orig_dict) ? 1 : 0, byte_mem::Client::IsLikelyUserPtr(p28) ? 1 : 0);
+        std::string out = hdr;
+        if (byte_mem::Client::IsLikelyUserPtr(darr) && dlen > 0 && dlen <= 32) {
+            struct Ent24 { int32_t hash; int32_t next; uint64_t key; uint64_t val; };
+            std::vector<Ent24> ents(static_cast<size_t>(dlen));
+            if (cli.ReadRaw(darr + 0x20ULL, ents.data(), static_cast<uint32_t>(dlen * sizeof(Ent24)))) {
+                bool first = true;
+                for (int i = 0; i < dlen; ++i) {
+                    if (ents[i].hash < 0 || !byte_mem::Client::IsLikelyUserPtr(ents[i].val)) continue;
+                    const uint64_t v = byte_mem::Client::UntagUserPtr(ents[i].val);
+                    uint64_t s18 = 0, s20 = 0; std::string t18, t20;
+                    cli.Read<uint64_t>(v + 0x18ULL, s18);
+                    cli.Read<uint64_t>(v + 0x20ULL, s20);
+                    ReadIl2CppUtf16Safe(cli, s18, t18, 36);
+                    ReadIl2CppUtf16Safe(cli, s20, t20, 24);
+                    if (!first) out += ", ";
+                    first = false;
+                    out += t20 + ":" + t18;
+                }
+            }
+        }
+        out += "]";
+        return out;
+    }
+
+    // GC-Safe Bijective Pair-Swap + Live Mid-Match Cache Invalidation + Match-Exit Knife Teardown Guard!
     void Sync3DPairs(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
                      const std::unordered_map<uint32_t, uint32_t>& targets,
-                     const std::unordered_map<uint32_t, uint32_t>& sources) {
+                     const std::unordered_map<uint32_t, uint32_t>& sources,
+                     bool hold_knife_vanilla) {
         if (!cli.IsOpen() || catalog.empty()) return;
 
-        // 1) Undo any active weapon swap that was removed or changed its (src, tgt) pair
+        // 1) Undo any active weapon swap that was removed, changed, or temporarily held vanilla for Match->Lobby teardown
         for (auto it = active_pairs.begin(); it != active_pairs.end(); ) {
             const uint32_t wid = it->first;
+            const bool guard_this = (hold_knife_vanilla && wid == 103U);
             auto it_t = targets.find(wid);
-            const uint32_t want_tgt = (it_t != targets.end()) ? it_t->second : 0U;
+            const uint32_t want_tgt = guard_this ? 0U : ((it_t != targets.end()) ? it_t->second : 0U);
             uint32_t want_src = default_by_wid.count(wid) ? default_by_wid[wid] : 0U;
             auto it_s = sources.find(wid);
             if (it_s != sources.end() && it_s->second != 0U) want_src = it_s->second;
 
             if (want_tgt == 0U || want_src == 0U || want_src == want_tgt ||
                 it->second.src_sid != want_src || it->second.tgt_sid != want_tgt) {
-                UndoPairSwap(cli, co, it->second, true);
+                UndoPairSwap(cli, co, it->second, !guard_this);
                 it = active_pairs.erase(it);
             } else {
                 ++it;
             }
         }
 
-        // 2) Apply new bijective pair swaps + salt runtime caches if inside a match!
+        // 2) Apply new bijective pair swaps + salt runtime caches
         for (const auto& kv : targets) {
             const uint32_t wid     = kv.first;
             const uint32_t tgt_sid = kv.second;
+            if (hold_knife_vanilla && wid == 103U) continue;
             if (tgt_sid == 0U || active_pairs.count(wid)) continue;
 
             uint32_t src_sid = default_by_wid.count(wid) ? default_by_wid[wid] : 0U;
@@ -4105,11 +4161,28 @@ struct CopsSkinChangerState {
     }
 
     void Tick(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, const OverlayConfig& cfg,
-              const WorldSnapshot& ws, bool scan_req, bool restore_req) {
+              const WorldSnapshot& ws, bool scan_req, bool restore_req, bool dump_req) {
         if (patched && ws.cops_pid != patched_pid) ClearForDeadProcess();
         if (catalog_pid > 0 && ws.cops_pid != catalog_pid) ClearForDeadProcess();
 
         const bool match_alive = (ws.master_inst != 0 && ws.char_dict_mgr != 0 && ws.has_vp);
+        const auto now_tp = std::chrono::steady_clock::now();
+        bool guard_changed = false;
+        if (match_alive) {
+            was_in_match = true;
+            if (knife_guard_on) { knife_guard_on = false; guard_changed = true; }
+        } else if (was_in_match) {
+            // Match just ended / EXIT tapped -> immediately restore wid=103 (Knives) to vanilla while Match unloads & Lobby loads!
+            was_in_match = false;
+            if (active_pairs.count(103U)) {
+                knife_guard_on    = true;
+                knife_guard_until = now_tp + std::chrono::milliseconds(7000);
+                guard_changed     = true;
+            }
+        } else if (knife_guard_on && now_tp >= knife_guard_until) {
+            knife_guard_on = false;
+            guard_changed  = true;
+        }
 
         if (restore_req) {
             {
@@ -4169,20 +4242,37 @@ struct CopsSkinChangerState {
         {
             std::lock_guard<std::mutex> lk(g_eng.skin_mtx);
             cur_ver = g_eng.skin_targets_ver;
-            if (cur_ver != synced_ver || icon_state_changed) {
+            if (cur_ver != synced_ver || icon_state_changed || guard_changed || dump_req) {
                 targets_copy = g_eng.skin_targets;
                 sources_copy = g_eng.skin_sources;
             }
         }
-        if (cur_ver != synced_ver || icon_state_changed) {
-            Sync3DPairs(cli, co, targets_copy, sources_copy);
+        if (cur_ver != synced_ver || icon_state_changed || guard_changed) {
+            Sync3DPairs(cli, co, targets_copy, sources_copy, knife_guard_on);
             if (patched) SyncIconRemapTable(cli, targets_copy, sources_copy);
             active_swaps = static_cast<int>(targets_copy.size());
             synced_ver   = cur_ver;
         }
 
+        if (dump_req && !catalog.empty()) {
+            uint32_t ksrc = default_by_wid.count(103U) ? default_by_wid[103U] : 0U;
+            auto its = sources_copy.find(103U);
+            if (its != sources_copy.end() && its->second != 0U) ksrc = its->second;
+            uint32_t ktgt = targets_copy.count(103U) ? targets_copy[103U] : 0U;
+            std::string kd;
+            if (ksrc != 0U && skin_to_obj.count(ksrc)) {
+                kd += "SRC:" + InspectSkinObjDict(cli, ksrc, skin_to_obj[ksrc], skin_to_dict[ksrc]);
+            }
+            if (ktgt != 0U && skin_to_obj.count(ktgt)) {
+                if (!kd.empty()) kd += " | ";
+                kd += "TGT:" + InspectSkinObjDict(cli, ktgt, skin_to_obj[ktgt], skin_to_dict[ktgt]);
+            }
+            knife_diag = kd;
+        }
+
         char db[64];
-        std::snprintf(db, sizeof(db), "%d Active", swapped_3d_cnt);
+        if (knife_guard_on) std::snprintf(db, sizeof(db), "%d Active (Guard)", swapped_3d_cnt);
+        else                std::snprintf(db, sizeof(db), "%d Active", swapped_3d_cnt);
         diag = db;
     }
 };
@@ -5445,9 +5535,10 @@ static void ReaderThreadMain() {
         ws.sa_injs     = sa_state.injs;
         ws.sa_diag     = sa_state.diag;
 
-        skin_state.Tick(cli, co, cfg, ws, skin_scan_req, skin_restore_req);
+        skin_state.Tick(cli, co, cfg, ws, skin_scan_req, skin_restore_req, dump_req);
         ws.skin_active      = (cfg.skin_enabled && (skin_state.swapped_3d_cnt > 0 || skin_state.patched));
         ws.skin_diag        = skin_state.diag;
+        ws.skin_knife_diag  = skin_state.knife_diag;
         ws.skin_swapped_cnt = skin_state.active_swaps;
         ws.skin_3d_swapped  = skin_state.swapped_3d_cnt;
         ws.skin_total_skins   = skin_state.total_skins;
@@ -6653,7 +6744,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.6", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.7", true);
 
         static const char* kTabs[6] = { "Home", "Visuals", "Combat", "Radar", "Skins", "Settings" };
         const float tabGap = 4.0f * S;
