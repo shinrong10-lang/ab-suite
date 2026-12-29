@@ -1603,20 +1603,18 @@ static bool ReadAsciiCString(const byte_mem::Client& cli, uint64_t ptr, std::str
     return false;
 }
 
-static void ProbeLobbySkinBlueprintV11(const byte_mem::Client& cli,
+static void ProbeLobbySkinBlueprintV12(const byte_mem::Client& cli,
                                        const ModuleCluster& il2cpp_mod,
                                        const ExecImageView& il2cpp_rx,
-                                       const std::vector<MapSegment>& all_maps,
-                                       uint32_t page_size,
                                        const DiscoveredCopsOffsets& out,
                                        const LiveProbeAnchors& anchors,
                                        const std::string& probe_tag,
                                        DualLog& main_log) {
     DualLog plog;
     const std::string suffix = probe_tag.empty() ? "" : ("_" + probe_tag);
-    std::string probe_path = "/sdcard/Download/cops_lobby_skin_v11" + suffix + ".txt";
+    std::string probe_path = "/sdcard/Download/cops_lobby_skin_v12" + suffix + ".txt";
     if (!plog.Open(probe_path)) {
-        probe_path = "/data/local/tmp/cops_lobby_skin_v11" + suffix + ".txt";
+        probe_path = "/data/local/tmp/cops_lobby_skin_v12" + suffix + ".txt";
         plog.Open(probe_path);
     }
 
@@ -1624,22 +1622,15 @@ static void ProbeLobbySkinBlueprintV11(const byte_mem::Client& cli,
     const uint64_t game_rva_hi = 0x03200000ULL;
 
     plog.Printf("========================================================================\n");
-    plog.Printf(" BYTE Engineering — Critical Ops Lobby Skin Changer Final Blueprint v11.0 (100%% RO)\n");
+    plog.Printf(" BYTE Engineering — Critical Ops ServiceLocator + SkinLoader Blueprint v12.0 (100%% RO)\n");
     plog.Printf("========================================================================\n");
-    plog.Printf("GameVersion : %s | Tag='%s' | Base=0x%016llx | BssEnd=0x%016llx\n",
+    plog.Printf("GameVersion : %s | Tag='%s' | Base=0x%016llx\n",
                 out.game_version.c_str(), probe_tag.c_str(),
-                static_cast<unsigned long long>(il2cpp_mod.base),
-                static_cast<unsigned long long>(il2cpp_mod.bss_end));
+                static_cast<unsigned long long>(il2cpp_mod.base));
     plog.Printf("Anchors     : Master=0x%llx LocalVM=0x%llx LocalChar=0x%llx\n",
                 static_cast<unsigned long long>(anchors.master_inst),
                 static_cast<unsigned long long>(anchors.local_vm),
                 static_cast<unsigned long long>(anchors.local_char));
-
-    auto to_lower = [](const std::string& s) {
-        std::string r = s;
-        for (char& c : r) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        return r;
-    };
 
     auto read_klass_name = [&](uint64_t cls, std::string& nm, std::string& ns) -> bool {
         nm.clear(); ns.clear();
@@ -1680,23 +1671,214 @@ static void ProbeLobbySkinBlueprintV11(const byte_mem::Client& cli,
         }
     };
 
-    // ========================================================================
-    // SECTION [1A]: Disassemble the 6 Exact Skin Validator / Loadout / Equip Functions
-    // ========================================================================
-    plog.Printf("\n--- [1A] EXACT SKIN VALIDATOR / LOADOUT / EQUIP DISASSEMBLY ---\n");
-    dump_fn("SkinValidator_018BAB6C",       0x018BAB6CULL, 144);
-    dump_fn("LoadoutInvHelper_019C8ABC",    0x019C8ABCULL, 112);
-    dump_fn("RoundStartInv_01810D88",       0x01810D88ULL, 128);
-    dump_fn("UISkinEquip_0175FCB0",         0x0175FCB0ULL, 112);
-    dump_fn("GlovesMenu_01AB7C18",          0x01AB7C18ULL, 112);
-    dump_fn("AgentSkinDefs_01CDDC18",       0x01CDDC18ULL, 96);
+    auto dump_obj_brief = [&](uint64_t obj, const std::string& ind) {
+        obj = byte_mem::Client::UntagUserPtr(obj);
+        if (!IsValidPtr(obj)) return;
+        std::string st;
+        if (ReadIl2CppStringUtf16(cli, obj, st, 56)) {
+            plog.Printf("%sSTR 0x%llx '%s'\n", ind.c_str(), static_cast<unsigned long long>(obj), st.c_str());
+            return;
+        }
+        uint64_t cls = 0; std::string nm, ns;
+        if (!cli.Read<uint64_t>(obj, cls) || !read_klass_name(cls, nm, ns)) return;
+        const std::string full = ns.empty() ? nm : (ns + "." + nm);
+
+        if (nm.find("Dictionary`2") != std::string::npos) {
+            uint64_t earr = 0; int32_t dcnt = 0, alen = 0;
+            cli.Read<uint64_t>(obj + 0x18ULL, earr);
+            cli.Read<int32_t>(obj + 0x20ULL, dcnt);
+            earr = byte_mem::Client::UntagUserPtr(earr);
+            if (IsValidPtr(earr)) cli.Read<int32_t>(earr + 0x18ULL, alen);
+            plog.Printf("%sDICT 0x%llx cnt=%d arrLen=%d\n",
+                        ind.c_str(), static_cast<unsigned long long>(obj), dcnt, alen);
+            if (IsValidPtr(earr) && dcnt > 0 && alen > 0 && alen <= 65536) {
+                uint32_t dw[48]{};
+                if (cli.ReadRaw(earr + 0x20ULL, dw, sizeof(dw))) {
+                    plog.Printf("%s  u32[0..23]:", ind.c_str());
+                    for (int k = 0; k < 24; ++k) plog.Printf(" %u", dw[k]);
+                    plog.Printf("\n");
+                }
+            }
+            return;
+        }
+        if (nm.find("List`1") != std::string::npos || nm.find("HashSet`1") != std::string::npos || nm.find("[]") != std::string::npos) {
+            uint64_t arr = obj; int32_t cnt = 0;
+            if (nm.find("List`1") != std::string::npos) {
+                cli.Read<uint64_t>(obj + 0x10ULL, arr);
+                cli.Read<int32_t>(obj + 0x18ULL, cnt);
+                arr = byte_mem::Client::UntagUserPtr(arr);
+            } else if (nm.find("HashSet`1") != std::string::npos) {
+                cli.Read<uint64_t>(obj + 0x18ULL, arr);
+                cli.Read<int32_t>(obj + 0x20ULL, cnt);
+                arr = byte_mem::Client::UntagUserPtr(arr);
+            } else {
+                cli.Read<int32_t>(obj + 0x18ULL, cnt);
+            }
+            plog.Printf("%sSEQ 0x%llx '%s' cnt=%d\n",
+                        ind.c_str(), static_cast<unsigned long long>(obj), full.c_str(), cnt);
+            if (IsValidPtr(arr) && cnt > 0 && cnt <= 65536) {
+                uint32_t dw[24]{};
+                if (cli.ReadRaw(arr + 0x20ULL, dw, sizeof(dw))) {
+                    plog.Printf("%s  u32[0..15]:", ind.c_str());
+                    for (int k = 0; k < 16; ++k) plog.Printf(" %u", dw[k]);
+                    plog.Printf("\n");
+                }
+            }
+            return;
+        }
+        plog.Printf("%sOBJ 0x%llx '%s'\n", ind.c_str(), static_cast<unsigned long long>(obj), full.c_str());
+    };
 
     // ========================================================================
-    // SECTION [1B]: Find Callers of SkinValidator (0x018BAB6C) & LoadoutInvHelper (0x019C8ABC)
+    // SECTION [1]: ServiceLocator 'O71DECF4F1.O52C07CC9B' (slot=0x033680E8)
+    //   Walks all 19 registered Lobby services in sf+0x00 -> +0x10 Dict(19)
+    //   and inspects each service's fields/dicts/lists (2 hops deep)!
     // ========================================================================
-    plog.Printf("\n--- [1B] CALLERS OF SkinValidator (0x018BAB6C) & LoadoutInvHelper (0x019C8ABC) ---\n");
+    plog.Printf("\n--- [1] LOBBY SERVICE LOCATOR 'O71DECF4F1.O52C07CC9B' (19 Services) ---\n");
     {
-        std::vector<std::pair<uint64_t, uint64_t>> callers_val, callers_lo;
+        uint64_t sf = 0; std::string cnm;
+        const uint64_t cls = ResolveTypeInfoGotAware(cli, il2cpp_mod.base, 0x033680E8ULL, out.il2cpp_static_fields_off.val, sf, &cnm);
+        plog.Printf("  ServiceLocator cls=0x%llx '%s' sf=0x%llx\n",
+                    static_cast<unsigned long long>(cls), cnm.c_str(), static_cast<unsigned long long>(sf));
+        uint64_t inst = 0, dict = 0, earr = 0;
+        int32_t dcnt = 0, alen = 0;
+        if (IsValidPtr(sf) && cli.Read<uint64_t>(sf, inst) && IsValidPtr(inst)) {
+            inst = byte_mem::Client::UntagUserPtr(inst);
+            cli.Read<uint64_t>(inst + 0x10ULL, dict);
+            dict = byte_mem::Client::UntagUserPtr(dict);
+            if (IsValidPtr(dict)) {
+                cli.Read<uint64_t>(dict + 0x18ULL, earr);
+                cli.Read<int32_t>(dict + 0x20ULL, dcnt);
+                earr = byte_mem::Client::UntagUserPtr(earr);
+                if (IsValidPtr(earr)) cli.Read<int32_t>(earr + 0x18ULL, alen);
+                plog.Printf("  inst=0x%llx dict=0x%llx cnt=%d arrLen=%d\n",
+                            static_cast<unsigned long long>(inst),
+                            static_cast<unsigned long long>(dict), dcnt, alen);
+                if (IsValidPtr(earr) && alen > 0 && alen <= 128) {
+                    // Dictionary<RefKey, RefVal> entry is 24 bytes: [int hash, int next, ptr key, ptr val]
+                    struct RefEntry24 { int32_t hash; int32_t next; uint64_t key; uint64_t val; };
+                    std::vector<RefEntry24> ents(static_cast<size_t>(alen));
+                    if (cli.ReadRaw(earr + 0x20ULL, ents.data(), static_cast<uint32_t>(ents.size() * sizeof(RefEntry24)))) {
+                        int svc_idx = 0;
+                        for (int i = 0; i < alen; ++i) {
+                            if (ents[i].hash < 0) continue;
+                            const uint64_t k = byte_mem::Client::UntagUserPtr(ents[i].key);
+                            const uint64_t v = byte_mem::Client::UntagUserPtr(ents[i].val);
+                            if (!IsValidPtr(v)) continue;
+                            uint64_t vcls = 0; std::string vnm, vns;
+                            if (!cli.Read<uint64_t>(v, vcls) || !read_klass_name(vcls, vnm, vns)) continue;
+                            std::string kstr;
+                            if (IsValidPtr(k)) {
+                                if (!ReadIl2CppStringUtf16(cli, k, kstr, 40)) {
+                                    uint64_t kcls = 0; std::string knm, kns;
+                                    if (cli.Read<uint64_t>(k, kcls) && read_klass_name(kcls, knm, kns)) kstr = kns + "." + knm;
+                                }
+                            }
+                            plog.Printf("  [SVC %02d] val=0x%llx '%s.%s' (key='%s')\n",
+                                        svc_idx++, static_cast<unsigned long long>(v),
+                                        vns.c_str(), vnm.c_str(), kstr.c_str());
+
+                            uint64_t fq[28]{};
+                            if (!cli.ReadRaw(v + 0x10ULL, fq, sizeof(fq))) continue;
+                            for (int fi = 0; fi < 28; ++fi) {
+                                const uint64_t fv = byte_mem::Client::UntagUserPtr(fq[fi]);
+                                if (!IsValidPtr(fv)) continue;
+                                uint64_t fcls = 0; std::string fnm, fns;
+                                if (!cli.Read<uint64_t>(fv, fcls) || !read_klass_name(fcls, fnm, fns)) continue;
+                                if (fnm.find("Dictionary`2") != std::string::npos ||
+                                    fnm.find("List`1") != std::string::npos ||
+                                    fnm.find("HashSet`1") != std::string::npos ||
+                                    fnm.find("[]") != std::string::npos) {
+                                    char ind[32]; std::snprintf(ind, sizeof(ind), "    +0x%02X ", 0x10 + fi * 8);
+                                    dump_obj_brief(fv, ind);
+                                } else if (fns.size() == 10 && fns[0] == 'O') {
+                                    plog.Printf("    +0x%02X OBJ 0x%llx '%s.%s'\n",
+                                                0x10 + fi * 8, static_cast<unsigned long long>(fv),
+                                                fns.c_str(), fnm.c_str());
+                                    // 1 more hop inside O* sub-service for Dicts/Lists!
+                                    uint64_t sq[20]{};
+                                    if (cli.ReadRaw(fv + 0x10ULL, sq, sizeof(sq))) {
+                                        for (int si = 0; si < 20; ++si) {
+                                            const uint64_t sv = byte_mem::Client::UntagUserPtr(sq[si]);
+                                            if (!IsValidPtr(sv)) continue;
+                                            uint64_t scls = 0; std::string snm, sns;
+                                            if (!cli.Read<uint64_t>(sv, scls) || !read_klass_name(scls, snm, sns)) continue;
+                                            if (snm.find("Dictionary`2") != std::string::npos ||
+                                                snm.find("List`1") != std::string::npos ||
+                                                snm.find("HashSet`1") != std::string::npos ||
+                                                snm.find("[]") != std::string::npos) {
+                                                char ind2[40]; std::snprintf(ind2, sizeof(ind2), "      +0x%02X ", 0x10 + si * 8);
+                                                dump_obj_brief(sv, ind2);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // SECTION [2]: Loaded AssetIdMaps Objects on O2B4B399B1 (slot=0x0336D3C0)
+    //   Inspects sf+0x00 (WeaponBlueprintMap), sf+0x08 (GloveSkinIdMap),
+    //   sf+0x10 (item_definitions) at +0x48 (loaded ScriptableObject/TextAsset!)
+    // ========================================================================
+    plog.Printf("\n--- [2] O2B4B399B1 ASSET MAPS (WeaponBlueprintMap / GloveSkinIdMap / item_definitions) ---\n");
+    {
+        uint64_t sf = 0; std::string cnm;
+        ResolveTypeInfoGotAware(cli, il2cpp_mod.base, 0x0336D3C0ULL, out.il2cpp_static_fields_off.val, sf, &cnm);
+        if (IsValidPtr(sf)) {
+            uint64_t sfq[6]{};
+            if (cli.ReadRaw(sf, sfq, sizeof(sfq))) {
+                for (int i = 0; i < 6; ++i) {
+                    const uint64_t holder = byte_mem::Client::UntagUserPtr(sfq[i]);
+                    if (!IsValidPtr(holder)) continue;
+                    std::string label;
+                    uint64_t name_p = 0, loaded_p = 0;
+                    cli.Read<uint64_t>(holder + 0x50ULL, name_p);
+                    cli.Read<uint64_t>(holder + 0x48ULL, loaded_p);
+                    ReadIl2CppStringUtf16(cli, name_p, label, 48);
+                    loaded_p = byte_mem::Client::UntagUserPtr(loaded_p);
+                    plog.Printf("  sf+0x%02X holder=0x%llx name='%s' +0x48(loaded)=0x%llx\n",
+                                i * 8, static_cast<unsigned long long>(holder),
+                                label.c_str(), static_cast<unsigned long long>(loaded_p));
+                    if (IsValidPtr(loaded_p)) {
+                        dump_obj_brief(loaded_p, "    +0x48: ");
+                        uint64_t lq[16]{};
+                        if (cli.ReadRaw(loaded_p + 0x10ULL, lq, sizeof(lq))) {
+                            for (int li = 0; li < 16; ++li) {
+                                const uint64_t lv = byte_mem::Client::UntagUserPtr(lq[li]);
+                                if (!IsValidPtr(lv)) continue;
+                                char ind[32]; std::snprintf(ind, sizeof(ind), "      +0x%02X ", 0x10 + li * 8);
+                                dump_obj_brief(lv, ind);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ========================================================================
+    // SECTION [3]: Disassemble Exact Skin Lookup & Apply Chain from SkinValidator
+    //   0x01DB43C8 (IsSkinValid), 0x018AC6A0 (GetSkinAssetById), 0x01A0E844 (ApplySkin)
+    //   + Find ALL Callers of 0x018BAB70, 0x018AC6A0, and 0x01A0E844!
+    // ========================================================================
+    plog.Printf("\n--- [3A] SKIN LOOKUP & APPLY DISASSEMBLY (0x01DB43C8 / 0x018AC6A0 / 0x01A0E844) ---\n");
+    dump_fn("IsSkinValid_01DB43C8",      0x01DB43C8ULL, 96);
+    dump_fn("GetSkinAsset_018AC6A0",     0x018AC6A0ULL, 112);
+    dump_fn("ApplySkin_01A0E844",        0x01A0E844ULL, 112);
+    dump_fn("SkinFallback_018BAC8C",     0x018BAC8CULL, 80);
+
+    plog.Printf("\n--- [3B] CALLERS OF 0x018BAB70, 0x018AC6A0, 0x01A0E844 ---\n");
+    {
+        const uint64_t targets[3] = { 0x018BAB70ULL, 0x018AC6A0ULL, 0x01A0E844ULL };
+        const char* tnames[3]     = { "0x018BAB70",  "0x018AC6A0",  "0x01A0E844" };
+        std::vector<std::pair<uint64_t, uint64_t>> callers[3];
+
         for (const auto& seg : il2cpp_rx.segs) {
             if (seg.size < 64) continue;
             const size_t n = static_cast<size_t>(seg.size / 4ULL);
@@ -1707,289 +1889,27 @@ static void ProbeLobbySkinBlueprintV11(const byte_mem::Client& cli,
                 if (!IsBL(w) && !IsB(w)) continue;
                 const uint64_t pc = seg_rva + static_cast<uint64_t>(i) * 4ULL;
                 const uint64_t tgt = DecodeBranch26Target(pc, w);
-                if (tgt == 0x018BAB6CULL && callers_val.size() < 24)
-                    callers_val.push_back({ FindFuncStartInSeg(code, i, seg_rva), pc });
-                else if (tgt == 0x019C8ABCULL && callers_lo.size() < 24)
-                    callers_lo.push_back({ FindFuncStartInSeg(code, i, seg_rva), pc });
+                for (int t = 0; t < 3; ++t) {
+                    if (tgt == targets[t] && callers[t].size() < 24) {
+                        callers[t].push_back({ FindFuncStartInSeg(code, i, seg_rva), pc });
+                    }
+                }
             }
         }
-        plog.Printf("  Callers of 0x018BAB6C (%zu):\n", callers_val.size());
-        for (const auto& p : callers_val)
-            plog.Printf("    fn=0x%08llX site=0x%08llX\n",
-                        static_cast<unsigned long long>(p.first), static_cast<unsigned long long>(p.second));
-        plog.Printf("  Callers of 0x019C8ABC (%zu):\n", callers_lo.size());
-        for (const auto& p : callers_lo)
-            plog.Printf("    fn=0x%08llX site=0x%08llX\n",
-                        static_cast<unsigned long long>(p.first), static_cast<unsigned long long>(p.second));
-    }
-
-    // ========================================================================
-    // SECTION [2]: Deep Live Inspection of the v10 Skin/Loadout TypeInfo Slots
-    // ========================================================================
-    plog.Printf("\n--- [2] LIVE STATIC FIELDS & OBJECT DUMP FOR v10 SKIN/LOADOUT SINGLETONS ---\n");
-    {
-        auto describe_obj = [&](uint64_t obj, const char* indent, int depth) {
-            std::function<void(uint64_t, std::string, int)> walk = [&](uint64_t cur, std::string ind, int d) {
-                cur = byte_mem::Client::UntagUserPtr(cur);
-                if (!IsValidPtr(cur) || d > 2) return;
-
-                std::string s_txt;
-                if (ReadIl2CppStringUtf16(cli, cur, s_txt, 52)) {
-                    plog.Printf("%s-> STR 0x%llx '%s'\n", ind.c_str(), static_cast<unsigned long long>(cur), s_txt.c_str());
-                    return;
-                }
-
-                uint64_t cls = 0; std::string nm, ns;
-                if (!cli.Read<uint64_t>(cur, cls) || !read_klass_name(cls, nm, ns)) return;
-                const std::string full = ns.empty() ? nm : (ns + "." + nm);
-
-                if (nm.find("Dictionary`2") != std::string::npos) {
-                    uint64_t earr = 0; int32_t dcnt = 0, alen = 0;
-                    cli.Read<uint64_t>(cur + 0x18ULL, earr);
-                    cli.Read<int32_t>(cur + 0x20ULL, dcnt);
-                    earr = byte_mem::Client::UntagUserPtr(earr);
-                    if (IsValidPtr(earr)) cli.Read<int32_t>(earr + 0x18ULL, alen);
-                    plog.Printf("%s-> DICT 0x%llx '%s' cnt=%d arrLen=%d\n",
-                                ind.c_str(), static_cast<unsigned long long>(cur), full.c_str(), dcnt, alen);
-                    if (IsValidPtr(earr) && dcnt > 0 && alen > 0 && alen <= 65536) {
-                        uint32_t dw[48]{};
-                        if (cli.ReadRaw(earr + 0x20ULL, dw, sizeof(dw))) {
-                            plog.Printf("%s   u32[0..23]:", ind.c_str());
-                            for (int k = 0; k < 24; ++k) plog.Printf(" %u", dw[k]);
-                            plog.Printf("\n");
-                            // Also check if qwords inside entries are Il2CppString* or objects
-                            for (int k = 0; k < 48; k += 2) {
-                                uint64_t q = 0;
-                                std::memcpy(&q, &dw[k], 8);
-                                q = byte_mem::Client::UntagUserPtr(q);
-                                if (!IsValidPtr(q)) continue;
-                                std::string es;
-                                if (ReadIl2CppStringUtf16(cli, q, es, 40)) {
-                                    plog.Printf("%s   entryStr[+%d]='%s'\n", ind.c_str(), k * 4, es.c_str());
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                if (nm.find("List`1") != std::string::npos || nm.find("[]") != std::string::npos) {
-                    uint64_t arr = cur; int32_t cnt = 0;
-                    if (nm.find("List`1") != std::string::npos) {
-                        cli.Read<uint64_t>(cur + 0x10ULL, arr);
-                        cli.Read<int32_t>(cur + 0x18ULL, cnt);
-                        arr = byte_mem::Client::UntagUserPtr(arr);
-                    } else {
-                        cli.Read<int32_t>(cur + 0x18ULL, cnt);
-                    }
-                    plog.Printf("%s-> SEQ 0x%llx '%s' cnt=%d\n",
-                                ind.c_str(), static_cast<unsigned long long>(cur), full.c_str(), cnt);
-                    if (IsValidPtr(arr) && cnt > 0 && cnt <= 65536) {
-                        uint64_t q[12]{};
-                        if (cli.ReadRaw(arr + 0x20ULL, q, sizeof(q))) {
-                            int shown = 0;
-                            for (int k = 0; k < std::min(cnt, 12) && shown < 6; ++k) {
-                                const uint64_t elem = byte_mem::Client::UntagUserPtr(q[k]);
-                                std::string es;
-                                if (ReadIl2CppStringUtf16(cli, elem, es, 40)) {
-                                    plog.Printf("%s   [%d] STR '%s'\n", ind.c_str(), k, es.c_str());
-                                    ++shown;
-                                } else if (IsValidPtr(elem)) {
-                                    uint64_t ecls = 0; std::string enm, ens;
-                                    if (cli.Read<uint64_t>(elem, ecls) && read_klass_name(ecls, enm, ens)) {
-                                        plog.Printf("%s   [%d] OBJ 0x%llx '%s.%s'\n", ind.c_str(), k,
-                                                    static_cast<unsigned long long>(elem), ens.c_str(), enm.c_str());
-                                        ++shown;
-                                    }
-                                }
-                            }
-                            if (shown == 0) {
-                                uint32_t dw[16]{};
-                                std::memcpy(dw, q, sizeof(dw));
-                                plog.Printf("%s   raw_u32:", ind.c_str());
-                                for (int k = 0; k < 16; ++k) plog.Printf(" %u", dw[k]);
-                                plog.Printf("\n");
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                plog.Printf("%s-> OBJ 0x%llx '%s'\n", ind.c_str(), static_cast<unsigned long long>(cur), full.c_str());
-                if (d >= 2 || ns.find("System") == 0 || ns.find("UnityEngine") == 0) return;
-
-                uint64_t fq[16]{};
-                if (!cli.ReadRaw(cur + 0x10ULL, fq, sizeof(fq))) return;
-                for (int i = 0; i < 16; ++i) {
-                    const uint64_t fv = byte_mem::Client::UntagUserPtr(fq[i]);
-                    if (!IsValidPtr(fv)) continue;
-                    char subi[32];
-                    std::snprintf(subi, sizeof(subi), "%s  +0x%02X ", ind.c_str(), 0x10 + i * 8);
-                    walk(fv, subi, d + 1);
-                }
-            };
-            walk(obj, indent, depth);
-        };
-
-        struct TargetSlot { const char* tag; uint64_t slot_rva; };
-        static constexpr TargetSlot kTargets[] = {
-            { "SkinValidator_OD1065141F",  0x03368388ULL },
-            { "WpnSkinLive_OA08540E0A",    0x03369D30ULL },
-            { "ItemDefs_O2B4B399B1",       0x0336D3C0ULL },
-            { "GlovesMenu_OAB2EAEA35",     0x03368D08ULL },
-            { "GlovesPrev_O7F1FE30E5",     0x0336C860ULL },
-            { "HideInLoadout_OD08D9D58B",  0x03368788ULL },
-            { "LoadoutCls_033834F0",       0x033834F0ULL },
-            { "LoadoutHolder_033830B8",    0x033830B8ULL },
-            { "LoadoutCls2_03383470",      0x03383470ULL },
-            { "RoundStart_O2B15D2C5D",     0x0336BA60ULL },
-            { "WpnSkinMat_0339FC00",       0x0339FC00ULL },
-            { "WpnSkinLive_0339FCB8",      0x0339FCB8ULL },
-        };
-
-        for (const auto& t : kTargets) {
-            uint64_t sf = 0; std::string nm;
-            const uint64_t cls = ResolveTypeInfoGotAware(cli, il2cpp_mod.base, t.slot_rva, out.il2cpp_static_fields_off.val, sf, &nm);
-            plog.Printf("  [%s] slot=0x%08llX cls=0x%llx '%s' sf=0x%llx\n",
-                        t.tag, static_cast<unsigned long long>(t.slot_rva),
-                        static_cast<unsigned long long>(cls), nm.c_str(),
-                        static_cast<unsigned long long>(sf));
-            if (!IsValidPtr(sf)) continue;
-            uint64_t sfq[16]{};
-            if (!cli.ReadRaw(sf, sfq, sizeof(sfq))) continue;
-            for (int i = 0; i < 16; ++i) {
-                const uint64_t v = byte_mem::Client::UntagUserPtr(sfq[i]);
-                if (!IsValidPtr(v)) continue;
-                char ind[32];
-                std::snprintf(ind, sizeof(ind), "    sf+0x%02X ", i * 8);
-                describe_obj(v, ind, 0);
+        for (int t = 0; t < 3; ++t) {
+            plog.Printf("  Callers of %s (%zu):\n", tnames[t], callers[t].size());
+            for (const auto& p : callers[t]) {
+                plog.Printf("    fn=0x%08llX site=0x%08llX\n",
+                            static_cast<unsigned long long>(p.first),
+                            static_cast<unsigned long long>(p.second));
             }
         }
     }
 
-    // ========================================================================
-    // SECTION [3]: Targeted Lobby Singleton Scan for Loadout/Inventory Dictionaries
-    //   Finds ANY live singleton whose 1-hop/2-hop fields contain a Dictionary<int,int>
-    //   or Dictionary<int,Obj> with count in [4..150] (equipped loadout / owned skins!)
-    //   AND prints all live singletons in O* namespaces (so we see the Account/Profile root!).
-    // ========================================================================
-    plog.Printf("\n--- [3] LIVE LOBBY SINGLETON INVENTORY (Account / Profile / Loadout Roots) ---\n");
-    {
-        const uint64_t ti_lo = 0x03330000ULL;
-        const uint64_t ti_hi = std::min<uint64_t>(0x03420000ULL, il2cpp_mod.bss_end - il2cpp_mod.base);
-        MemoryRegionBuf ti_buf;
-        std::set<uint64_t> seen_cls;
-        int shown_singletons = 0;
-
-        if (ti_hi > ti_lo && ReadRegionPageSafe(cli, il2cpp_mod.base + ti_lo, ti_hi - ti_lo, page_size, ti_buf)) {
-            const size_t n_slots = static_cast<size_t>((ti_hi - ti_lo) / 8ULL);
-            for (size_t i = 0; i < n_slots && shown_singletons < 80; ++i) {
-                uint64_t p1 = 0;
-                std::memcpy(&p1, ti_buf.data.data() + i * 8, 8);
-                p1 = byte_mem::Client::UntagUserPtr(p1);
-                if (!IsValidPtr(p1)) continue;
-                uint64_t cls = p1;
-                if (p1 >= il2cpp_mod.base && p1 < il2cpp_mod.bss_end) {
-                    if (!cli.Read<uint64_t>(p1, cls)) continue;
-                    cls = byte_mem::Client::UntagUserPtr(cls);
-                }
-                if (!IsValidPtr(cls) || !seen_cls.insert(cls).second) continue;
-
-                std::string nm, ns;
-                if (!read_klass_name(cls, nm, ns)) continue;
-                if (ns.find("System") == 0 || ns.find("UnityEngine") == 0 || ns.find("TMPro") == 0) continue;
-
-                uint64_t sf = 0;
-                if (!cli.Read<uint64_t>(cls + out.il2cpp_static_fields_off.val, sf)) continue;
-                sf = byte_mem::Client::UntagUserPtr(sf);
-                if (!IsValidPtr(sf)) continue;
-
-                uint64_t sfq[8]{};
-                if (!cli.ReadRaw(sf, sfq, sizeof(sfq))) continue;
-                for (int si = 0; si < 8; ++si) {
-                    const uint64_t inst = byte_mem::Client::UntagUserPtr(sfq[si]);
-                    if (!IsValidPtr(inst)) continue;
-                    uint64_t icls = 0;
-                    if (!cli.Read<uint64_t>(inst, icls) || byte_mem::Client::UntagUserPtr(icls) != cls) continue;
-
-                    // Count non-null fields + check for Dicts/Lists on this live singleton
-                    uint64_t fq[24]{};
-                    int dict_cnt = 0, list_cnt = 0;
-                    std::string summary;
-                    if (cli.ReadRaw(inst + 0x10ULL, fq, sizeof(fq))) {
-                        for (int fi = 0; fi < 24; ++fi) {
-                            const uint64_t sub = byte_mem::Client::UntagUserPtr(fq[fi]);
-                            if (!IsValidPtr(sub)) continue;
-                            uint64_t scls = 0; std::string snm, sns;
-                            if (!cli.Read<uint64_t>(sub, scls) || !read_klass_name(scls, snm, sns)) continue;
-                            if (snm.find("Dictionary`2") != std::string::npos) {
-                                int32_t dc = 0; cli.Read<int32_t>(sub + 0x20ULL, dc);
-                                char b[48]; std::snprintf(b, sizeof(b), " +0x%X:Dict(%d)", 0x10 + fi * 8, dc);
-                                summary += b; ++dict_cnt;
-                            } else if (snm.find("List`1") != std::string::npos) {
-                                int32_t lc = 0; cli.Read<int32_t>(sub + 0x18ULL, lc);
-                                char b[48]; std::snprintf(b, sizeof(b), " +0x%X:List(%d)", 0x10 + fi * 8, lc);
-                                summary += b; ++list_cnt;
-                            } else if (snm.find("HashSet`1") != std::string::npos) {
-                                int32_t hc = 0; cli.Read<int32_t>(sub + 0x20ULL, hc);
-                                char b[48]; std::snprintf(b, sizeof(b), " +0x%X:Set(%d)", 0x10 + fi * 8, hc);
-                                summary += b; ++dict_cnt;
-                            }
-                        }
-                    }
-                    if (dict_cnt > 0 || list_cnt > 0) {
-                        const uint64_t slot_rva = ti_lo + static_cast<uint64_t>(i) * 8ULL;
-                        plog.Printf("  [SINGLETON %02d] slot=0x%08llX '%s.%s' sf+0x%X->0x%llx%s\n",
-                                    shown_singletons, static_cast<unsigned long long>(slot_rva),
-                                    ns.c_str(), nm.c_str(), si * 8,
-                                    static_cast<unsigned long long>(inst), summary.c_str());
-                        ++shown_singletons;
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
-    // ========================================================================
-    // SECTION [4]: Inspect On-Disk weaponskinpack1/2 & weaponskinmaterialspack1/2
-    // ========================================================================
-    plog.Printf("\n--- [4] ON-DISK WEAPON SKIN ASSET PACK CONTENTS (100%% RO) ---\n");
-    {
-        const std::vector<std::string> packs = {
-            "/data/data/" + out.pkg + "/files/assetpacks/weaponskinpack1/3420",
-            "/data/data/" + out.pkg + "/files/assetpacks/weaponskinpack2/3420",
-            "/data/data/" + out.pkg + "/files/assetpacks/weaponskinmaterialspack1/3420",
-            "/data/data/" + out.pkg + "/files/assetpacks/weaponskinmaterialspack2/3420",
-            "/data/data/" + out.pkg + "/files/assetpacks/weaponcasedefs/3420"
-        };
-        for (const auto& pdir : packs) {
-            DIR* d = ::opendir(pdir.c_str());
-            if (!d) continue;
-            struct dirent* de = nullptr;
-            int cnt = 0;
-            plog.Printf("  [PACK] %s:\n", pdir.c_str());
-            while ((de = ::readdir(d)) != nullptr) {
-                if (de->d_name[0] == '.') continue;
-                ++cnt;
-                if (cnt <= 12) {
-                    const std::string full = pdir + "/" + de->d_name;
-                    struct stat st{};
-                    ::stat(full.c_str(), &st);
-                    plog.Printf("    %s (%lld bytes)\n", de->d_name, static_cast<long long>(st.st_size));
-                }
-            }
-            plog.Printf("    total_entries=%d\n", cnt);
-            ::closedir(d);
-        }
-    }
-
-    (void)all_maps;
-    (void)to_lower;
     plog.Printf("\n========================================================================\n");
-    plog.Printf(" Lobby Skin Changer Final Blueprint v11.0 Complete -> %s\n", probe_path.c_str());
+    plog.Printf(" ServiceLocator + SkinLoader Blueprint v12.0 Complete -> %s\n", probe_path.c_str());
     plog.Printf("========================================================================\n");
-    main_log.Printf("[PROBE v11.0] Saved -> %s\n", probe_path.c_str());
+    main_log.Printf("[PROBE v12.0] Saved -> %s\n", probe_path.c_str());
 }
 
 static bool EndsWithCI(const std::string& s, const std::string& suffix) {
@@ -2065,7 +1985,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf(" BYTE Engineering — Critical Ops Auto-Offset Updater v2.3 (ARM64 Full-Disk RO + Lobby Skin Validator, Loadout & AssetPack Blueprint v11.0)\n");
+    log.Printf(" BYTE Engineering — Critical Ops Auto-Offset Updater v2.4 (ARM64 Full-Disk RO + ServiceLocator 19-Services & SkinLoader Blueprint v12.0)\n");
     log.Printf("========================================================================\n");
     log.Printf("Package: %s | Version: %s (code %s)\n", pkg_name.c_str(), game_ver.c_str(), ver_code.c_str());
 
@@ -2136,10 +2056,10 @@ int main(int argc, char** argv) {
     LiveProbeAnchors anchors{};
     VerifyLivePointers(cli, il2cpp_mod.base, unity_mod.base, out, anchors, log);
 
-    // 4. Engine D: 100% RO Lobby Skin Changer Final Blueprint v11.0
+    // 4. Engine D: 100% RO ServiceLocator + SkinLoader Blueprint v12.0
     (void)extra_ids;
     if (!il2cpp_rx.segs.empty()) {
-        ProbeLobbySkinBlueprintV11(cli, il2cpp_mod, il2cpp_rx, maps, info.page_size, out, anchors, probe_tag, log);
+        ProbeLobbySkinBlueprintV12(cli, il2cpp_mod, il2cpp_rx, out, anchors, probe_tag, log);
     }
     il2cpp_rx.segs.clear();
 
