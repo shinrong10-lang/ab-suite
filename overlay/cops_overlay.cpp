@@ -3393,7 +3393,6 @@ struct CopsSkinChangerState {
     uint32_t hits             = 0;
     uint32_t last_seen_id     = 0;
     uint32_t cache_flushes    = 0;
-    uint32_t cache_salt_seq   = 1U;
     std::string last_seen_name;
     int      total_skins      = 0;
     int      tiered_cnt       = 0;
@@ -3543,69 +3542,7 @@ struct CopsSkinChangerState {
         return false;
     }
 
-    // GC-Safe Mid-Match Cache Invalidation:
-    //   Salts ONLY the matching {key, hash} pair in Critical Ops's 3 runtime skin caches
-    //   (O458A5FA81 LoadedAssetCache, O2FF58DB9E BakedMatCache, O4C09527FE Built3DModelCache)
-    //   so the next buy/respawn misses cache and re-reads our swapped O7C2FB33C1+0x10!
-    //   Keeps values[], buckets[], prev, and next 100% untouched (ZERO GC orphans / ZERO teardown crash!).
-    void InvalidateSkinCaches(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
-                              uint32_t wid, uint32_t src_sid) {
-        if (!cli.IsOpen() || src_sid == 0 || cached_il2cpp == 0) return;
-        std::vector<uint64_t> stores;
-        if (!GetServiceLocatorStores(cli, co, cached_il2cpp, cached_il2cpp_e, stores)) return;
-
-        struct HashEnt16 { uint32_t key; uint32_t hash; int32_t prev; int32_t next; };
-        auto salt_hash_arr = [&](uint64_t harr, uint32_t target_key) {
-            harr = byte_mem::Client::UntagUserPtr(harr);
-            if (!byte_mem::Client::IsLikelyUserPtr(harr)) return;
-            int32_t hlen = 0;
-            if (!cli.Read<int32_t>(harr + 0x18ULL, hlen) || hlen <= 0 || hlen > 1024) return;
-            std::vector<HashEnt16> ents(static_cast<size_t>(hlen));
-            if (!cli.ReadRaw(harr + 0x20ULL, ents.data(), static_cast<uint32_t>(hlen * sizeof(HashEnt16)))) return;
-            for (int k = 0; k < hlen; ++k) {
-                if (ents[k].key == target_key && ents[k].hash == target_key) {
-                    const uint32_t tomb = 0x7FFE0000U | ((++cache_salt_seq) & 0x7FFFU);
-                    const uint32_t pair[2] = { tomb, tomb };
-                    if (cli.WriteRaw(harr + 0x20ULL + static_cast<uint64_t>(k) * sizeof(HashEnt16), pair, sizeof(pair))) {
-                        ++cache_flushes;
-                    }
-                }
-            }
-        };
-
-        for (uint64_t store : stores) {
-            uint64_t garr = 0; int32_t glen = 0; std::string cls_nm;
-            if (!IdentifyStoreInnerClass(cli, store, garr, glen, cls_nm)) continue;
-            const bool is_loaded_cache = (cls_nm.find("O458A5FA81") != std::string::npos);
-            const bool is_mat_cache    = (cls_nm.find("O2FF58DB9E") != std::string::npos);
-            const bool is_model_cache  = (cls_nm.find("O4C09527FE") != std::string::npos);
-            if (!is_loaded_cache && !is_mat_cache && !is_model_cache) continue;
-
-            // For flat skinId-keyed caches, also check outer OF69A18AC4[] (never touch weaponId keys!)
-            if ((is_mat_cache || is_model_cache) && src_sid != wid) {
-                uint64_t oent = 0;
-                if (cli.Read<uint64_t>(store + 0x18ULL, oent)) salt_hash_arr(oent, src_sid);
-            }
-
-            std::vector<uint64_t> gp(static_cast<size_t>(glen), 0ULL);
-            if (!cli.ReadRaw(garr + 0x20ULL, gp.data(), static_cast<uint32_t>(glen * 8))) continue;
-            for (int g = 0; g < glen; ++g) {
-                const uint64_t grp = byte_mem::Client::UntagUserPtr(gp[static_cast<size_t>(g)]);
-                if (!byte_mem::Client::IsLikelyUserPtr(grp)) continue;
-                int32_t gcnt = 0; uint32_t outer_k = 0;
-                cli.Read<int32_t>(grp + 0x28ULL, gcnt);
-                if (gcnt <= 0) continue;
-                if (is_loaded_cache) {
-                    cli.Read<uint32_t>(grp + 0x34ULL, outer_k);
-                    if (outer_k != wid) continue;
-                }
-                uint64_t ient = 0;
-                if (cli.Read<uint64_t>(grp + 0x18ULL, ient)) salt_hash_arr(ient, src_sid);
-            }
-        }
-    }
-
-    void UndoPairSwap(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, const ActivePairSwap& sw, bool flush_cache) {
+    void UndoPairSwap(const byte_mem::Client& cli, const ActivePairSwap& sw) {
         if (!cli.IsOpen() || catalog_pid <= 0 || cli.TargetPid() != catalog_pid) return;
         if (byte_mem::Client::IsLikelyUserPtr(sw.src_obj) && VerifyDictAlive(cli, sw.src_dict)) {
             cli.WriteRaw(sw.src_obj + 0x10ULL, &sw.src_dict, sizeof(sw.src_dict));
@@ -3613,12 +3550,11 @@ struct CopsSkinChangerState {
         if (byte_mem::Client::IsLikelyUserPtr(sw.tgt_obj) && VerifyDictAlive(cli, sw.tgt_dict)) {
             cli.WriteRaw(sw.tgt_obj + 0x10ULL, &sw.tgt_dict, sizeof(sw.tgt_dict));
         }
-        if (flush_cache) InvalidateSkinCaches(cli, co, sw.weapon_id, sw.src_sid);
     }
 
-    void Restore3DDicts(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, bool flush_cache) {
+    void Restore3DDicts(const byte_mem::Client& cli) {
         if (active_pairs.empty()) { swapped_3d_cnt = 0; return; }
-        for (const auto& kv : active_pairs) UndoPairSwap(cli, co, kv.second, flush_cache);
+        for (const auto& kv : active_pairs) UndoPairSwap(cli, kv.second);
         active_pairs.clear();
         swapped_3d_cnt = 0;
     }
@@ -3644,9 +3580,9 @@ struct CopsSkinChangerState {
 #endif
     }
 
-    void Restore(const byte_mem::Client& cli, const RuntimeCopsOffsets& co, bool flush_cache = false) {
+    void Restore(const byte_mem::Client& cli) {
         RestoreIconHook(cli);
-        Restore3DDicts(cli, co, flush_cache);
+        Restore3DDicts(cli);
         active_swaps = 0;
         synced_ver = 0;
         diag = "OFF";
@@ -3801,7 +3737,7 @@ struct CopsSkinChangerState {
         if (pid <= 0 || il2cpp_base == 0) return false;
         cached_il2cpp   = il2cpp_base;
         cached_il2cpp_e = il2cpp_end;
-        if (!active_pairs.empty() && catalog_pid == pid) Restore3DDicts(cli, co, false);
+        if (!active_pairs.empty() && catalog_pid == pid) Restore3DDicts(cli);
 
         std::vector<uint64_t> stores;
         if (!GetServiceLocatorStores(cli, co, il2cpp_base, il2cpp_end, stores)) {
@@ -4039,8 +3975,8 @@ struct CopsSkinChangerState {
         return out;
     }
 
-    // GC-Safe Bijective Pair-Swap + Live Mid-Match Cache Invalidation + Match-Exit Knife Teardown Guard!
-    void Sync3DPairs(const byte_mem::Client& cli, const RuntimeCopsOffsets& co,
+    // Pure GC-Safe Bijective O7C2FB33C1+0x10 Pair-Swap + Match-Exit Knife Teardown Guard (ZERO ServiceLocator key mutations!)
+    void Sync3DPairs(const byte_mem::Client& cli,
                      const std::unordered_map<uint32_t, uint32_t>& targets,
                      const std::unordered_map<uint32_t, uint32_t>& sources,
                      bool hold_knife_vanilla) {
@@ -4058,7 +3994,7 @@ struct CopsSkinChangerState {
 
             if (want_tgt == 0U || want_src == 0U || want_src == want_tgt ||
                 it->second.src_sid != want_src || it->second.tgt_sid != want_tgt) {
-                UndoPairSwap(cli, co, it->second, !guard_this);
+                UndoPairSwap(cli, it->second);
                 it = active_pairs.erase(it);
             } else {
                 ++it;
@@ -4098,7 +4034,6 @@ struct CopsSkinChangerState {
                 sw.src_dict  = src_d;
                 sw.tgt_dict  = tgt_d;
                 active_pairs[wid] = sw;
-                InvalidateSkinCaches(cli, co, wid, src_sid);
             }
         }
         swapped_3d_cnt = static_cast<int>(active_pairs.size());
@@ -4165,14 +4100,15 @@ struct CopsSkinChangerState {
         if (patched && ws.cops_pid != patched_pid) ClearForDeadProcess();
         if (catalog_pid > 0 && ws.cops_pid != catalog_pid) ClearForDeadProcess();
 
-        const bool match_alive = (ws.master_inst != 0 && ws.char_dict_mgr != 0 && ws.has_vp);
+        const bool match_alive    = (ws.master_inst != 0 && ws.char_dict_mgr != 0 && ws.has_vp);
+        const bool in_match_scene = (ws.master_inst != 0 && ws.char_dict_mgr != 0);
         const auto now_tp = std::chrono::steady_clock::now();
         bool guard_changed = false;
-        if (match_alive) {
+        if (in_match_scene) {
             was_in_match = true;
             if (knife_guard_on) { knife_guard_on = false; guard_changed = true; }
         } else if (was_in_match) {
-            // Match just ended / EXIT tapped -> immediately restore wid=103 (Knives) to vanilla while Match unloads & Lobby loads!
+            // Match scene truly destroyed (MasterSingleton + CharDictMgr == 0) -> restore wid=103 to vanilla during Lobby reload!
             was_in_match = false;
             if (active_pairs.count(103U)) {
                 knife_guard_on    = true;
@@ -4191,14 +4127,14 @@ struct CopsSkinChangerState {
                 g_eng.skin_sources.clear();
                 ++g_eng.skin_targets_ver;
             }
-            Restore3DDicts(cli, co, true);
+            Restore3DDicts(cli);
             active_swaps = 0;
             synced_ver = 0;
             SetToast("All skins reset");
         }
 
         if (ws.cops_pid <= 0 || ws.il2cpp_base == 0) {
-            if (patched || !active_pairs.empty()) Restore(cli, co, false);
+            if (patched || !active_pairs.empty()) Restore(cli);
             diag = "Waiting for game";
             return;
         }
@@ -4213,7 +4149,7 @@ struct CopsSkinChangerState {
         }
 
         if (!cfg.skin_enabled) {
-            if (patched || !active_pairs.empty()) Restore(cli, co, true);
+            if (patched || !active_pairs.empty()) Restore(cli);
             else diag = "OFF";
             return;
         }
@@ -4248,7 +4184,7 @@ struct CopsSkinChangerState {
             }
         }
         if (cur_ver != synced_ver || icon_state_changed || guard_changed) {
-            Sync3DPairs(cli, co, targets_copy, sources_copy, knife_guard_on);
+            Sync3DPairs(cli, targets_copy, sources_copy, knife_guard_on);
             if (patched) SyncIconRemapTable(cli, targets_copy, sources_copy);
             active_swaps = static_cast<int>(targets_copy.size());
             synced_ver   = cur_ver;
@@ -5587,7 +5523,7 @@ static void ReaderThreadMain() {
 
     // Automatic vanilla restoration on exit!
     sa_state.Restore(cli);
-    skin_state.Restore(cli, co, false);
+    skin_state.Restore(cli);
 }
 
 // =========================================================================
@@ -6744,7 +6680,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                 g_eng.dragging_menu = false;
             }
         }
-        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.7", true);
+        DrawUiText(dl, ImVec2(pos.x + 18.0f * S, pos.y + 17.0f * S), 16.0f * S, ink, "STUDIO · 3.8", true);
 
         static const char* kTabs[6] = { "Home", "Visuals", "Combat", "Radar", "Skins", "Settings" };
         const float tabGap = 4.0f * S;
@@ -7200,7 +7136,7 @@ static void DrawDynamicIslandAndMenu(OverlayConfig& cfg, const WorldSnapshot& ws
                     const ImVec2 csz = CalcTextSz(cntb, 12.0f * S, false);
                     DrawUiText(rd, ImVec2(rh0.x + rw - csz.x - 4.0f * S, rh0.y + 2.0f * S), 12.0f * S, muted, cntb, false);
                     ImGui::Dummy(ImVec2(1, 20.0f * S));
-                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 11.4f * S, muted, "Applies on next buy or respawn.", false);
+                    DrawUiText(rd, ImGui::GetCursorScreenPos(), 11.4f * S, muted, "Pick in Lobby before joining match.", false);
                     ImGui::Dummy(ImVec2(1, 16.0f * S));
 
                     // Clean 1-row Rarity Tier Filter Bar (All | T7 | T6 | T5 | T4-1)
