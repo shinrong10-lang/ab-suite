@@ -377,6 +377,8 @@ struct WorldSnapshot {
     float local_max_hp = 0.0f;
     float local_stam = 0.0f;
     int levels_total = 0;
+    int drop_boss_only = 0, drop_dead = 0, drop_dist = 0, drop_root = 0;
+    bool cfg_boss_only = false;
     std::vector<std::string> nearby_actors_diag;
     std::vector<std::pair<std::string, int>> sample_classes;
     std::vector<EntitySnap> entities;
@@ -918,6 +920,8 @@ static std::string FormatMhoLabel(const std::string& cls, bool is_monster) {
         if (lo.find("xiaozeilong") != std::string::npos) return "Jagras";
         if (lo.find("manelong") != std::string::npos) return "Anjanath";
         if (lo.find("shicaolong") != std::string::npos) return "Aptonoth";
+        if (lo.find("ciguantulong") != std::string::npos) return (lo.find("_rgz") != std::string::npos) ? "Radiant Kestodon (F)" : "Kestodon (F)";
+        if (lo.find("xiongguangtulong") != std::string::npos) return (lo.find("_rgz") != std::string::npos) ? "Radiant Kestodon (M)" : "Kestodon (M)";
         if (lo.find("baoyilong_rgz") != std::string::npos) return "Radiant Kestodon";
         if (lo.find("baoyilong") != std::string::npos) return "Kestodon";
         if (lo.find("ironhelmcrab") != std::string::npos) return "Hermitaur";
@@ -1491,13 +1495,14 @@ static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
     auto write_to = [&](const std::string& path) -> bool {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
-        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.3) ===\n");
+        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.4) ===\n");
         std::fprintf(f, "PID=%d Map=%s INI=%d GW=%s Cam=%d FOV=%.1f Cbt=%s\n",
                      ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.gw_diag.c_str(),
                      ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cbt_diag.c_str());
         std::fprintf(f, "Local: Pos=(%.1f,%.1f,%.1f) HP=%.0f/%.0f Stam=%.0f BaseAtk=%.1f CurAtk=%.1f Def=%.1f\n",
                      ws.local_pos.x, ws.local_pos.y, ws.local_pos.z,
                      ws.local_hp, ws.local_max_hp, ws.local_stam, ws.local_base_atk, ws.local_atk, ws.local_def);
+        std::fprintf(f, "Filter: BossOnly=%d | Drops: bossOnly=%d dead=%d dist=%d root=%d\n", ws.cfg_boss_only ? 1 : 0, ws.drop_boss_only, ws.drop_dead, ws.drop_dist, ws.drop_root);
         std::fprintf(f, "Counts: Levels=%d/%d Total=%d Boss=%d Small=%d Loot=%d\n",
                      ws.levels_scanned, ws.levels_total, ws.total_actors, ws.count_boss, ws.count_small, ws.count_loot);
         if (!ws.nearby_actors_diag.empty()) {
@@ -1830,16 +1835,17 @@ static void ReaderThreadMain() {
                                         rlo.find("jiaolong") != std::string::npos ||
                                         rlo.find("leilanglong") != std::string::npos ||
                                         rlo.find("xunlong") != std::string::npos;
+                                    ws.cfg_boss_only = cfg.esp_boss_only;
                                     const bool boss = (is_boss == 1U) || known_boss;
-                                    if (cfg.esp_boss_only && !boss) continue;
+                                    if (cfg.esp_boss_only && !boss) { ws.drop_boss_only++; continue; }
 
                                     uint64_t rt = 0;
                                     Vec3d pos{};
                                     if (!cli.Read<uint64_t>(ap + ro.actor_root_comp, rt) ||
-                                        !ReadSceneLoc(cli, rt, ro.scene_rel_loc, ro.lwc_double, pos)) continue;
+                                        !ReadSceneLoc(cli, rt, ro.scene_rel_loc, ro.lwc_double, pos)) { ws.drop_root++; continue; }
                                     const double dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                     const float dm = static_cast<float>(std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01);
-                                    if (dm < 0.5f || dm > cfg.monster_max_dist) continue;
+                                    if (dm < 0.5f || dm > cfg.monster_max_dist) { ws.drop_dist++; continue; }
 
                                     EntitySnap es{};
                                     es.actor = ap;
@@ -1859,7 +1865,7 @@ static void ReaderThreadMain() {
                                         cli.Read<float>(ab + ro.idx_max_mon_stam * 4ULL, es.max_stamina);
                                     }
                                     // Skip confirmed dead monsters
-                                    if (es.max_hp > 1.0f && es.hp <= 0.1f) continue;
+                                    if (es.max_hp > 1.0f && es.hp <= 0.1f) { ws.drop_dead++; continue; }
 
                                     uint64_t msv = 0;
                                     if (cli.Read<uint64_t>(ap + ro.mon_state_view, msv) && IsValidPtr(msv)) {
@@ -2213,7 +2219,7 @@ static void RenderMhoEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, floa
 
     if (!cfg.menu_open && cfg.esp_enabled && cfg.esp_count && ws.gworld != 0) {
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "BOSS %d  |  SMALL %d  |  LOOT %d", ws.count_boss, ws.count_small, ws.count_loot);
+        std::snprintf(buf, sizeof(buf), cfg.esp_boss_only ? "BOSS ONLY %d  |  LOOT %d" : "BOSS %d  |  SMALL %d  |  LOOT %d", ws.count_boss, cfg.esp_boss_only ? ws.count_loot : ws.count_small, ws.count_loot);
         const float px = 14.5f * uiScale;
         const ImVec2 ts = CalcFontSz(buf, px, true);
         const float pw = ts.x + 26.0f * uiScale, ph = 34.0f * uiScale;
@@ -2574,7 +2580,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         // Right version badge
         {
-            const char* ver = "STUDIO · 1.3";
+            const char* ver = "STUDIO · 1.4";
             const ImVec2 bsz = CalcFontSz(ver, 11.8f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 16.0f * S, topMidY - bsz.y * 0.5f), 11.8f * S, muted, ver, true);
         }
