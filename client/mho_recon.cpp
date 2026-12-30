@@ -1,13 +1,13 @@
-// BYTE Engineering — Monster Hunter Outlanders (UE5.5 ARM64) Read-Only Recon & Class Dumper v1.0
+// BYTE Engineering — Monster Hunter Outlanders (UE5.5 ARM64) Read-Only Recon & Class Dumper v1.1
 // Target  : com.garena.game.mho (libUnreal.so + libanogs.so)
 // Strictly 100% READ-ONLY (BYTE_IOC_INFO / BYTE_IOC_READ / BYTE_IOC_BATCH_READ only — zero writes, zero .text patches).
-// Discovers:
-//   1) Real libUnreal.so base (skips orphan ACE/linker slices) + ELF PT_LOAD .bss vault
-//   2) FNamePool, GUObjectArray, UObject header, GWorld (with GUObjectArray fallback)
-//   3) UE5.5 LWC precision auto-detect (double vs float for Camera POV & SceneComponent::RelativeLocation)
-//   4) Dynamic UE5 FField + SuperStruct reflection calibration
-//   5) Live PersistentLevel Actor Census (Monsters, Gathering Nodes, Companions, Adventurers)
-//   6) LocalPawn & Monster Combat/GAS/AttributeSet/Weapon/PartHP live values & reflected field dump
+// v1.1 Upgrades (based on live Forest_WP v1.0 dump):
+//   - Wide UE5.5 UStruct/FField/FProperty auto-calibrator (handles swapped FField fields, wider offsets, UProperty fallback,
+//     and raw UClass("Actor") hex dump if calibration ever misses)
+//   - Reflection-independent live pointer scans on PlayerController -> LocalPawn / PlayerCameraManager / PlayerState
+//   - Value-signature CameraCachePrivate.POV scanner (UE5.5 double LWC + float32) & LocalPawn RootComponent/RelLoc lock
+//   - Follows MHMonsterController_C -> Pawn so even pinyin-named monsters (BP_Xiaozeilong_C, BP_IronHelmcrab_C, bosses) are inspected
+//   - Dumps live LocalPawn, PlayerState, Monster, and GAS/AbilitySystem/AttributeSet/Weapon/Damage/PartHP values
 
 #include <algorithm>
 #include <array>
@@ -118,8 +118,6 @@ struct ReflectedProp {
 struct ReconState {
     std::string pkg = "com.garena.game.mho";
     std::string mod_name = "libUnreal.so";
-    std::string game_ver = "unknown";
-    std::string ver_code = "0";
     std::string map_name = "unknown";
 
     uint64_t rva_fname_cur = 0;
@@ -133,41 +131,45 @@ struct ReconState {
     uint32_t uobj_chunk_sz = 65536;
     uint32_t uobj_stride = 24;
     uint64_t uobj_cls = 0x10;
-    uint64_t uobj_name = 0x18;
-    uint64_t uobj_outer = 0x20;
+    uint64_t uobj_name = 0x20;
+    uint64_t uobj_outer = 0x18;
 
     uint64_t rva_gworld = 0;
     bool gworld_from_bss = false;
     bool lwc_double = true;
 
+    // Reflection layout (auto-calibrated)
     uint32_t ref_super = 0x40;
     uint32_t ref_child_props = 0x50;
     uint32_t ref_ff_class = 0x08;
+    uint32_t ref_ff_cls_name = 0x00;
     uint32_t ref_ff_next = 0x20;
     uint32_t ref_ff_name = 0x28;
     uint32_t ref_fp_offset = 0x4C;
     uint32_t ref_fp_bool_mask = 0x7A;
+    bool refl_is_uprop = false;
     bool refl_ok = false;
 
     uint64_t world_persistent_lvl = 0x30;
-    uint64_t world_levels = 0x170;
-    uint64_t world_game_state = 0x158;
-    uint64_t world_owning_gi = 0x1B8;
-    uint64_t level_actors = 0x98;
+    uint64_t world_levels = 0x188;
+    uint64_t world_game_state = 0x170;
+    uint64_t world_owning_gi = 0x1F8;
+    uint64_t level_actors = 0xA0;
     uint64_t gi_local_players = 0x38;
     uint64_t lp_player_controller = 0x30;
-    uint64_t pc_ack_pawn = 0x338;
-    uint64_t pc_cam_mgr = 0x348;
+    uint64_t pc_ack_pawn = 0;
+    uint64_t pc_cam_mgr = 0;
+    uint64_t pc_player_state = 0;
     uint64_t cam_pov_primary = 0;
     uint64_t cam_pov_fallback = 0;
     uint64_t pov_fov_off = 0x30;
-    uint64_t actor_root_comp = 0x198;
-    uint64_t scene_rel_loc = 0x128;
-    uint64_t scene_rel_rot = 0x140;
-    uint64_t char_mesh = 0x318;
-    uint64_t gs_player_array = 0x2A8;
-    uint64_t ps_pawn = 0x308;
-    uint64_t ps_name = 0x328;
+    uint64_t actor_root_comp = 0;
+    uint64_t scene_rel_loc = 0;
+    uint64_t scene_rel_rot = 0;
+    uint64_t char_mesh = 0;
+    uint64_t gs_player_array = 0;
+    uint64_t ps_pawn = 0;
+    uint64_t ps_name = 0;
     uint64_t skm_asset = 0;
 };
 
@@ -297,20 +299,6 @@ static void AttachElfPtLoadBss(const byte_mem::Client& cli,
                                uint32_t page_size,
                                ModuleCluster& mc,
                                DualLog& log) {
-    // Log the next 6 mappings after file_end so .bss layout is always visible in the report
-    int shown = 0;
-    for (const auto& m : all_maps) {
-        if (m.start >= mc.file_end && shown < 6) {
-            log.Printf("  [Post-File Map] %s 0x%016llx-0x%016llx (%.2f MB) %s\n",
-                       m.perms.c_str(),
-                       static_cast<unsigned long long>(m.start),
-                       static_cast<unsigned long long>(m.end),
-                       static_cast<double>(m.Size()) / 1048576.0,
-                       m.path.empty() ? "<anon>" : m.path.c_str());
-            shown++;
-        }
-    }
-
     bool attached_any = false;
     Elf64_Ehdr ehdr{};
     const bool ehdr_ok = (cli.Read<Elf64_Ehdr>(mc.base, ehdr) ||
@@ -333,7 +321,6 @@ static void AttachElfPtLoadBss(const byte_mem::Client& cli,
                 const uint64_t s = (mc.base + ph.p_vaddr + ph.p_filesz + mask) & ~mask;
                 const uint64_t e = (mc.base + ph.p_vaddr + ph.p_memsz + mask) & ~mask;
                 if (e <= s || (e - s) > (192ULL << 20)) continue;
-
                 bool covered = false;
                 for (const auto& ex : mc.writable_segs) {
                     if (ex.start <= s && ex.end >= e) { covered = true; break; }
@@ -364,10 +351,6 @@ static void AttachElfPtLoadBss(const byte_mem::Client& cli,
             cursor = m.end;
             if (m.end > mc.bss_end) mc.bss_end = m.end;
             added += m.Size();
-            log.Printf("  [MAPS .bss FALLBACK] %s 0x%016llx - 0x%016llx (%.2f MB)\n",
-                       m.perms.c_str(), static_cast<unsigned long long>(m.start),
-                       static_cast<unsigned long long>(m.end),
-                       static_cast<double>(m.Size()) / 1048576.0);
         }
     }
 }
@@ -790,7 +773,9 @@ struct LiveWorldCtx {
     uint64_t level = 0;
     uint64_t game_state = 0;
     uint64_t pc = 0;
+    uint64_t local_ps = 0;
     uint64_t local_pawn = 0;
+    uint64_t local_root = 0;
     uint64_t cam_mgr = 0;
     Vec3d cam_loc{};
     Vec3d cam_rot{};
@@ -830,7 +815,7 @@ static int ScoreAndInspectWorld(const byte_mem::Client& cli, DynamicFNameResolve
                     for (uint64_t p : sa) if (IsHeapPtr(p, mod_base, mod_end)) vo++;
                     return vo >= 2;
                 };
-                for (uint32_t ao : {0x98U, 0xA0U, 0xA8U, 0xB0U, 0x90U, 0x88U, 0xB8U, 0xC0U}) {
+                for (uint32_t ao : {0xA0U, 0x98U, 0xA8U, 0xB0U, 0x90U, 0x88U, 0xB8U, 0xC0U}) {
                     if (try_ao(ao)) { act_off = ao; sc += 100; break; }
                 }
                 if (!act_off) {
@@ -973,12 +958,168 @@ static void DiscoverGWorld(const byte_mem::Client& cli, DynamicFNameResolver& fn
 }
 
 // ============================================================================
-// UE5.5 FField + SuperStruct Reflection
+// Wide Self-Calibrating UE5.5 Reflection Engine (with Raw Fallback Diagnostics)
 // ============================================================================
+static bool CalibrateUe5Reflection(const byte_mem::Client& cli, DynamicFNameResolver& fn,
+                                   uint64_t cls_actor, uint64_t mod_base, uint64_t mod_end,
+                                   ReconState& st, DualLog& log) {
+    uint8_t abuf[0xC0] = {};
+    if (!cli.ReadRaw(cls_actor, abuf, sizeof(abuf))) return false;
+
+    // 1. Find UStruct::SuperStruct (ptr whose ObjName == "Object")
+    bool found_super = false;
+    for (uint32_t soff = 0x28U; soff + 8U <= sizeof(abuf); soff += 8U) {
+        uint64_t p = 0; std::memcpy(&p, abuf + soff, 8);
+        if (!IsHeapPtr(p, mod_base, mod_end)) continue;
+        if (ObjName(cli, fn, byte_mem::Client::UntagUserPtr(p), st.uobj_name) == "Object") {
+            st.ref_super = soff;
+            found_super = true;
+            break;
+        }
+    }
+
+    // 2. Scan ALL valid heap pointers in UClass("Actor") +0x28..+0xB8 for ChildProperties (FField* OR UField*)
+    static const std::set<std::string> kActorProps = {
+        "RootComponent", "Owner", "Instigator", "bHidden", "RemoteRole", "Role",
+        "CustomTimeDilation", "InputComponent", "PrimaryActorTick", "Children", "Tags"
+    };
+
+    for (uint32_t cpo = 0x28U; cpo + 8U <= sizeof(abuf); cpo += 8U) {
+        if (found_super && cpo == st.ref_super) continue;
+        uint64_t head = 0; std::memcpy(&head, abuf + cpo, 8);
+        if (!IsHeapPtr(head, mod_base, mod_end)) continue;
+        head = byte_mem::Client::UntagUserPtr(head);
+
+        // Read first node to check if it's a linked list of FField (or UField)
+        uint8_t n0[0x90] = {};
+        if (!cli.ReadRaw(head, n0, sizeof(n0))) continue;
+
+        for (uint32_t no = 0x08U; no <= 0x40U; no += 8U) {
+            uint64_t nxt0 = 0; std::memcpy(&nxt0, n0 + no, 8);
+            if (!IsHeapPtr(nxt0, mod_base, mod_end) || byte_mem::Client::UntagUserPtr(nxt0) == head) continue;
+
+            for (uint32_t mo = 0x08U; mo <= 0x48U; mo += 4U) {
+                if (mo == no || mo == no + 4U) continue;
+                uint64_t cur = head;
+                std::set<uint64_t> seen;
+                int valid_names = 0;
+                int actor_hits = 0;
+                uint64_t root_node = 0;
+                uint64_t owner_node = 0;
+                uint64_t bhid_node = 0;
+
+                for (int step = 0; step < 512 && IsHeapPtr(cur, mod_base, mod_end) && seen.insert(cur).second; ++step) {
+                    uint8_t nb[0x90] = {};
+                    if (!cli.ReadRaw(cur, nb, sizeof(nb))) break;
+                    uint32_t fi = 0; std::memcpy(&fi, nb + mo, 4);
+                    const std::string nm = fn.Get(cli, fi);
+                    if (!nm.empty() && nm != "None" && nm.size() <= 64) {
+                        valid_names++;
+                        if (kActorProps.count(nm)) actor_hits++;
+                        if (nm == "RootComponent" && !root_node) root_node = cur;
+                        else if (nm == "Owner" && !owner_node) owner_node = cur;
+                        else if (nm == "bHidden" && !bhid_node) bhid_node = cur;
+                    }
+                    uint64_t nxt = 0; std::memcpy(&nxt, nb + no, 8);
+                    cur = byte_mem::Client::UntagUserPtr(nxt);
+                    if (step >= 12 && valid_names < 3) break;
+                }
+
+                if (actor_hits >= 2 && (root_node != 0 || owner_node != 0)) {
+                    const uint64_t probe_node = root_node ? root_node : owner_node;
+                    uint8_t rb[0x98] = {};
+                    uint8_t ob[0x98] = {};
+                    cli.ReadRaw(probe_node, rb, sizeof(rb));
+                    if (owner_node) cli.ReadRaw(owner_node, ob, sizeof(ob));
+
+                    // Find FProperty::Offset_Internal across 0x30..0x80 (step 4)
+                    uint32_t best_oo = 0;
+                    for (uint32_t oo = 0x30U; oo <= 0x80U; oo += 4U) {
+                        if (oo == no || oo == mo) continue;
+                        uint32_t vr = 0; std::memcpy(&vr, rb + oo, 4);
+                        if (vr < 0x40U || vr > 0x400U || (vr & 7U) != 0U) continue;
+                        if (root_node && owner_node && root_node != owner_node) {
+                            uint32_t vo = 0; std::memcpy(&vo, ob + oo, 4);
+                            if (vo < 0x40U || vo > 0x400U || (vo & 7U) != 0U || vo == vr) continue;
+                        }
+                        best_oo = oo;
+                        break;
+                    }
+
+                    if (best_oo != 0) {
+                        st.ref_child_props = cpo;
+                        st.ref_ff_next = no;
+                        st.ref_ff_name = mo;
+                        st.ref_fp_offset = best_oo;
+                        st.refl_is_uprop = (mo == static_cast<uint32_t>(st.uobj_name));
+
+                        // Calibrate FField::ClassPrivate (or UObject::ClassPrivate) resolving "ObjectProperty"
+                        for (uint32_t co = 0x00U; co <= 0x38U; co += 8U) {
+                            if (co == no || co == mo) continue;
+                            uint64_t fc = 0; std::memcpy(&fc, rb + co, 8);
+                            fc = byte_mem::Client::UntagUserPtr(fc);
+                            if (!IsValidPtr(fc)) continue;
+                            for (uint32_t cno : {0x00U, 0x08U, static_cast<uint32_t>(st.uobj_name)}) {
+                                uint32_t tf = 0;
+                                if (cli.Read<uint32_t>(fc + cno, tf) && fn.Get(cli, tf) == "ObjectProperty") {
+                                    st.ref_ff_class = co;
+                                    st.ref_ff_cls_name = cno;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (bhid_node) {
+                            uint8_t bb[0x98] = {};
+                            if (cli.ReadRaw(bhid_node, bb, sizeof(bb))) {
+                                for (uint32_t bo = 0x60U; bo < 0x90U; ++bo) {
+                                    const uint8_t fsz = bb[bo - 2U];
+                                    const uint8_t msk = bb[bo];
+                                    if (fsz == 1U && msk != 0U && (msk & (msk - 1U)) == 0U) {
+                                        st.ref_fp_bool_mask = bo; break;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (root_node) {
+                            uint32_t rv = 0; std::memcpy(&rv, rb + best_oo, 4);
+                            st.actor_root_comp = rv;
+                        }
+                        st.refl_ok = true;
+                        log.Printf("[OK] UE5 Reflection: Super=+0x%X(%d) ChildProps=+0x%X FCls=+0x%X(cn=+0x%X) Next=+0x%X Name=+0x%X Off=+0x%X BoolMask=+0x%X (hits=%d, Root=+0x%llX)\n",
+                                   st.ref_super, found_super ? 1 : 0, st.ref_child_props,
+                                   st.ref_ff_class, st.ref_ff_cls_name, st.ref_ff_next,
+                                   st.ref_ff_name, st.ref_fp_offset, st.ref_fp_bool_mask,
+                                   actor_hits, static_cast<unsigned long long>(st.actor_root_comp));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Diagnostic raw dump of UClass("Actor") so we can see exact layout if calibration fails
+    log.Printf("[WARN] UE5 Reflection auto-calibration missed. Dumping UClass(Actor) @ 0x%llx (+0x00..+0xB0):\n",
+               static_cast<unsigned long long>(cls_actor));
+    for (uint32_t o = 0; o + 16U <= sizeof(abuf); o += 16U) {
+        uint64_t q0 = 0, q1 = 0;
+        std::memcpy(&q0, abuf + o, 8);
+        std::memcpy(&q1, abuf + o + 8, 8);
+        std::string n0 = IsHeapPtr(q0, mod_base, mod_end) ? ("[" + ObjName(cli, fn, q0, st.uobj_name) + "]") : "";
+        std::string n1 = IsHeapPtr(q1, mod_base, mod_end) ? ("[" + ObjName(cli, fn, q1, st.uobj_name) + "]") : "";
+        log.Printf("  +0x%02X: %016llx %-18s | %016llx %s\n",
+                   o, static_cast<unsigned long long>(q0), n0.c_str(),
+                   static_cast<unsigned long long>(q1), n1.c_str());
+    }
+    return false;
+}
+
 static std::vector<ReflectedProp> CollectClassProps(const byte_mem::Client& cli, DynamicFNameResolver& fn,
                                                     uint64_t cls_ptr, const ReconState& st,
                                                     bool walk_super = true, int max_depth = 12) {
     std::vector<ReflectedProp> out;
+    if (!st.refl_ok) return out;
     std::set<std::string> seen_names;
     std::set<uint64_t> seen_cls;
     uint64_t cur_cls = byte_mem::Client::UntagUserPtr(cls_ptr);
@@ -992,7 +1133,7 @@ static std::vector<ReflectedProp> CollectClassProps(const byte_mem::Client& cli,
             uint64_t cur = byte_mem::Client::UntagUserPtr(head);
             std::set<uint64_t> seen_f;
             for (int step = 0; step < 1024 && IsValidPtr(cur) && seen_f.insert(cur).second; ++step) {
-                uint8_t buf[0x88] = {};
+                uint8_t buf[0x98] = {};
                 if (!cli.ReadRaw(cur, buf, sizeof(buf))) break;
                 uint64_t fcls = 0, nxt = 0;
                 uint32_t fi = 0, poff = 0;
@@ -1010,7 +1151,7 @@ static std::vector<ReflectedProp> CollectClassProps(const byte_mem::Client& cli,
                     fcls = byte_mem::Client::UntagUserPtr(fcls);
                     if (IsValidPtr(fcls)) {
                         uint32_t tf = 0;
-                        if (cli.Read<uint32_t>(fcls, tf)) rp.type = fn.Get(cli, tf);
+                        if (cli.Read<uint32_t>(fcls + st.ref_ff_cls_name, tf)) rp.type = fn.Get(cli, tf);
                     }
                     out.push_back(std::move(rp));
                 }
@@ -1034,7 +1175,6 @@ static bool FindPropOff(const std::vector<ReflectedProp>& props, const char* nam
 
 static bool ProbePovAt(const byte_mem::Client& cli, uint64_t cam_mgr, uint64_t pov_off,
                        bool& out_is_double, Vec3d& out_loc, Vec3d& out_rot, float& out_fov) {
-    // Try UE5.5 LWC double (Location 24B + Rotation 24B + FOV float @ +0x30) FIRST
     uint8_t raw[0x38] = {};
     if (!cli.ReadRaw(cam_mgr + pov_off, raw, sizeof(raw))) return false;
     {
@@ -1045,7 +1185,7 @@ static bool ProbePovAt(const byte_mem::Client& cli, uint64_t cam_mgr, uint64_t p
         bool fin = std::isfinite(fov);
         for (double v : d) if (!std::isfinite(v)) fin = false;
         const double lmag = std::fabs(d[0]) + std::fabs(d[1]) + std::fabs(d[2]);
-        if (fin && lmag >= 5.0 && lmag <= 5e8 &&
+        if (fin && lmag >= 50.0 && lmag <= 5e8 &&
             std::fabs(d[3]) <= 360.5 && std::fabs(d[4]) <= 360.5 && std::fabs(d[5]) <= 360.5 &&
             fov >= 20.0f && fov <= 140.0f) {
             out_is_double = true;
@@ -1055,14 +1195,13 @@ static bool ProbePovAt(const byte_mem::Client& cli, uint64_t cam_mgr, uint64_t p
             return true;
         }
     }
-    // Fallback: 32-bit float FMinimalViewInfo (Location 12B + Rotation 12B + FOV @ +0x18)
     {
         float f[7] = {};
         std::memcpy(f, raw, 28);
         bool fin = true;
         for (float v : f) if (!std::isfinite(v)) fin = false;
         const float lmag = std::fabs(f[0]) + std::fabs(f[1]) + std::fabs(f[2]);
-        if (fin && lmag >= 5.0f && lmag <= 5e7f &&
+        if (fin && lmag >= 50.0f && lmag <= 5e7f &&
             std::fabs(f[3]) <= 360.5f && std::fabs(f[4]) <= 360.5f && std::fabs(f[5]) <= 360.5f &&
             f[6] >= 20.0f && f[6] <= 140.0f) {
             out_is_double = false;
@@ -1076,20 +1215,22 @@ static bool ProbePovAt(const byte_mem::Client& cli, uint64_t cam_mgr, uint64_t p
 }
 
 static bool ReadSceneLoc(const byte_mem::Client& cli, uint64_t root, uint64_t loc_off, bool is_double, Vec3d& out) {
-    if (!IsValidPtr(root)) return false;
+    if (!IsValidPtr(root) || loc_off == 0) return false;
     root = byte_mem::Client::UntagUserPtr(root);
     if (is_double) {
         double d[3] = {};
         if (!cli.ReadRaw(root + loc_off, d, sizeof(d))) return false;
         if (!std::isfinite(d[0]) || !std::isfinite(d[1]) || !std::isfinite(d[2])) return false;
-        if (std::fabs(d[0]) + std::fabs(d[1]) + std::fabs(d[2]) < 1.0) return false;
+        const double mag = std::fabs(d[0]) + std::fabs(d[1]) + std::fabs(d[2]);
+        if (mag < 1.0 || mag > 5e8) return false;
         out = { d[0], d[1], d[2] };
         return true;
     } else {
         float f[3] = {};
         if (!cli.ReadRaw(root + loc_off, f, sizeof(f))) return false;
         if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2])) return false;
-        if (std::fabs(f[0]) + std::fabs(f[1]) + std::fabs(f[2]) < 1.0f) return false;
+        const float mag = std::fabs(f[0]) + std::fabs(f[1]) + std::fabs(f[2]);
+        if (mag < 1.0f || mag > 5e7f) return false;
         out = { f[0], f[1], f[2] };
         return true;
     }
@@ -1097,8 +1238,8 @@ static bool ReadSceneLoc(const byte_mem::Client& cli, uint64_t root, uint64_t lo
 
 static void DumpLiveComponentStats(const byte_mem::Client& cli, DynamicFNameResolver& fn,
                                    uint64_t obj_ptr, const std::string& tag,
-                                   const ReconState& st, DualLog& log) {
-    if (!IsValidPtr(obj_ptr)) return;
+                                   const ReconState& st, DualLog& log, int depth = 0) {
+    if (!IsValidPtr(obj_ptr) || depth > 2) return;
     obj_ptr = byte_mem::Client::UntagUserPtr(obj_ptr);
     const uint64_t cls = ObjClass(cli, obj_ptr, st.uobj_cls);
     if (!IsValidPtr(cls)) return;
@@ -1109,56 +1250,69 @@ static void DumpLiveComponentStats(const byte_mem::Client& cli, DynamicFNameReso
 
     int printed = 0;
     for (const auto& p : props) {
-        if (printed >= 45) break;
+        if (printed >= 50) break;
         if (p.type == "FloatProperty") {
             float v = 0.0f;
             if (cli.Read<float>(obj_ptr + p.offset, v) && std::isfinite(v)) {
-                log.Printf("      +0x%04X %-34s (float)  = %.4f\n", p.offset, p.name.c_str(), v);
+                log.Printf("      +0x%04X %-36s (float)  = %.4f\n", p.offset, p.name.c_str(), v);
                 printed++;
             }
         } else if (p.type == "DoubleProperty") {
             double v = 0.0;
             if (cli.Read<double>(obj_ptr + p.offset, v) && std::isfinite(v)) {
-                log.Printf("      +0x%04X %-34s (double) = %.4f\n", p.offset, p.name.c_str(), v);
+                log.Printf("      +0x%04X %-36s (double) = %.4f\n", p.offset, p.name.c_str(), v);
                 printed++;
             }
         } else if (p.type == "IntProperty") {
             int32_t v = 0;
             if (cli.Read<int32_t>(obj_ptr + p.offset, v)) {
-                log.Printf("      +0x%04X %-34s (int32)  = %d\n", p.offset, p.name.c_str(), v);
+                log.Printf("      +0x%04X %-36s (int32)  = %d\n", p.offset, p.name.c_str(), v);
                 printed++;
             }
         } else if (p.type == "StructProperty") {
-            // Probe UE5 GAS FGameplayAttributeData: +0x00 vtable(8B), +0x08 BaseValue(float), +0x0C CurrentValue(float)
             float vals[4] = {};
             if (cli.ReadRaw(obj_ptr + p.offset, vals, sizeof(vals))) {
                 const bool gas_ok = std::isfinite(vals[2]) && std::isfinite(vals[3]) &&
                                     (std::fabs(vals[2]) > 0.0001f || std::fabs(vals[3]) > 0.0001f) &&
                                     std::fabs(vals[2]) < 1e7f && std::fabs(vals[3]) < 1e7f;
                 if (gas_ok) {
-                    log.Printf("      +0x%04X %-34s (Struct/GAS?) Base=%.3f Cur=%.3f\n",
+                    log.Printf("      +0x%04X %-36s (GAS?)   Base=%.3f Cur=%.3f\n",
                                p.offset, p.name.c_str(), vals[2], vals[3]);
                     printed++;
                 }
             }
-        } else if (p.type == "ArrayProperty" &&
-                   (ToLowerStr(p.name).find("attribute") != std::string::npos ||
-                    ToLowerStr(p.name).find("stat") != std::string::npos ||
-                    ToLowerStr(p.name).find("part") != std::string::npos)) {
-            struct { uint64_t data; int32_t cnt; int32_t mx; } arr{};
-            if (cli.Read(obj_ptr + p.offset, arr)) {
-                log.Printf("      +0x%04X %-34s (TArray) cnt=%d data=0x%llx\n",
-                           p.offset, p.name.c_str(), arr.cnt,
-                           static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(arr.data)));
-                printed++;
-                // If SpawnedAttributes (TArray<UAttributeSet*>), inspect up to 6 live UAttributeSet* entries!
-                if (p.name.find("Attribute") != std::string::npos && IsValidPtr(arr.data) && arr.cnt > 0 && arr.cnt <= 32) {
-                    const int n = std::min<int>(arr.cnt, 6);
-                    uint64_t ptrs[6] = {};
-                    if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(arr.data), ptrs, static_cast<uint32_t>(n * 8))) {
-                        for (int k = 0; k < n; ++k) {
-                            if (IsValidPtr(ptrs[k])) {
-                                DumpLiveComponentStats(cli, fn, ptrs[k], tag + "::Attr[" + std::to_string(k) + "]", st, log);
+        } else if (p.type == "ObjectProperty" && depth < 1) {
+            const std::string plo = ToLowerStr(p.name);
+            if (plo.find("attr") != std::string::npos || plo.find("stat") != std::string::npos ||
+                plo.find("hp") != std::string::npos || plo.find("health") != std::string::npos ||
+                plo.find("damage") != std::string::npos || plo.find("dmg") != std::string::npos ||
+                plo.find("atk") != std::string::npos || plo.find("weapon") != std::string::npos ||
+                plo.find("part") != std::string::npos || plo.find("combat") != std::string::npos) {
+                uint64_t sub = 0;
+                if (cli.Read<uint64_t>(obj_ptr + p.offset, sub) && IsValidPtr(sub)) {
+                    DumpLiveComponentStats(cli, fn, sub, tag + "." + p.name, st, log, depth + 1);
+                    printed++;
+                }
+            }
+        } else if (p.type == "ArrayProperty") {
+            const std::string plo = ToLowerStr(p.name);
+            if (plo.find("attribute") != std::string::npos || plo.find("stat") != std::string::npos ||
+                plo.find("part") != std::string::npos || plo.find("buff") != std::string::npos ||
+                plo.find("weapon") != std::string::npos || plo.find("damage") != std::string::npos) {
+                struct { uint64_t data; int32_t cnt; int32_t mx; } arr{};
+                if (cli.Read(obj_ptr + p.offset, arr)) {
+                    log.Printf("      +0x%04X %-36s (TArray) cnt=%d data=0x%llx\n",
+                               p.offset, p.name.c_str(), arr.cnt,
+                               static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(arr.data)));
+                    printed++;
+                    if (plo.find("attribute") != std::string::npos && IsValidPtr(arr.data) && arr.cnt > 0 && arr.cnt <= 32) {
+                        const int n = std::min<int>(arr.cnt, 8);
+                        uint64_t ptrs[8] = {};
+                        if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(arr.data), ptrs, static_cast<uint32_t>(n * 8))) {
+                            for (int k = 0; k < n; ++k) {
+                                if (IsValidPtr(ptrs[k])) {
+                                    DumpLiveComponentStats(cli, fn, ptrs[k], tag + "::Attr[" + std::to_string(k) + "]", st, log, depth + 1);
+                                }
                             }
                         }
                     }
@@ -1173,13 +1327,14 @@ static bool IsInterestingMhoClass(const std::string& nm) {
     if (lo.find("widget") != std::string::npos || lo.find("anim") != std::string::npos ||
         lo.find("sound") != std::string::npos || lo.find("audio") != std::string::npos ||
         lo.find("niagara") != std::string::npos || lo.find("particle") != std::string::npos ||
-        lo.find("material") != std::string::npos || lo.find("ui_") != std::string::npos) {
+        lo.find("material") != std::string::npos || lo.find("ui_") != std::string::npos ||
+        lo.find("widget") != std::string::npos) {
         return false;
     }
     static const char* kKeys[] = {
-        "attributeset", "abilitysystem", "monster", "enemy", "boss", "hunter",
-        "damage", "combat", "attack", "weapon", "partbreak", "bodypart",
-        "healthcomp", "statcomp", "stamina", "gather", "collect", "treasure"
+        "attributeset", "abilitysystem", "mhmonster", "mhcharacter", "mhavatar",
+        "mhcombat", "mhdamage", "mhweapon", "mhpart", "mhstat", "mhhealth",
+        "damage", "attack", "partbreak", "bodypart", "stamina"
     };
     for (const char* k : kKeys) {
         if (lo.find(k) != std::string::npos) return true;
@@ -1203,7 +1358,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_report);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — Monster Hunter Outlanders (UE5.5) RO Recon v1.0\n");
+    log.Printf("  BYTE Engineering — Monster Hunter Outlanders (UE5.5) RO Recon v1.1\n");
     log.Printf("  Timestamp: %s | Package: %s\n", CurrentTimestampUtc().c_str(), pkg_name.c_str());
     log.Printf("========================================================================\n");
 
@@ -1243,13 +1398,7 @@ int main(int argc, char** argv) {
     std::vector<MemoryRegionBuf> rw_regs;
     for (const auto& seg : ue5.writable_segs) {
         MemoryRegionBuf rb;
-        if (ReadRegionPageSafe(cli, seg.start, seg.Size(), info.page_size, rb)) {
-            log.Printf("  [RW Read] 0x%016llx (%.2f MB) resident=%u/%zu pages\n",
-                       static_cast<unsigned long long>(rb.start),
-                       static_cast<double>(rb.size) / 1048576.0,
-                       rb.resident, rb.page_valid.size());
-            rw_regs.push_back(std::move(rb));
-        }
+        if (ReadRegionPageSafe(cli, seg.start, seg.Size(), info.page_size, rb)) rw_regs.push_back(std::move(rb));
     }
     if (rw_regs.empty()) {
         log.Printf("[ERROR] Zero resident writable .data/.bss pages in libUnreal.so.\n");
@@ -1264,7 +1413,6 @@ int main(int argc, char** argv) {
 
     for (int attempt = 0; attempt < 4; ++attempt) {
         if (attempt > 0) {
-            log.Printf("[INFO] Retry #%d (.bss sweep recovery)...\n", attempt);
             usleep(150000);
             rw_regs.clear();
             for (const auto& seg : ue5.writable_segs) {
@@ -1293,17 +1441,13 @@ int main(int argc, char** argv) {
     }
 
     if (!fnames.Ready() || gobj.objs_ptr == 0ULL) {
-        log.Printf("[ERROR] Core anchors unresolved (FNamePool=%d GUObjectArray=%d). Report saved to %s\n",
-                   fnames.Ready() ? 1 : 0, gobj.objs_ptr != 0ULL ? 1 : 0, out_report.c_str());
+        log.Printf("[ERROR] Core anchors unresolved.\n");
         return 1;
     }
 
-    // Scan GUObjectArray once to collect:
-    //  - Core UE5 UClasses/UScriptStructs
-    //  - Live UWorld* fallback (if .bss GWorld was zeroed)
-    //  - Interesting MHO combat/monster/attribute classes
+    // Collect Core UE5 classes + interesting MHO classes
     static const std::set<std::string> kCoreClasses = {
-        "Actor", "Pawn", "Character", "SceneComponent", "PlayerController",
+        "Actor", "Pawn", "Character", "SceneComponent", "Controller", "PlayerController",
         "PlayerCameraManager", "CameraCacheEntry", "MinimalViewInfo",
         "World", "Level", "GameInstance", "LocalPlayer", "GameStateBase",
         "PlayerState", "SkinnedMeshComponent", "AbilitySystemComponent", "AttributeSet"
@@ -1348,7 +1492,6 @@ int main(int argc, char** argv) {
                 const uint64_t c = byte_mem::Client::UntagUserPtr(raw_cls);
                 if (!IsValidPtr(c)) continue;
 
-                // Fallback live UWorld* check if .bss GWorld was wiped
                 if (wctx.gworld == 0ULL && ((cls_world != 0ULL && c == cls_world) ||
                     (cls_world == 0ULL && ObjName(cli, fnames, c, st.uobj_name) == "World"))) {
                     cls_world = c;
@@ -1375,7 +1518,7 @@ int main(int argc, char** argv) {
                 if (kCoreClasses.count(nm) && core_cls.find(nm) == core_cls.end()) {
                     core_cls[nm] = objs[bi + k];
                 }
-                if (mho_classes.size() < 40U && IsInterestingMhoClass(nm) && seen_mho_cls.insert(nm).second) {
+                if (mho_classes.size() < 50U && IsInterestingMhoClass(nm) && seen_mho_cls.insert(nm).second) {
                     mho_classes.emplace_back(nm, objs[bi + k]);
                 }
             }
@@ -1385,74 +1528,12 @@ int main(int argc, char** argv) {
     log.Printf("[OK] Found %zu / %zu core UE5 classes | %zu MHO combat/monster classes\n",
                core_cls.size(), kCoreClasses.size(), mho_classes.size());
 
-    // Calibrate UE5 FField layout on UClass("Actor")
+    // Wide UE5.5 Reflection Calibration
     if (core_cls.count("Actor")) {
-        const uint64_t cls_actor = core_cls["Actor"];
-        for (uint32_t soff : {0x40U, 0x30U, 0x38U, 0x48U, 0x50U}) {
-            uint64_t sup = 0;
-            if (cli.Read<uint64_t>(cls_actor + soff, sup) &&
-                ObjName(cli, fnames, byte_mem::Client::UntagUserPtr(sup), st.uobj_name) == "Object") {
-                st.ref_super = soff; break;
-            }
-        }
-        for (uint32_t cpo : {0x50U, 0x70U, 0x48U, 0x58U, 0x60U, 0x68U, 0x78U}) {
-            uint64_t head = 0;
-            if (!cli.Read<uint64_t>(cls_actor + cpo, head) || !IsValidPtr(head)) continue;
-            head = byte_mem::Client::UntagUserPtr(head);
-            for (uint32_t no : {0x20U, 0x18U, 0x28U, 0x10U}) {
-                for (uint32_t mo : {0x28U, 0x20U, 0x30U, 0x18U}) {
-                    if (no == mo) continue;
-                    uint64_t cur = head;
-                    std::set<uint64_t> seen;
-                    for (int step = 0; step < 1024 && IsValidPtr(cur) && seen.insert(cur).second; ++step) {
-                        uint32_t fi = 0;
-                        if (!cli.Read<uint32_t>(cur + mo, fi)) break;
-                        if (fnames.Get(cli, fi) == "RootComponent") {
-                            uint8_t pbuf[0x88] = {};
-                            if (cli.ReadRaw(cur, pbuf, sizeof(pbuf))) {
-                                for (uint32_t oo : {0x4CU, 0x44U, 0x48U, 0x50U, 0x54U, 0x58U, 0x40U}) {
-                                    uint32_t v = 0; std::memcpy(&v, pbuf + oo, 4);
-                                    if (v >= 0x100U && v <= 0x280U && (v & 7U) == 0U) {
-                                        st.ref_child_props = cpo;
-                                        st.ref_ff_next = no;
-                                        st.ref_ff_name = mo;
-                                        st.ref_fp_offset = oo;
-                                        st.actor_root_comp = v;
-                                        for (uint32_t co : {0x08U, 0x10U, 0x00U, 0x18U}) {
-                                            if (co == no || co == mo) continue;
-                                            uint64_t fc = 0; std::memcpy(&fc, pbuf + co, 8);
-                                            fc = byte_mem::Client::UntagUserPtr(fc);
-                                            uint32_t tf = 0;
-                                            if (IsValidPtr(fc) && cli.Read<uint32_t>(fc, tf) &&
-                                                fnames.Get(cli, tf) == "ObjectProperty") {
-                                                st.ref_ff_class = co; break;
-                                            }
-                                        }
-                                        st.refl_ok = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            break;
-                        }
-                        uint64_t nxt = 0;
-                        if (!cli.Read<uint64_t>(cur + no, nxt)) break;
-                        cur = byte_mem::Client::UntagUserPtr(nxt);
-                    }
-                    if (st.refl_ok) break;
-                }
-                if (st.refl_ok) break;
-            }
-            if (st.refl_ok) break;
-        }
-        if (st.refl_ok) {
-            log.Printf("[OK] UE5 Reflection: Super=+0x%X ChildProps=+0x%X FCls=+0x%X Next=+0x%X Name=+0x%X Off=+0x%X\n",
-                       st.ref_super, st.ref_child_props, st.ref_ff_class,
-                       st.ref_ff_next, st.ref_ff_name, st.ref_fp_offset);
-        }
+        CalibrateUe5Reflection(cli, fnames, core_cls["Actor"], ue5.base, ue5.bss_end, st, log);
     }
 
-    // Resolve core UE5 class offsets via reflection
+    // Apply reflected core offsets
     if (st.refl_ok) {
         auto getp = [&](const char* nm) {
             auto it = core_cls.find(nm);
@@ -1480,7 +1561,9 @@ int main(int argc, char** argv) {
         FindPropOff(pgi, "LocalPlayers", st.gi_local_players);
         FindPropOff(plp, "PlayerController", st.lp_player_controller);
         FindPropOff(ppc, "AcknowledgedPawn", st.pc_ack_pawn);
+        if (!st.pc_ack_pawn) FindPropOff(ppc, "Pawn", st.pc_ack_pawn);
         FindPropOff(ppc, "PlayerCameraManager", st.pc_cam_mgr);
+        FindPropOff(ppc, "PlayerState", st.pc_player_state);
         FindPropOff(pact, "RootComponent", st.actor_root_comp);
         FindPropOff(psc, "RelativeLocation", st.scene_rel_loc);
         FindPropOff(psc, "RelativeRotation", st.scene_rel_rot);
@@ -1489,7 +1572,7 @@ int main(int argc, char** argv) {
         FindPropOff(pps, "PawnPrivate", st.ps_pawn);
         FindPropOff(pps, "PlayerNamePrivate", st.ps_name);
         FindPropOff(pskm, "SkeletalMesh", st.skm_asset);
-        if (st.skm_asset == 0) FindPropOff(pskm, "SkinnedAsset", st.skm_asset);
+        if (!st.skm_asset) FindPropOff(pskm, "SkinnedAsset", st.skm_asset);
 
         uint64_t pov_in_cce = 0x10ULL;
         FindPropOff(pcce, "POV", pov_in_cce);
@@ -1503,27 +1586,130 @@ int main(int argc, char** argv) {
         st.lwc_double = (st.pov_fov_off >= 0x30ULL);
     }
 
-    // Read LocalPawn & CameraManager live
+    // Reflection-INDEPENDENT live pointer scan on PlayerController (wctx.pc)
     if (IsValidPtr(wctx.pc)) {
-        uint64_t lp = 0, cm = 0;
-        if (cli.Read<uint64_t>(wctx.pc + st.pc_ack_pawn, lp) && IsValidPtr(lp)) {
-            wctx.local_pawn = byte_mem::Client::UntagUserPtr(lp);
+        log.Printf("\n=== LIVE PLAYERCONTROLLER POINTER SCAN (0x%llx, Class='%s') ===\n",
+                   static_cast<unsigned long long>(wctx.pc),
+                   ObjName(cli, fnames, ObjClass(cli, wctx.pc, st.uobj_cls), st.uobj_name).c_str());
+
+        if (st.pc_ack_pawn) {
+            uint64_t lp = 0;
+            if (cli.Read<uint64_t>(wctx.pc + st.pc_ack_pawn, lp) && IsValidPtr(lp)) wctx.local_pawn = byte_mem::Client::UntagUserPtr(lp);
         }
-        if (cli.Read<uint64_t>(wctx.pc + st.pc_cam_mgr, cm) && IsValidPtr(cm)) {
-            wctx.cam_mgr = byte_mem::Client::UntagUserPtr(cm);
+        if (st.pc_cam_mgr) {
+            uint64_t cm = 0;
+            if (cli.Read<uint64_t>(wctx.pc + st.pc_cam_mgr, cm) && IsValidPtr(cm)) wctx.cam_mgr = byte_mem::Client::UntagUserPtr(cm);
         }
-        if (IsValidPtr(wctx.cam_mgr)) {
-            bool is_dbl = st.lwc_double;
-            if ((st.cam_pov_primary && ProbePovAt(cli, wctx.cam_mgr, st.cam_pov_primary, is_dbl, wctx.cam_loc, wctx.cam_rot, wctx.cam_fov)) ||
-                (st.cam_pov_fallback && ProbePovAt(cli, wctx.cam_mgr, st.cam_pov_fallback, is_dbl, wctx.cam_loc, wctx.cam_rot, wctx.cam_fov))) {
-                wctx.cam_valid = true;
-                st.lwc_double = is_dbl;
+        if (st.pc_player_state) {
+            uint64_t ps = 0;
+            if (cli.Read<uint64_t>(wctx.pc + st.pc_player_state, ps) && IsValidPtr(ps)) wctx.local_ps = byte_mem::Client::UntagUserPtr(ps);
+        }
+
+        std::vector<uint8_t> pcbuf(0x800, 0U);
+        for (size_t o = 0; o < pcbuf.size(); o += 0x400) cli.ReadRaw(wctx.pc + o, pcbuf.data() + o, 0x400);
+        for (uint32_t o = 0x100U; o + 8U <= pcbuf.size(); o += 8U) {
+            uint64_t p = 0; std::memcpy(&p, pcbuf.data() + o, 8);
+            if (!IsHeapPtr(p, ue5.base, ue5.bss_end)) continue;
+            p = byte_mem::Client::UntagUserPtr(p);
+            const uint64_t pc_c = ObjClass(cli, p, st.uobj_cls);
+            if (!IsValidPtr(pc_c)) continue;
+            const std::string cnm = ObjName(cli, fnames, pc_c, st.uobj_name);
+            if (cnm.empty() || cnm == "None") continue;
+            const std::string lo = ToLowerStr(cnm);
+            if (lo.find("camera") != std::string::npos || lo.find("pawn") != std::string::npos ||
+                lo.find("char") != std::string::npos || lo.find("avatar") != std::string::npos ||
+                lo.find("hunter") != std::string::npos || lo.find("playerstate") != std::string::npos ||
+                lo.find("ability") != std::string::npos || lo.find("combat") != std::string::npos) {
+                log.Printf("  PC+0x%03X -> %-40s @ 0x%llx\n", o, cnm.c_str(), static_cast<unsigned long long>(p));
+            }
+            if (wctx.cam_mgr == 0 && lo.find("cameramanager") != std::string::npos) {
+                wctx.cam_mgr = p; st.pc_cam_mgr = o;
+            }
+            if (wctx.local_ps == 0 && lo.find("playerstate") != std::string::npos) {
+                wctx.local_ps = p; st.pc_player_state = o;
+            }
+            if (wctx.local_pawn == 0 &&
+                (lo.find("character") != std::string::npos || lo.find("avatar") != std::string::npos ||
+                 lo.find("hunter") != std::string::npos || lo.find("pawn") != std::string::npos) &&
+                lo.find("controller") == std::string::npos && lo.find("pet") == std::string::npos &&
+                lo.find("component") == std::string::npos) {
+                wctx.local_pawn = p; st.pc_ack_pawn = o;
             }
         }
-        if (IsValidPtr(wctx.local_pawn)) {
-            uint64_t lroot = 0;
-            if (cli.Read<uint64_t>(wctx.local_pawn + st.actor_root_comp, lroot) && IsValidPtr(lroot)) {
-                wctx.has_local_pos = ReadSceneLoc(cli, lroot, st.scene_rel_loc, st.lwc_double, wctx.local_pos);
+    }
+
+    // Live Camera POV probe (reflected first, then full value-signature sweep +0x200..+0x3400)
+    if (IsValidPtr(wctx.cam_mgr)) {
+        bool is_dbl = st.lwc_double;
+        if ((st.cam_pov_primary && ProbePovAt(cli, wctx.cam_mgr, st.cam_pov_primary, is_dbl, wctx.cam_loc, wctx.cam_rot, wctx.cam_fov)) ||
+            (st.cam_pov_fallback && ProbePovAt(cli, wctx.cam_mgr, st.cam_pov_fallback, is_dbl, wctx.cam_loc, wctx.cam_rot, wctx.cam_fov))) {
+            wctx.cam_valid = true;
+            st.lwc_double = is_dbl;
+        } else {
+            for (uint32_t o = 0x200U; o <= 0x3400U; o += 0x10U) {
+                if (ProbePovAt(cli, wctx.cam_mgr, o, is_dbl, wctx.cam_loc, wctx.cam_rot, wctx.cam_fov)) {
+                    st.cam_pov_primary = o;
+                    st.lwc_double = is_dbl;
+                    st.pov_fov_off = is_dbl ? 0x30ULL : 0x18ULL;
+                    wctx.cam_valid = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Reflection-INDEPENDENT LocalPawn RootComponent + RelativeLocation calibration
+    if (IsValidPtr(wctx.local_pawn)) {
+        if (st.actor_root_comp) {
+            uint64_t rt = 0;
+            if (cli.Read<uint64_t>(wctx.local_pawn + st.actor_root_comp, rt) && IsValidPtr(rt)) {
+                wctx.local_root = byte_mem::Client::UntagUserPtr(rt);
+            }
+        }
+        if (!wctx.local_root) {
+            uint8_t pbuf[0x400] = {};
+            cli.ReadRaw(wctx.local_pawn, pbuf, sizeof(pbuf));
+            for (uint32_t o = 0x100U; o + 8U <= sizeof(pbuf); o += 8U) {
+                uint64_t p = 0; std::memcpy(&p, pbuf + o, 8);
+                if (!IsHeapPtr(p, ue5.base, ue5.bss_end)) continue;
+                p = byte_mem::Client::UntagUserPtr(p);
+                const std::string cnm = ObjName(cli, fnames, ObjClass(cli, p, st.uobj_cls), st.uobj_name);
+                if (cnm == "CapsuleComponent" || cnm == "SceneComponent" || cnm.find("Capsule") != std::string::npos) {
+                    wctx.local_root = p; st.actor_root_comp = o; break;
+                }
+            }
+        }
+        if (IsValidPtr(wctx.local_root)) {
+            if (st.scene_rel_loc && ReadSceneLoc(cli, wctx.local_root, st.scene_rel_loc, st.lwc_double, wctx.local_pos)) {
+                wctx.has_local_pos = true;
+            } else if (wctx.cam_valid) {
+                uint8_t rbuf[0x300] = {};
+                cli.ReadRaw(wctx.local_root, rbuf, sizeof(rbuf));
+                double best_err = 1e9;
+                uint64_t best_off = 0;
+                Vec3d best_p{};
+                for (uint32_t o = 0xE0U; o + 24U <= sizeof(rbuf); o += 4U) {
+                    Vec3d cand{};
+                    if (st.lwc_double) {
+                        double d[3] = {}; std::memcpy(d, rbuf + o, 24);
+                        if (!std::isfinite(d[0]) || !std::isfinite(d[1]) || !std::isfinite(d[2])) continue;
+                        cand = { d[0], d[1], d[2] };
+                    } else {
+                        float f[3] = {}; std::memcpy(f, rbuf + o, 12);
+                        if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2])) continue;
+                        cand = { f[0], f[1], f[2] };
+                    }
+                    const double err = std::hypot(cand.x - wctx.cam_loc.x, cand.y - wctx.cam_loc.y) +
+                                       std::fabs(cand.z - wctx.cam_loc.z);
+                    if (err < 1200.0 && err < best_err) {
+                        best_err = err; best_off = o; best_p = cand;
+                    }
+                }
+                if (best_off != 0) {
+                    st.scene_rel_loc = best_off;
+                    wctx.local_pos = best_p;
+                    wctx.has_local_pos = true;
+                }
             }
         }
     }
@@ -1539,11 +1725,12 @@ int main(int argc, char** argv) {
                static_cast<unsigned long long>(st.world_game_state),
                static_cast<unsigned long long>(st.world_owning_gi),
                static_cast<unsigned long long>(st.level_actors));
-    log.Printf("PC/Cam/Pawn  : LP=+0x%llX PC=+0x%llX AckPawn=+0x%llX CamMgr=+0x%llX POV=+0x%llX/+0x%llX FOV=+0x%llX (%s)\n",
+    log.Printf("PC/Cam/Pawn  : LP=+0x%llX PC=+0x%llX AckPawn=+0x%llX CamMgr=+0x%llX PS=+0x%llX POV=+0x%llX/+0x%llX FOV=+0x%llX (%s)\n",
                static_cast<unsigned long long>(st.gi_local_players),
                static_cast<unsigned long long>(st.lp_player_controller),
                static_cast<unsigned long long>(st.pc_ack_pawn),
                static_cast<unsigned long long>(st.pc_cam_mgr),
+               static_cast<unsigned long long>(st.pc_player_state),
                static_cast<unsigned long long>(st.cam_pov_primary),
                static_cast<unsigned long long>(st.cam_pov_fallback),
                static_cast<unsigned long long>(st.pov_fov_off),
@@ -1557,14 +1744,18 @@ int main(int argc, char** argv) {
     log.Printf("Live Cam     : valid=%d Loc=(%.1f, %.1f, %.1f) Rot=(%.1f, %.1f, %.1f) FOV=%.1f\n",
                wctx.cam_valid ? 1 : 0, wctx.cam_loc.x, wctx.cam_loc.y, wctx.cam_loc.z,
                wctx.cam_rot.x, wctx.cam_rot.y, wctx.cam_rot.z, wctx.cam_fov);
-    log.Printf("Live Local   : Pawn=0x%llx PosValid=%d Pos=(%.1f, %.1f, %.1f)\n",
+    log.Printf("Live Local   : Pawn=0x%llx Root=0x%llx PosValid=%d Pos=(%.1f, %.1f, %.1f)\n",
                static_cast<unsigned long long>(wctx.local_pawn),
+               static_cast<unsigned long long>(wctx.local_root),
                wctx.has_local_pos ? 1 : 0, wctx.local_pos.x, wctx.local_pos.y, wctx.local_pos.z);
 
     // ========================================================================
-    // 1. Live PersistentLevel Actor Census (Monsters, Gathering Nodes, NPCs)
+    // 1. Live PersistentLevel Actor Census + MHMonsterController -> Monster Pawn
     // ========================================================================
     uint64_t sample_monster = 0ULL;
+    uint64_t sample_small_monster = 0ULL;
+    std::vector<uint64_t> monster_controllers;
+
     if (IsValidPtr(wctx.level) && st.level_actors != 0) {
         struct { uint64_t data; int32_t cnt; int32_t mx; } arr{};
         if (cli.Read(wctx.level + st.level_actors, arr) && IsValidPtr(arr.data) && arr.cnt > 0 && arr.cnt <= 32768) {
@@ -1581,11 +1772,23 @@ int main(int argc, char** argv) {
                     if (!IsValidPtr(ac)) continue;
                     const std::string cnm = ObjName(cli, fnames, ac, st.uobj_name);
                     if (cnm.empty() || cnm == "None") continue;
+
+                    if (cnm.find("MHMonsterController") != std::string::npos && monster_controllers.size() < 8U) {
+                        monster_controllers.push_back(ap);
+                    }
+                    if (!sample_small_monster &&
+                        (cnm.find("Xiaozeilong") != std::string::npos || cnm.find("Helmcrab") != std::string::npos ||
+                         ToLowerStr(cnm).find("monster") != std::string::npos)) {
+                        if (cnm.find("Controller") == std::string::npos && cnm.find("Proxy") == std::string::npos) {
+                            sample_small_monster = ap;
+                        }
+                    }
+
                     auto& cs = census[cnm];
                     cs.cnt++;
                     uint64_t rt = 0;
                     Vec3d pos{};
-                    if (cli.Read<uint64_t>(ap + st.actor_root_comp, rt) &&
+                    if (st.actor_root_comp && cli.Read<uint64_t>(ap + st.actor_root_comp, rt) &&
                         ReadSceneLoc(cli, rt, st.scene_rel_loc, st.lwc_double, pos)) {
                         double dm = 0.0;
                         if (wctx.has_local_pos) {
@@ -1598,33 +1801,46 @@ int main(int argc, char** argv) {
                             cs.min_dist_m = dm;
                             cs.sample = ap;
                         }
-                        const std::string lo = ToLowerStr(cnm);
-                        if (sample_monster == 0ULL &&
-                            (lo.find("monster") != std::string::npos || lo.find("enemy") != std::string::npos ||
-                             lo.find("boss") != std::string::npos || lo.find("wyvern") != std::string::npos ||
-                             lo.find("beast") != std::string::npos || lo.find("creature") != std::string::npos)) {
-                            sample_monster = ap;
-                        }
                     } else if (cs.sample == 0) {
                         cs.sample = ap;
                     }
                 }
 
+                // Follow MHMonsterController_C -> Pawn (via reflected Controller::Pawn or pointer scan)
+                uint64_t ctrl_pawn_off = 0;
+                if (st.refl_ok && core_cls.count("Controller")) {
+                    const auto pc_p = CollectClassProps(cli, fnames, core_cls["Controller"], st, true, 6);
+                    FindPropOff(pc_p, "Pawn", ctrl_pawn_off);
+                }
+                for (uint64_t mc : monster_controllers) {
+                    if (ctrl_pawn_off) {
+                        uint64_t mp = 0;
+                        if (cli.Read<uint64_t>(mc + ctrl_pawn_off, mp) && IsValidPtr(mp)) {
+                            sample_monster = byte_mem::Client::UntagUserPtr(mp);
+                            break;
+                        }
+                    }
+                }
+                if (!sample_monster) sample_monster = sample_small_monster;
+
                 std::vector<std::pair<std::string, ClsStat>> sorted(census.begin(), census.end());
                 std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-                    if (a.second.cnt != b.second.cnt) return a.second.cnt > b.second.cnt;
-                    return a.second.min_dist_m < b.second.min_dist_m;
+                    const bool a_has = a.second.min_dist_m < 1e8;
+                    const bool b_has = b.second.min_dist_m < 1e8;
+                    if (a_has != b_has) return a_has;
+                    if (a_has && b_has) return a.second.min_dist_m < b.second.min_dist_m;
+                    return a.second.cnt > b.second.cnt;
                 });
-                log.Printf("\n=== LIVE PERSISTENTLEVEL ACTOR CENSUS (total=%d, unique_classes=%zu) ===\n",
+                log.Printf("\n=== LIVE PERSISTENTLEVEL ACTOR CENSUS (total=%d, unique=%zu, closest first) ===\n",
                            arr.cnt, sorted.size());
-                for (size_t i = 0; i < std::min<size_t>(sorted.size(), 60U); ++i) {
+                for (size_t i = 0; i < std::min<size_t>(sorted.size(), 55U); ++i) {
                     const auto& kv = sorted[i];
                     if (kv.second.min_dist_m < 1e8) {
-                        log.Printf("  %4dx  %-46s  minDist=%6.1fm  sample=0x%llx\n",
+                        log.Printf("  %4dx  %-44s  minDist=%6.1fm  sample=0x%llx\n",
                                    kv.second.cnt, kv.first.c_str(), kv.second.min_dist_m,
                                    static_cast<unsigned long long>(kv.second.sample));
                     } else {
-                        log.Printf("  %4dx  %-46s  minDist=   N/A  sample=0x%llx\n",
+                        log.Printf("  %4dx  %-44s  minDist=   N/A  sample=0x%llx\n",
                                    kv.second.cnt, kv.first.c_str(),
                                    static_cast<unsigned long long>(kv.second.sample));
                     }
@@ -1634,7 +1850,7 @@ int main(int argc, char** argv) {
     }
 
     // ========================================================================
-    // 2. LocalPawn & Nearest Monster Live Components + GAS/AttributeSet Values
+    // 2. LocalPawn, LocalPlayerState & Live Monster Component + GAS/Stat Dump
     // ========================================================================
     auto inspect_actor_tree = [&](uint64_t actor, const char* title) {
         if (!IsValidPtr(actor) || !st.refl_ok) return;
@@ -1658,7 +1874,7 @@ int main(int argc, char** argv) {
         log.Printf("  SuperChain: %s\n", chain.c_str());
 
         const auto props = CollectClassProps(cli, fnames, acls, st, true, 12);
-        log.Printf("  Reflected Properties (%zu total) — Object/Combat/Stat Components:\n", props.size());
+        log.Printf("  Reflected Properties (%zu total) — Live Object/Combat/Stat Fields:\n", props.size());
         for (const auto& p : props) {
             const std::string lo = ToLowerStr(p.name);
             const bool interesting =
@@ -1670,7 +1886,8 @@ int main(int argc, char** argv) {
                 lo.find("weapon") != std::string::npos || lo.find("part") != std::string::npos ||
                 lo.find("ability") != std::string::npos || lo.find("attr") != std::string::npos ||
                 lo.find("combat") != std::string::npos || lo.find("skill") != std::string::npos ||
-                lo.find("buff") != std::string::npos || lo.find("monster") != std::string::npos;
+                lo.find("buff") != std::string::npos || lo.find("monster") != std::string::npos ||
+                lo.find("mult") != std::string::npos || lo.find("rate") != std::string::npos;
             if (!interesting) continue;
 
             if (p.type == "ObjectProperty") {
@@ -1686,8 +1903,9 @@ int main(int argc, char** argv) {
                         sclo.find("combat") != std::string::npos || sclo.find("damage") != std::string::npos ||
                         sclo.find("stat") != std::string::npos || sclo.find("health") != std::string::npos ||
                         sclo.find("weapon") != std::string::npos || sclo.find("part") != std::string::npos ||
-                        sclo.find("buff") != std::string::npos || sclo.find("skill") != std::string::npos) {
-                        DumpLiveComponentStats(cli, fnames, sub, std::string(title) + "." + p.name, st, log);
+                        sclo.find("buff") != std::string::npos || sclo.find("skill") != std::string::npos ||
+                        sclo.find("data") != std::string::npos || sclo.find("equip") != std::string::npos) {
+                        DumpLiveComponentStats(cli, fnames, sub, std::string(title) + "." + p.name, st, log, 0);
                     }
                 }
             } else {
@@ -1698,19 +1916,19 @@ int main(int argc, char** argv) {
     };
 
     inspect_actor_tree(wctx.local_pawn, "LOCAL_PAWN");
-    if (sample_monster != 0ULL) inspect_actor_tree(sample_monster, "SAMPLE_MONSTER");
+    if (IsValidPtr(wctx.local_ps)) inspect_actor_tree(wctx.local_ps, "LOCAL_PLAYER_STATE");
+    if (IsValidPtr(sample_monster)) inspect_actor_tree(sample_monster, "LIVE_MONSTER");
 
     // ========================================================================
     // 3. Global MHO Combat / Attribute / Monster Class Reflection Dump
     // ========================================================================
     if (st.refl_ok && !mho_classes.empty()) {
-        log.Printf("\n=== MHO INTERESTING CLASSES REFLECTION DUMP (%zu classes) ===\n", mho_classes.size());
-        for (size_t i = 0; i < std::min<size_t>(mho_classes.size(), 25U); ++i) {
+        log.Printf("\n=== MHO INTERESTING CLASSES REFLECTION DUMP (%zu matched) ===\n", mho_classes.size());
+        for (size_t i = 0; i < std::min<size_t>(mho_classes.size(), 30U); ++i) {
             const auto& kv = mho_classes[i];
             const auto props = CollectClassProps(cli, fnames, kv.second, st, false, 1);
-            if (props.empty()) continue;
             log.Printf("  Class %s (%zu own props):\n", kv.first.c_str(), props.size());
-            for (size_t j = 0; j < std::min<size_t>(props.size(), 24U); ++j) {
+            for (size_t j = 0; j < std::min<size_t>(props.size(), 20U); ++j) {
                 log.Printf("    +0x%04X %-36s (%s)\n",
                            props[j].offset, props[j].name.c_str(), props[j].type.c_str());
             }
@@ -1718,7 +1936,7 @@ int main(int argc, char** argv) {
     }
 
     log.Printf("\n========================================================================\n");
-    log.Printf("  Recon Complete -> %s\n", out_report.c_str());
+    log.Printf("  Recon v1.1 Complete -> %s\n", out_report.c_str());
     log.Printf("========================================================================\n");
     return 0;
 }
