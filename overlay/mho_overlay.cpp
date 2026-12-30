@@ -51,8 +51,6 @@ namespace {
 
 static constexpr double kPiD = 3.14159265358979323846;
 static constexpr double kDeg2RadD = kPiD / 180.0;
-static constexpr float  kPi = 3.14159265358979323846f;
-static constexpr float  kDeg2Rad = kPi / 180.0f;
 static constexpr int    kConfigVersion = 101;
 
 // Layer-4 stack-decoded paths (zero plaintext in .rodata)
@@ -142,6 +140,11 @@ struct RuntimeMhoOffsets {
     uint32_t idx_phys_dmg_pct = mho::kAttrIdxPhysDmgPct;
     uint32_t idx_dmg_pct = mho::kAttrIdxDmgPct;
     uint32_t idx_dmg_res_pct = mho::kAttrIdxDmgResPct;
+    uint32_t idx_water_dmg = mho::kAttrIdxWaterDmg;
+    uint32_t idx_fire_dmg = mho::kAttrIdxFireDmg;
+    uint32_t idx_ice_dmg = mho::kAttrIdxIceDmg;
+    uint32_t idx_thunder_dmg = mho::kAttrIdxThunderDmg;
+    uint32_t idx_dragon_dmg = mho::kAttrIdxDragonDmg;
     uint32_t idx_stamina_max = mho::kAttrIdxStaminaMax;
     uint32_t idx_health = mho::kAttrIdxHealth;
     uint32_t idx_combine_en = mho::kAttrIdxCombineEnergy;
@@ -277,6 +280,7 @@ struct OverlayConfig {
     int   esp_box_style = 0; // 0=Corner, 1=Full, 2=3D
     bool  esp_hp_bar = true;
     bool  esp_rage_bar = true;
+    bool  esp_exhaust_bar = true;
     bool  esp_name = true;
     bool  esp_distance = true;
     bool  esp_line = false;
@@ -309,6 +313,7 @@ struct OverlayConfig {
     float cbt_hunter_speed_val = 1.25f;// 1.0x..2.0x
     bool  cbt_mon_slow = false;
     float cbt_mon_slow_val = 0.25f;    // 0.05x..1.0x
+    bool  cbt_zero_mon_atk = false;
     bool  cbt_zero_weight = false;
 
     // 2D Circular Mini-Radar
@@ -539,7 +544,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
     }
     // Never auto-enable Combat Lab writes on boot
     c.cbt_dmg_mult = c.cbt_crit_100 = c.cbt_weakspot = c.cbt_def_mult = false;
-    c.cbt_inf_stamina = c.cbt_inf_gauge = c.cbt_hunter_speed = c.cbt_mon_slow = c.cbt_zero_weight = false;
+    c.cbt_inf_stamina = c.cbt_inf_gauge = c.cbt_hunter_speed = c.cbt_mon_slow = c.cbt_zero_mon_atk = c.cbt_zero_weight = false;
     c.menu_open = false;
 }
 
@@ -1010,8 +1015,10 @@ struct MonsterVanilla {
     bool has_break = false;  float orig_break = 1.0f;
     bool has_move = false;   double orig_move = 1.0;
     bool has_atks = false;   double orig_atks = 1.0;
+    bool has_matk = false;   float  orig_matk = 0.0f;
     bool dirty_weak = false;
     bool dirty_slow = false;
+    bool dirty_matk = false;
 };
 
 struct CombatLabState {
@@ -1024,8 +1031,14 @@ struct CombatLabState {
     float orig_def = 0.0f;
     float orig_aff_rate = 0.0f;
     float orig_aff_dmg = 0.0f;
+    float orig_bonus_dmg = 0.0f;
     float orig_phys_pct = 0.0f;
     float orig_dmg_pct = 0.0f;
+    float orig_water = 0.0f;
+    float orig_fire = 0.0f;
+    float orig_ice = 0.0f;
+    float orig_thunder = 0.0f;
+    float orig_dragon = 0.0f;
     float orig_dmg_res_pct = 0.0f;
     float orig_time_dil = 1.0f;
 
@@ -1044,8 +1057,14 @@ struct CombatLabState {
             const uint64_t base = bound_attr + ro.attr_coll_off;
             if (dirty_dmg) {
                 cli.WriteRaw(base + ro.idx_attack * 4ULL, &orig_atk, 4);
+                cli.WriteRaw(base + ro.idx_bonus_dmg * 4ULL, &orig_bonus_dmg, 4);
                 cli.WriteRaw(base + ro.idx_phys_dmg_pct * 4ULL, &orig_phys_pct, 4);
                 cli.WriteRaw(base + ro.idx_dmg_pct * 4ULL, &orig_dmg_pct, 4);
+                cli.WriteRaw(base + ro.idx_water_dmg * 4ULL, &orig_water, 4);
+                cli.WriteRaw(base + ro.idx_fire_dmg * 4ULL, &orig_fire, 4);
+                cli.WriteRaw(base + ro.idx_ice_dmg * 4ULL, &orig_ice, 4);
+                cli.WriteRaw(base + ro.idx_thunder_dmg * 4ULL, &orig_thunder, 4);
+                cli.WriteRaw(base + ro.idx_dragon_dmg * 4ULL, &orig_dragon, 4);
                 dirty_dmg = false;
             }
             if (dirty_crit) {
@@ -1079,6 +1098,11 @@ struct CombatLabState {
                     cli.WriteRaw(kv.first + ro.mon_atk_speed, &mv.orig_atks, 8);
                 mv.dirty_slow = false;
             }
+            if (mv.dirty_matk) {
+                if (mv.has_matk && IsValidPtr(mv.attr_comp))
+                    cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_attack * 4ULL, &mv.orig_matk, 4);
+                mv.dirty_matk = false;
+            }
         }
         mon_cache.clear();
         has_orig = false;
@@ -1094,7 +1118,7 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
                           CombatLabState& st) {
     const bool any_cbt = cfg.cbt_dmg_mult || cfg.cbt_crit_100 || cfg.cbt_weakspot ||
                          cfg.cbt_def_mult || cfg.cbt_inf_stamina || cfg.cbt_inf_gauge ||
-                         cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_weight;
+                         cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_zero_weight;
 
     if (!IsValidPtr(local_pawn)) {
         if (st.has_orig || !st.mon_cache.empty()) st.RestoreAll(cli, ro);
@@ -1125,8 +1149,14 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
         cli.Read<float>(abase + ro.idx_defence * 4ULL, st.orig_def);
         cli.Read<float>(abase + ro.idx_affinity_rate * 4ULL, st.orig_aff_rate);
         cli.Read<float>(abase + ro.idx_affinity_dmg * 4ULL, st.orig_aff_dmg);
+        cli.Read<float>(abase + ro.idx_bonus_dmg * 4ULL, st.orig_bonus_dmg);
         cli.Read<float>(abase + ro.idx_phys_dmg_pct * 4ULL, st.orig_phys_pct);
         cli.Read<float>(abase + ro.idx_dmg_pct * 4ULL, st.orig_dmg_pct);
+        cli.Read<float>(abase + ro.idx_water_dmg * 4ULL, st.orig_water);
+        cli.Read<float>(abase + ro.idx_fire_dmg * 4ULL, st.orig_fire);
+        cli.Read<float>(abase + ro.idx_ice_dmg * 4ULL, st.orig_ice);
+        cli.Read<float>(abase + ro.idx_thunder_dmg * 4ULL, st.orig_thunder);
+        cli.Read<float>(abase + ro.idx_dragon_dmg * 4ULL, st.orig_dragon);
         cli.Read<float>(abase + ro.idx_dmg_res_pct * 4ULL, st.orig_dmg_res_pct);
         if (!cli.Read<float>(local_pawn + ro.actor_time_dilation, st.orig_time_dil) ||
             !std::isfinite(st.orig_time_dil) || st.orig_time_dil < 0.2f || st.orig_time_dil > 3.0f) {
@@ -1148,20 +1178,35 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
         }
     }
 
-    // 1. Damage Multiplier
+    // 1. Damage Multiplier (Attack + BonusDamage + Phys/All Dmg% + All 5 Elements)
     if (cfg.cbt_dmg_mult) {
         const float sc = std::clamp(cfg.cbt_dmg_scale, 1.0f, 20.0f);
         const float new_atk = std::max(1.0f, st.orig_atk) * sc;
+        const float new_bonus = st.orig_bonus_dmg + std::max(1.0f, st.orig_atk) * (sc - 1.0f);
         const float pct_bonus = (sc - 1.0f) * 10000.0f; // 10000 basis = +100%
+        const float nw = st.orig_water * sc, nf = st.orig_fire * sc, ni = st.orig_ice * sc;
+        const float nt = st.orig_thunder * sc, nd = st.orig_dragon * sc;
         cli.WriteRaw(abase + ro.idx_attack * 4ULL, &new_atk, 4);
+        cli.WriteRaw(abase + ro.idx_bonus_dmg * 4ULL, &new_bonus, 4);
         cli.WriteRaw(abase + ro.idx_dmg_pct * 4ULL, &pct_bonus, 4);
         cli.WriteRaw(abase + ro.idx_phys_dmg_pct * 4ULL, &pct_bonus, 4);
+        cli.WriteRaw(abase + ro.idx_water_dmg * 4ULL, &nw, 4);
+        cli.WriteRaw(abase + ro.idx_fire_dmg * 4ULL, &nf, 4);
+        cli.WriteRaw(abase + ro.idx_ice_dmg * 4ULL, &ni, 4);
+        cli.WriteRaw(abase + ro.idx_thunder_dmg * 4ULL, &nt, 4);
+        cli.WriteRaw(abase + ro.idx_dragon_dmg * 4ULL, &nd, 4);
         st.last_written_atk = new_atk;
         st.dirty_dmg = true;
     } else if (st.dirty_dmg) {
         cli.WriteRaw(abase + ro.idx_attack * 4ULL, &st.orig_atk, 4);
+        cli.WriteRaw(abase + ro.idx_bonus_dmg * 4ULL, &st.orig_bonus_dmg, 4);
         cli.WriteRaw(abase + ro.idx_dmg_pct * 4ULL, &st.orig_dmg_pct, 4);
         cli.WriteRaw(abase + ro.idx_phys_dmg_pct * 4ULL, &st.orig_phys_pct, 4);
+        cli.WriteRaw(abase + ro.idx_water_dmg * 4ULL, &st.orig_water, 4);
+        cli.WriteRaw(abase + ro.idx_fire_dmg * 4ULL, &st.orig_fire, 4);
+        cli.WriteRaw(abase + ro.idx_ice_dmg * 4ULL, &st.orig_ice, 4);
+        cli.WriteRaw(abase + ro.idx_thunder_dmg * 4ULL, &st.orig_thunder, 4);
+        cli.WriteRaw(abase + ro.idx_dragon_dmg * 4ULL, &st.orig_dragon, 4);
         st.dirty_dmg = false;
     }
 
@@ -1235,8 +1280,8 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
         cli.WriteRaw(st.bound_surv + ro.survival_curr_weight, &z, 4);
     }
 
-    // 8. Monster Weakspot / Fast Part-Break & Monster Slow
-    if (cfg.cbt_weakspot || cfg.cbt_mon_slow) {
+    // 8. Monster Weakspot / Fast Part-Break, Monster Slow & Zero Monster Attack
+    if (cfg.cbt_weakspot || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk) {
         for (uint64_t mp : monster_ptrs) {
             if (!IsValidPtr(mp)) continue;
             auto& mv = st.mon_cache[mp];
@@ -1301,6 +1346,36 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
                     cli.WriteRaw(mp + ro.mon_atk_speed, &na, 8);
                     mv.dirty_slow = true;
                 }
+            } else if (mv.dirty_slow) {
+                if (mv.has_move && IsValidPtr(mv.adl_comp))
+                    cli.WriteRaw(mv.adl_comp + ro.adl_move_mult, &mv.orig_move, 8);
+                if (mv.has_atks)
+                    cli.WriteRaw(mp + ro.mon_atk_speed, &mv.orig_atks, 8);
+                mv.dirty_slow = false;
+            }
+            if (cfg.cbt_zero_mon_atk) {
+                if (!IsValidPtr(mv.attr_comp)) {
+                    uint64_t ma = 0;
+                    if (cli.Read<uint64_t>(mp + ro.mon_attr_comp, ma) && IsValidPtr(ma))
+                        mv.attr_comp = byte_mem::Client::UntagUserPtr(ma);
+                }
+                if (IsValidPtr(mv.attr_comp)) {
+                    if (!mv.has_matk) {
+                        if (cli.Read<float>(mv.attr_comp + ro.attr_coll_off + ro.idx_attack * 4ULL, mv.orig_matk) &&
+                            std::isfinite(mv.orig_matk) && mv.orig_matk > 0.1f) {
+                            mv.has_matk = true;
+                        }
+                    }
+                    if (mv.has_matk) {
+                        const float z_atk = 0.0f;
+                        cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_attack * 4ULL, &z_atk, 4);
+                        mv.dirty_matk = true;
+                    }
+                }
+            } else if (mv.dirty_matk) {
+                if (mv.has_matk && IsValidPtr(mv.attr_comp))
+                    cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_attack * 4ULL, &mv.orig_matk, 4);
+                mv.dirty_matk = false;
             }
         }
     } else if (!st.mon_cache.empty()) {
@@ -1319,6 +1394,11 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
                 if (mv.has_atks && IsValidPtr(kv.first))
                     cli.WriteRaw(kv.first + ro.mon_atk_speed, &mv.orig_atks, 8);
                 mv.dirty_slow = false;
+            }
+            if (mv.dirty_matk) {
+                if (mv.has_matk && IsValidPtr(mv.attr_comp))
+                    cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_attack * 4ULL, &mv.orig_matk, 4);
+                mv.dirty_matk = false;
             }
         }
         st.mon_cache.clear();
@@ -1413,7 +1493,7 @@ static void ReaderThreadMain() {
                                (cfg.radar_enabled && cfg.radar_show_loot);
         const bool want_cbt = cfg.cbt_dmg_mult || cfg.cbt_crit_100 || cfg.cbt_weakspot ||
                               cfg.cbt_def_mult || cfg.cbt_inf_stamina || cfg.cbt_inf_gauge ||
-                              cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_weight;
+                              cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_zero_weight;
         const bool want_read = cfg.esp_enabled || cfg.radar_enabled || want_loot || want_cbt ||
                                cbt_st.has_orig || g_eng.dump_debug_req.load(std::memory_order_relaxed);
         const bool want_telem = cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 3);
@@ -1860,6 +1940,14 @@ static void RenderMhoEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, floa
 
                 // Live Monster Health Bar + Rage / Exhaust Bars
                 float topY = y - 4.0f * uiScale;
+                if (cfg.esp_exhaust_bar && isBoss && e.max_stamina > 1.0f) {
+                    const float barW = std::max(bW, 74.0f * uiScale), barH = 3.5f * uiScale;
+                    const float bx = cx - barW * 0.5f, by = topY - barH;
+                    const float sf = std::clamp(e.stamina / e.max_stamina, 0.0f, 1.0f);
+                    draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW, by + barH), IM_COL32(10, 12, 18, 210), 2.0f);
+                    draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW * sf, by + barH), IM_COL32(72, 206, 255, 255), 2.0f);
+                    topY = by - 2.5f * uiScale;
+                }
                 if (cfg.esp_rage_bar && isBoss && e.max_rage > 0.001f) {
                     const float barW = std::max(bW, 74.0f * uiScale), barH = 4.0f * uiScale;
                     const float bx = cx - barW * 0.5f, by = topY - barH;
@@ -1881,9 +1969,14 @@ static void RenderMhoEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, floa
                 if (cfg.esp_name || cfg.esp_distance) {
                     char buf[96];
                     if (cfg.esp_name && e.max_hp > 1.0f) {
-                        if (cfg.esp_distance)
-                            std::snprintf(buf, sizeof(buf), "%s%s %.0f/%.0f (%.0fm)",
-                                          isBoss ? "[BOSS] " : "", e.label.c_str(), e.hp, e.max_hp, e.dist_m);
+                        if (cfg.esp_distance) {
+                            if (isBoss && e.broken_parts > 0)
+                                std::snprintf(buf, sizeof(buf), "[BOSS] %s %.0f/%.0f [P:%d] (%.0fm)",
+                                              e.label.c_str(), e.hp, e.max_hp, e.broken_parts, e.dist_m);
+                            else
+                                std::snprintf(buf, sizeof(buf), "%s%s %.0f/%.0f (%.0fm)",
+                                              isBoss ? "[BOSS] " : "", e.label.c_str(), e.hp, e.max_hp, e.dist_m);
+                        }
                         else
                             std::snprintf(buf, sizeof(buf), "%s%s %.0f/%.0f",
                                           isBoss ? "[BOSS] " : "", e.label.c_str(), e.hp, e.max_hp);
@@ -2378,7 +2471,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 if (DrawActionPill("##m_p3", "All OFF", pw3, ph, S, trackBg, ink, border, dark, op, g_eng.scroll_l)) {
                     cfg.esp_enabled = cfg.radar_enabled = cfg.loot_treasures = cfg.loot_flora = cfg.loot_endemic = cfg.loot_world = false;
                     cfg.cbt_dmg_mult = cfg.cbt_crit_100 = cfg.cbt_weakspot = cfg.cbt_def_mult = false;
-                    cfg.cbt_inf_stamina = cfg.cbt_inf_gauge = cfg.cbt_hunter_speed = cfg.cbt_mon_slow = cfg.cbt_zero_weight = false;
+                    cfg.cbt_inf_stamina = cfg.cbt_inf_gauge = cfg.cbt_hunter_speed = cfg.cbt_mon_slow = cfg.cbt_zero_mon_atk = cfg.cbt_zero_weight = false;
                     SetToast("All OFF (Vanilla)");
                 }
             } else if (cfg.active_page == 1) {
@@ -2389,6 +2482,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##mv_bx", "Monster Box", "Corner / Full / 3D", &cfg.esp_box, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_hp", "Live HP Bar", "Exact Health / MaxHP", &cfg.esp_hp_bar, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_rg", "Rage Meter", "Boss enrage bar", &cfg.esp_rage_bar, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mv_ex", "Exhaust Bar", "Boss stamina bar", &cfg.esp_exhaust_bar, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_nm", "Monster Name", "English name & HP", &cfg.esp_name, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_ds", "Distance", "Meters (m)", &cfg.esp_distance, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_ln", "Snaplines", "Target guide line", &cfg.esp_line, lw, S, cfg, g_eng.scroll_l);
@@ -2404,7 +2498,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             } else if (cfg.active_page == 3) {
                 DrawUiText(ld, p0, 15.5f * S, ink, "Combat Lab (Heap-Only)", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
-                DrawFlatToggleRow("##mc_dm", "Damage Multiplier", "Attack & Dmg%", &cfg.cbt_dmg_mult, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_dm", "Damage Multiplier", "Atk + Elem + Dmg%", &cfg.cbt_dmg_mult, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_cr", "100% Crit (Affinity)", "Max AffinityRate", &cfg.cbt_crit_100, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_ws", "Weakspot / Part Break", "Monster dmg ratio", &cfg.cbt_weakspot, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_df", "Defense / Tank", "Defence & DmgRes%", &cfg.cbt_def_mult, lw, S, cfg, g_eng.scroll_l);
@@ -2412,6 +2506,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##mc_gg", "Inf Weapon & Ult", "Bow / HBG / Combine", &cfg.cbt_inf_gauge, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_sp", "Hunter Speed", "TimeDilation boost", &cfg.cbt_hunter_speed, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_ms", "Monster Slow", "Move & Atk slow", &cfg.cbt_mon_slow, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_za", "Zero Monster Attack", "0-Dmg tank mode", &cfg.cbt_zero_mon_atk, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_wt", "Zero Bag Weight", "Unlimited carry", &cfg.cbt_zero_weight, lw, S, cfg, g_eng.scroll_l, false);
             } else if (cfg.active_page == 4) {
                 DrawUiText(ld, p0, 15.5f * S, ink, "2D Tactical Radar", true);
