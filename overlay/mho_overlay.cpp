@@ -51,7 +51,7 @@ namespace {
 
 static constexpr double kPiD = 3.14159265358979323846;
 static constexpr double kDeg2RadD = kPiD / 180.0;
-static constexpr int    kConfigVersion = 107;
+static constexpr int    kConfigVersion = 108;
 
 // Layer-4 stack-decoded paths (zero plaintext in .rodata)
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
@@ -384,6 +384,9 @@ struct WorldSnapshot {
     uint64_t mod_base = 0;
     uint64_t gworld = 0;
     uint64_t local_pawn = 0;
+    uint64_t pet_actor = 0;
+    uint64_t sample_mon = 0;
+    std::string sample_mon_cls;
     std::string map_name = "WAIT";
     std::string gw_diag = "WAIT";
     std::string cbt_diag = "IDLE";
@@ -1066,6 +1069,8 @@ static std::string FormatMhoLabel(const std::string& cls, bool is_monster) {
         if (lo.find("fushulong") != std::string::npos) return "Paolumu";
         if (lo.find("jiaolong") != std::string::npos) return "Diablos";
         if (lo.find("hugeworm") != std::string::npos) return "Great Vespoid";
+        if (lo.find("jufeng_rgz") != std::string::npos) return "Radiant Vespoid";
+        if (lo.find("jufeng") != std::string::npos) return "Vespoid";
         if (lo.find("worm") != std::string::npos) return "Vespoid";
     } else {
         if (lo.find("treasure_lutake") != std::string::npos) return "Rare Chest";
@@ -1083,6 +1088,7 @@ static std::string FormatMhoLabel(const std::string& cls, bool is_monster) {
         if (lo.find("anesthesia") != std::string::npos) return "Sleep Herb";
         if (lo.find("edore") != std::string::npos || lo.find("ore_crystal") != std::string::npos) return "Crystal Ore";
         if (lo.find("seacalappa") != std::string::npos) return "Sea Crab";
+        if (lo.find("bonemound") != std::string::npos || lo.find("bonepile") != std::string::npos) return "Bonepile";
         if (lo.find("fruit") != std::string::npos || lo.find("seed") != std::string::npos) return "Fruit/Seed";
         if (lo.find("flashfly") != std::string::npos) return "Flashfly";
         if (lo.find("runyingchong") != std::string::npos) return "Scout Bug";
@@ -1148,7 +1154,7 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
         lo.find("wheat") != std::string::npos || lo.find("plant") != std::string::npos ||
         lo.find("seed") != std::string::npos || lo.find("ore") != std::string::npos ||
         lo.find("crystal") != std::string::npos || lo.find("mineral") != std::string::npos ||
-        lo.find("bonepile") != std::string::npos) {
+        lo.find("bonepile") != std::string::npos || lo.find("bonemound") != std::string::npos) {
         ci.is_loot = true; ci.loot_kind = ENT_FLORA;
         ci.label = FormatMhoLabel(nm, false);
         return ci;
@@ -1172,7 +1178,7 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
                     ci.is_monster = true;
                     ci.is_flying = (lo.find("wingdrake") != std::string::npos || lo.find("mernos") != std::string::npos ||
                                     lo.find("yilong") != std::string::npos || lo.find("worm") != std::string::npos ||
-                                    lo.find("vespoid") != std::string::npos || lo.find("bird") != std::string::npos);
+                                    lo.find("vespoid") != std::string::npos || lo.find("jufeng") != std::string::npos || lo.find("bird") != std::string::npos);
                     ci.label = FormatMhoLabel(nm, true);
                     return ci;
                 }
@@ -1803,11 +1809,131 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
 // =========================================================================
 // Kernel Reader Thread (~60-100Hz; 0% BG idle when All OFF)
 // =========================================================================
-static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
+static void DumpReflectedProps(FILE* f, const byte_mem::Client& cli, CachedFNamePool& fn,
+                               const RuntimeMhoOffsets& ro, const char* tag, uint64_t obj, int max_hops = 5) {
+    if (!IsValidPtr(obj)) return;
+    obj = byte_mem::Client::UntagUserPtr(obj);
+    uint64_t cls = 0;
+    if (!cli.Read<uint64_t>(obj + ro.uobj_cls, cls) || !IsValidPtr(cls)) return;
+    cls = byte_mem::Client::UntagUserPtr(cls);
+    uint32_t cfi = 0; std::string cnm;
+    if (cli.Read<uint32_t>(cls + ro.uobj_name, cfi)) cnm = fn.Get(cli, cfi);
+    std::fprintf(f, "  [%s] obj=0x%llx cls=%s\n", tag, static_cast<unsigned long long>(obj), cnm.c_str());
+
+    uint64_t cur_s = cls;
+    int shown = 0;
+    for (int hop = 0; hop < max_hops && IsValidPtr(cur_s) && shown < 55; ++hop) {
+        uint32_t sfi = 0; std::string snm;
+        if (cli.Read<uint32_t>(cur_s + ro.uobj_name, sfi)) snm = fn.Get(cli, sfi);
+        if (snm == "Object" || snm == "Actor" || snm == "ActorComponent" || snm.empty()) break;
+        uint64_t prop = 0;
+        if (cli.Read<uint64_t>(cur_s + mho::kUStructChildProperties, prop)) {
+            int guard = 0;
+            while (IsValidPtr(prop) && guard++ < 120 && shown < 55) {
+                prop = byte_mem::Client::UntagUserPtr(prop);
+                uint32_t pfi = 0, poff = 0;
+                uint64_t pcls = 0, pnext = 0;
+                cli.Read<uint64_t>(prop + mho::kFFieldClass, pcls);
+                cli.Read<uint64_t>(prop + mho::kFFieldNext, pnext);
+                cli.Read<uint32_t>(prop + mho::kFFieldName, pfi);
+                cli.Read<uint32_t>(prop + mho::kFPropOffset, poff);
+                std::string pnm = fn.Get(cli, pfi);
+                std::string tnm;
+                if (IsValidPtr(pcls)) {
+                    uint32_t tfi = 0;
+                    if (cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(pcls), tfi)) tnm = fn.Get(cli, tfi);
+                }
+                if (!pnm.empty() && poff < 0x4000U) {
+                    if (tnm.find("Float") != std::string::npos) {
+                        float v = 0; cli.Read<float>(obj + poff, v);
+                        std::fprintf(f, "    +0x%04X %-34s (f32)=%.3f\n", poff, pnm.c_str(), v);
+                        shown++;
+                    } else if (tnm.find("Double") != std::string::npos) {
+                        double v = 0; cli.Read<double>(obj + poff, v);
+                        std::fprintf(f, "    +0x%04X %-34s (f64)=%.3f\n", poff, pnm.c_str(), v);
+                        shown++;
+                    } else if (tnm.find("Int") != std::string::npos) {
+                        int32_t v = 0; cli.Read<int32_t>(obj + poff, v);
+                        std::fprintf(f, "    +0x%04X %-34s (i32)=%d\n", poff, pnm.c_str(), v);
+                        shown++;
+                    } else if (tnm.find("Object") != std::string::npos) {
+                        uint64_t pv = 0; cli.Read<uint64_t>(obj + poff, pv);
+                        pv = byte_mem::Client::UntagUserPtr(pv);
+                        std::string pcnm;
+                        if (IsValidPtr(pv)) {
+                            uint64_t pc2 = 0; uint32_t pfi2 = 0;
+                            if (cli.Read<uint64_t>(pv + ro.uobj_cls, pc2) && IsValidPtr(pc2) &&
+                                cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(pc2) + ro.uobj_name, pfi2))
+                                pcnm = fn.Get(cli, pfi2);
+                        }
+                        if (!pcnm.empty()) {
+                            std::fprintf(f, "    +0x%04X %-34s (ptr)=0x%llx (%s)\n", poff, pnm.c_str(),
+                                         static_cast<unsigned long long>(pv), pcnm.c_str());
+                            shown++;
+                        }
+                    } else if (tnm.find("Array") != std::string::npos || tnm.find("Map") != std::string::npos) {
+                        struct { uint64_t d; int32_t c; int32_t m; } ar{};
+                        cli.Read(obj + poff, ar);
+                        std::fprintf(f, "    +0x%04X %-34s (%s) d=0x%llx cnt=%d max=%d\n", poff, pnm.c_str(),
+                                     tnm.c_str(), static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(ar.d)), ar.c, ar.m);
+                        shown++;
+                    } else if (tnm.find("Struct") != std::string::npos) {
+                        std::fprintf(f, "    +0x%04X %-34s (struct)\n", poff, pnm.c_str());
+                        shown++;
+                    }
+                }
+                prop = pnext;
+            }
+        }
+        uint64_t sup = 0;
+        if (!cli.Read<uint64_t>(cur_s + ro.ref_super, sup)) break;
+        cur_s = byte_mem::Client::UntagUserPtr(sup);
+    }
+}
+
+static void DumpArmFunc(FILE* f, const byte_mem::Client& cli, uint64_t mod_base,
+                        const char* name, uint64_t rva) {
+    if (!mod_base || !rva || !cli.HasTextPatch()) return;
+    uint32_t ins[32] = {};
+    if (!cli.ReadTextPatch(mod_base + rva, ins, sizeof(ins))) {
+        std::fprintf(f, "  [%s @ 0x%llX] read_err\n", name, static_cast<unsigned long long>(rva));
+        return;
+    }
+    std::fprintf(f, "  [%s @ 0x%llX]:\n   ", name, static_cast<unsigned long long>(rva));
+    uint64_t inner_rva = 0;
+    for (int i = 0; i < 24; ++i) {
+        std::fprintf(f, " %08X", ins[i]);
+        if ((i & 7) == 7 && i < 23) std::fprintf(f, "\n   ");
+        const uint32_t w = ins[i];
+        if ((w & 0xFC000000U) == 0x94000000U || (w & 0xFC000000U) == 0x14000000U) {
+            int32_t imm26 = static_cast<int32_t>(w & 0x03FFFFFFU);
+            if (imm26 & 0x02000000) imm26 |= ~0x03FFFFFF;
+            const int64_t tgt = static_cast<int64_t>(rva) + static_cast<int64_t>(i) * 4 + static_cast<int64_t>(imm26) * 4;
+            if (tgt > 0x08000000LL && tgt < 0x14000000LL) inner_rva = static_cast<uint64_t>(tgt);
+        }
+        if (w == 0xD65F03C0U && i >= 2) break;
+    }
+    std::fprintf(f, "\n");
+    if (inner_rva && inner_rva != rva) {
+        uint32_t iins[48] = {};
+        if (cli.ReadTextPatch(mod_base + inner_rva, iins, sizeof(iins))) {
+            std::fprintf(f, "    -> inner @ 0x%llX:\n     ", static_cast<unsigned long long>(inner_rva));
+            for (int i = 0; i < 48; ++i) {
+                std::fprintf(f, " %08X", iins[i]);
+                if ((i & 7) == 7 && i < 47) std::fprintf(f, "\n     ");
+                if (iins[i] == 0xD65F03C0U && i >= 4) break;
+            }
+            std::fprintf(f, "\n");
+        }
+    }
+}
+
+static void DumpDiagLog(const byte_mem::Client& cli, CachedFNamePool& fnames,
+                        const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
     auto write_to = [&](const std::string& path) -> bool {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
-        std::fprintf(f, "=== Runtime Diag (UE5.5 v2.0) ===\n");
+        std::fprintf(f, "=== Runtime Diag (UE5.5 v2.1) ===\n");
         std::fprintf(f, "PID=%d Map=%s INI=%d GW=%s Cam=%d FOV=%.1f Cbt=%s\n",
                      ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.gw_diag.c_str(),
                      ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cbt_diag.c_str());
@@ -1823,13 +1949,69 @@ static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
         }
         for (const auto& e : ws.entities) {
             if (e.kind == ENT_BOSS || e.kind == ENT_SMALL_MON) {
-                std::fprintf(f, "  [%s] %-18s %5.1fm HP=%.0f/%.0f Rage=%.2f/%.2f Stam=%.0f/%.0f Broken=%d\n",
+                std::fprintf(f, "  [%s] %-18s %5.1fm HP=%.0f/%.0f Rage=%.2f/%.2f Stam=%.0f/%.0f Parts=%d\n",
                              e.kind == ENT_BOSS ? "BOSS" : "SMAL", e.label.c_str(), e.dist_m,
                              e.hp, e.max_hp, e.rage, e.max_rage, e.stamina, e.max_stamina, e.broken_parts);
             }
         }
+        // --- DEEP COMBAT & PART-BREAK PROBE (100% RO) ---
+        std::fprintf(f, "\n=== Combat & PartBreak Probe ===\n");
+        if (IsValidPtr(ws.local_pawn)) {
+            uint64_t lattr = 0, latk = 0;
+            cli.Read<uint64_t>(ws.local_pawn + ro.char_attr_comp, lattr);
+            cli.Read<uint64_t>(ws.local_pawn + ro.char_atk_comp, latk);
+            lattr = byte_mem::Client::UntagUserPtr(lattr);
+            latk  = byte_mem::Client::UntagUserPtr(latk);
+            std::fprintf(f, "Player pawn=0x%llx Attr=0x%llx AtkComp=0x%llx\n",
+                         static_cast<unsigned long long>(ws.local_pawn),
+                         static_cast<unsigned long long>(lattr),
+                         static_cast<unsigned long long>(latk));
+            if (IsValidPtr(latk)) {
+                float ec[4] = {}; double ai_m = 0.0;
+                cli.ReadRaw(latk + ro.atk_eff_thr_off, ec, sizeof(ec));
+                cli.Read<double>(latk + ro.atk_eff_thr_off + 0x60ULL, ai_m);
+                std::fprintf(f, "  AtkComp+0x250: Thr=%.1f Floor=%.1f EleThr=%.1f EleFloor=%.1f AiMult=%.3f\n",
+                             ec[0], ec[1], ec[2], ec[3], ai_m);
+            }
+            if (IsValidPtr(lattr)) {
+                float snap_f[256] = {};
+                if (cli.ReadRaw(lattr + 0x03F0ULL, snap_f, sizeof(snap_f))) {
+                    std::fprintf(f, "  CombatSnapshot(+0x03F0) non-zero:");
+                    int n = 0;
+                    for (int i = 0; i < 256 && n < 24; ++i) {
+                        if (std::isfinite(snap_f[i]) && std::fabs(snap_f[i]) > 0.001f && std::fabs(snap_f[i]) < 1e7f) {
+                            std::fprintf(f, " [%d]=%.1f", i, snap_f[i]);
+                            n++;
+                        }
+                    }
+                    std::fprintf(f, "\n");
+                }
+            }
+        }
+        if (IsValidPtr(ws.pet_actor)) {
+            DumpReflectedProps(f, cli, fnames, ro, "PET_ACTOR", ws.pet_actor, 4);
+        }
+        if (IsValidPtr(ws.sample_mon)) {
+            std::fprintf(f, "SampleMon=0x%llx (%s)\n", static_cast<unsigned long long>(ws.sample_mon), ws.sample_mon_cls.c_str());
+            uint64_t mbp = 0, msv = 0;
+            cli.Read<uint64_t>(ws.sample_mon + ro.mon_break_comp, mbp);
+            cli.Read<uint64_t>(ws.sample_mon + ro.mon_state_view, msv);
+            if (IsValidPtr(mbp)) DumpReflectedProps(f, cli, fnames, ro, "MON_BREAK_COMP", mbp, 4);
+            if (IsValidPtr(msv)) DumpReflectedProps(f, cli, fnames, ro, "MON_STATE_VIEW", msv, 3);
+        }
+        if (ws.mod_base != 0) {
+            std::fprintf(f, "CodeProbe (mod=0x%llx):\n", static_cast<unsigned long long>(ws.mod_base));
+            DumpArmFunc(f, cli, ws.mod_base, "F0_ExecDmg",   0x0CD3C484ULL);
+            DumpArmFunc(f, cli, ws.mod_base, "F1_EffAtk",    0x0D4B41A4ULL);
+            DumpArmFunc(f, cli, ws.mod_base, "F2_MotionVal", 0x0D073368ULL);
+            DumpArmFunc(f, cli, ws.mod_base, "F3_CbtScale",  0x0D07A9CCULL);
+            DumpArmFunc(f, cli, ws.mod_base, "F4_CalcPart",  0x0C489FD8ULL);
+            DumpArmFunc(f, cli, ws.mod_base, "F5_TakeDmg",   0x111D1418ULL);
+            DumpArmFunc(f, cli, ws.mod_base, "F6_PBFlat",    ro.rva_part_break_flat);
+            DumpArmFunc(f, cli, ws.mod_base, "F7_PBPct",     ro.rva_part_break_pct);
+        }
         if (!ws.sample_classes.empty()) {
-            std::fprintf(f, "Top Actor Classes (across %d levels):\n", ws.levels_scanned);
+            std::fprintf(f, "\nTop Actor Classes (across %d levels):\n", ws.levels_scanned);
             for (const auto& sc : ws.sample_classes) {
                 std::fprintf(f, "  %4dx  %s\n", sc.second, sc.first.c_str());
             }
@@ -2134,6 +2316,13 @@ static void ReaderThreadMain() {
                                 const auto& ci = cit->second;
                                 if (diag_now && !ci.raw_name.empty()) {
                                     diag_cls_cnt[ci.raw_name]++;
+                                    if (ws.pet_actor == 0 && ci.raw_name.find("HuntingPet") != std::string::npos) {
+                                        ws.pet_actor = ap;
+                                    }
+                                    if (ws.sample_mon == 0 && ci.is_monster) {
+                                        ws.sample_mon = ap;
+                                        ws.sample_mon_cls = ci.raw_name;
+                                    }
                                     if (ws.nearby_actors_diag.size() < 40U) {
                                         uint64_t drt = 0; Vec3d dpos{};
                                         if (cli.Read<uint64_t>(ap + ro.actor_root_comp, drt) &&
@@ -2495,7 +2684,7 @@ static void ReaderThreadMain() {
                 ws.cbt_diag = cbt_st.dirty_part_patch ? (cbt_st.diag + "+PB") : cbt_st.diag;
                 ws.local_base_atk = cbt_st.has_orig ? cbt_st.orig_atk : ws.local_atk;
 
-                if (g_eng.dump_debug_req.exchange(false)) DumpDiagLog(ws, ro);
+                if (g_eng.dump_debug_req.exchange(false)) DumpDiagLog(cli, fnames, ws, ro);
             }
         }
 
@@ -3115,7 +3304,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         // Right version badge
         {
-            const char* ver = "STUDIO · 2.0";
+            const char* ver = "STUDIO · 2.1";
             const ImVec2 bsz = CalcFontSz(ver, 11.8f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 16.0f * S, topMidY - bsz.y * 0.5f), 11.8f * S, muted, ver, true);
         }
