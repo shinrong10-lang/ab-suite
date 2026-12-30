@@ -51,7 +51,7 @@ namespace {
 
 static constexpr double kPiD = 3.14159265358979323846;
 static constexpr double kDeg2RadD = kPiD / 180.0;
-static constexpr int    kConfigVersion = 106;
+static constexpr int    kConfigVersion = 107;
 
 // Layer-4 stack-decoded paths (zero plaintext in .rodata)
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
@@ -282,16 +282,14 @@ struct OverlayConfig {
     bool  show_touch_dot = false;
     int   touch_rot_override = -1;
 
-    // Visuals (100% Read-Only Monster & Boss ESP)
+    // Visuals (100% Read-Only Clean Monster Bars — no boxes, names OFF by default)
     bool  esp_enabled = false;
     bool  esp_boss_only = false;
-    bool  esp_box = true;
-    int   esp_box_style = 0; // 0=Corner, 1=Full, 2=3D
     bool  esp_hp_bar = true;
     bool  esp_rage_bar = true;
     bool  esp_exhaust_bar = true;
-    bool  esp_name = true;
-    bool  esp_distance = true;
+    bool  esp_name = false;
+    bool  esp_distance = false;
     bool  esp_line = false;
     int   esp_line_target = 0; // 0=Top, 1=Center, 2=Bottom
     bool  esp_alert = true;
@@ -300,6 +298,7 @@ struct OverlayConfig {
     int   w2s_aspect_mode = 0; // 0=Auto, 1=XFOV, 2=YFOV 16:9
 
     // Loot, Auto-Grab (Vacuum), Auto-Open & Toggleable TP
+    bool  loot_show_labels = false;    // Keep OFF for clean screen (Auto Grab still works without text clutter!)
     bool  loot_treasures = false;
     bool  loot_flora = false;
     bool  loot_endemic = false;
@@ -522,15 +521,15 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     if (!f) { SetToast("Save failed"); return; }
     std::fprintf(f, "cfg_ver=%d\ntheme_id=%d\nmenu_size=%d\nui_alpha=%.3f\nprotected_layer=%d\npill_mode=%d\ntouch_rot=%d\n",
                  kConfigVersion, c.theme_id, c.menu_size, c.ui_alpha, c.streamproof ? 1 : 0, c.pill_mode, c.touch_rot_override);
-    std::fprintf(f, "esp_enabled=%d\nesp_boss_only=%d\nesp_box=%d\nesp_box_style=%d\nesp_hp_bar=%d\nesp_rage_bar=%d\n",
-                 c.esp_enabled ? 1 : 0, c.esp_boss_only ? 1 : 0, c.esp_box ? 1 : 0, c.esp_box_style,
+    std::fprintf(f, "esp_enabled=%d\nesp_boss_only=%d\nesp_hp_bar=%d\nesp_rage_bar=%d\n",
+                 c.esp_enabled ? 1 : 0, c.esp_boss_only ? 1 : 0,
                  c.esp_hp_bar ? 1 : 0, c.esp_rage_bar ? 1 : 0);
     std::fprintf(f, "esp_name=%d\nesp_distance=%d\nesp_line=%d\nesp_line_target=%d\nesp_alert=%d\nesp_count=%d\n",
                  c.esp_name ? 1 : 0, c.esp_distance ? 1 : 0, c.esp_line ? 1 : 0, c.esp_line_target,
                  c.esp_alert ? 1 : 0, c.esp_count ? 1 : 0);
     std::fprintf(f, "monster_max_dist=%.1f\nw2s_aspect_mode=%d\n", c.monster_max_dist, c.w2s_aspect_mode);
-    std::fprintf(f, "loot_treasures=%d\nloot_flora=%d\nloot_endemic=%d\nloot_world=%d\nloot_max_dist=%.1f\nloot_max_shown=%.0f\nloot_text_size=%.1f\n",
-                 c.loot_treasures ? 1 : 0, c.loot_flora ? 1 : 0, c.loot_endemic ? 1 : 0, c.loot_world ? 1 : 0,
+    std::fprintf(f, "loot_show_labels=%d\nloot_treasures=%d\nloot_flora=%d\nloot_endemic=%d\nloot_world=%d\nloot_max_dist=%.1f\nloot_max_shown=%.0f\nloot_text_size=%.1f\n",
+                 c.loot_show_labels ? 1 : 0, c.loot_treasures ? 1 : 0, c.loot_flora ? 1 : 0, c.loot_endemic ? 1 : 0, c.loot_world ? 1 : 0,
                  c.loot_max_dist, c.loot_max_shown, c.loot_text_size);
     std::fprintf(f, "loot_grab_dist=%.1f\nloot_open_interval=%.2f\nloot_open_tap_x=%.3f\nloot_open_tap_y=%.3f\ntp_mode=%d\ntp_height=%.1f\ntp_hop_delay=%.2f\n",
                  c.loot_grab_dist, c.loot_open_interval, c.loot_open_tap_x, c.loot_open_tap_y, c.tp_mode, c.tp_height, c.tp_hop_delay);
@@ -566,8 +565,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "touch_rot") c.touch_rot_override = std::clamp(iv, -1, 3);
         else if (k == "esp_enabled") c.esp_enabled = (iv != 0);
         else if (k == "esp_boss_only") c.esp_boss_only = (iv != 0);
-        else if (k == "esp_box") c.esp_box = (iv != 0);
-        else if (k == "esp_box_style") c.esp_box_style = std::clamp(iv, 0, 2);
+        else if (k == "loot_show_labels") c.loot_show_labels = (iv != 0);
         else if (k == "esp_hp_bar") c.esp_hp_bar = (iv != 0);
         else if (k == "esp_rage_bar") c.esp_rage_bar = (iv != 0);
         else if (k == "esp_name") c.esp_name = (iv != 0);
@@ -1082,6 +1080,9 @@ static std::string FormatMhoLabel(const std::string& cls, bool is_monster) {
         if (lo.find("mushroom") != std::string::npos) return "Mushroom";
         if (lo.find("renascencegrass") != std::string::npos) return "Revive Grass";
         if (lo.find("poisoncup") != std::string::npos) return "Poisoncup";
+        if (lo.find("anesthesia") != std::string::npos) return "Sleep Herb";
+        if (lo.find("edore") != std::string::npos || lo.find("ore_crystal") != std::string::npos) return "Crystal Ore";
+        if (lo.find("seacalappa") != std::string::npos) return "Sea Crab";
         if (lo.find("fruit") != std::string::npos || lo.find("seed") != std::string::npos) return "Fruit/Seed";
         if (lo.find("flashfly") != std::string::npos) return "Flashfly";
         if (lo.find("runyingchong") != std::string::npos) return "Scout Bug";
@@ -1806,7 +1807,7 @@ static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
     auto write_to = [&](const std::string& path) -> bool {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
-        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.9) ===\n");
+        std::fprintf(f, "=== Runtime Diag (UE5.5 v2.0) ===\n");
         std::fprintf(f, "PID=%d Map=%s INI=%d GW=%s Cam=%d FOV=%.1f Cbt=%s\n",
                      ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.gw_diag.c_str(),
                      ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cbt_diag.c_str());
@@ -2597,14 +2598,16 @@ static void DrawOffscreenArrow(ImDrawList* draw, float sw, float sh, float uiSca
 }
 
 static void RenderMhoEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, float sw, float sh) {
+    // Auto-hide ESP clutter while browsing in-game menus (Forge, Shop, Achievements, Map)
+    if (g_eng.game_ui_paused.load(std::memory_order_acquire)) return;
+
     ImDrawList* draw = ImGui::GetBackgroundDrawList();
     const float uiScale = std::clamp(sh / 1080.0f, 0.90f, 1.35f);
-    const float boxThick = 1.6f * uiScale;
     OffscreenCand offCands[32]; int offCount = 0;
 
     if (ws.cam.valid) {
-        struct PillRect { float x0, y0, x1, y1; };
-        PillRect placed[48]{}; int placedCnt = 0;
+        struct LabelRect { float x0, y0, x1, y1; };
+        LabelRect placed[32]{}; int placedCnt = 0;
 
         for (const auto& e : ws.entities) {
             if (e.kind == ENT_BOSS || e.kind == ENT_SMALL_MON) {
@@ -2612,7 +2615,6 @@ static void RenderMhoEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, floa
                 const bool isBoss = (e.kind == ENT_BOSS);
                 const ImU32 col = isBoss ? IM_COL32(255, 76, 76, 255) : IM_COL32(78, 212, 255, 255);
                 const double halfH = isBoss ? 145.0 : 65.0;
-                const double halfW = isBoss ? 120.0 : 55.0;
                 const Vec3d topW{ e.pos.x, e.pos.y, e.pos.z + halfH };
                 const Vec3d botW{ e.pos.x, e.pos.y, e.pos.z - halfH * 0.6 };
 
@@ -2643,91 +2645,42 @@ static void RenderMhoEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, floa
                     draw->AddLine(start, ImVec2(cx, y), WithAlphaU32(col, 0.55f), 1.3f * uiScale);
                 }
 
-                if (cfg.esp_box) {
-                    const ImU32 shC = IM_COL32(0, 0, 0, 185);
-                    bool drew3d = false;
-                    if (cfg.esp_box_style == 2) {
-                        const Vec3d wc[8] = {
-                            { e.pos.x - halfW, e.pos.y - halfW, botW.z }, { e.pos.x + halfW, e.pos.y - halfW, botW.z },
-                            { e.pos.x + halfW, e.pos.y + halfW, botW.z }, { e.pos.x - halfW, e.pos.y + halfW, botW.z },
-                            { e.pos.x - halfW, e.pos.y - halfW, topW.z }, { e.pos.x + halfW, e.pos.y - halfW, topW.z },
-                            { e.pos.x + halfW, e.pos.y + halfW, topW.z }, { e.pos.x - halfW, e.pos.y + halfW, topW.z }
-                        };
-                        ImVec2 sc[8]{}; bool ok8 = true;
-                        for (int k = 0; k < 8; ++k) {
-                            float px2 = 0, py2 = 0, pd2 = 0;
-                            if (!ProjectUE5(ws.cam, wc[k], sw, sh, px2, py2, pd2, cfg.w2s_aspect_mode) || pd2 < 20.0f) { ok8 = false; break; }
-                            sc[k] = ImVec2(px2, py2);
-                        }
-                        if (ok8) {
-                            static const int kE[12][2] = {{0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}};
-                            for (int k = 0; k < 12; ++k) {
-                                draw->AddLine(sc[kE[k][0]], sc[kE[k][1]], shC, boxThick + 1.0f);
-                                draw->AddLine(sc[kE[k][0]], sc[kE[k][1]], col, boxThick);
-                            }
-                            drew3d = true;
-                        }
-                    }
-                    if (!drew3d && cfg.esp_box_style == 1) {
-                        draw->AddRect(ImVec2(x - 1, y - 1), ImVec2(x + bW + 1, y + bH + 1), shC, 2.0f, 0, boxThick + 1.2f);
-                        draw->AddRect(ImVec2(x, y), ImVec2(x + bW, y + bH), col, 2.0f, 0, boxThick);
-                    } else if (!drew3d) {
-                        const float lW = std::max(5.0f, bW * 0.22f), lH = std::max(5.0f, bH * 0.18f);
-                        const ImVec2 cs[8][2] = {
-                            { ImVec2(x, y), ImVec2(x + lW, y) }, { ImVec2(x, y), ImVec2(x, y + lH) },
-                            { ImVec2(x + bW, y), ImVec2(x + bW - lW, y) }, { ImVec2(x + bW, y), ImVec2(x + bW, y + lH) },
-                            { ImVec2(x, y + bH), ImVec2(x + lW, y + bH) }, { ImVec2(x, y + bH), ImVec2(x, y + bH - lH) },
-                            { ImVec2(x + bW, y + bH), ImVec2(x + bW - lW, y + bH) }, { ImVec2(x + bW, y + bH), ImVec2(x + bW, y + bH - lH) }
-                        };
-                        for (int k = 0; k < 8; ++k) {
-                            draw->AddLine(cs[k][0], cs[k][1], shC, boxThick + 1.1f);
-                            draw->AddLine(cs[k][0], cs[k][1], col, boxThick);
-                        }
-                    }
-                }
-
-                // Live Monster Health Bar + Rage / Exhaust Bars
+                // Clean Live Monster Health Bar + Rage / Exhaust Bars (no bounding box!)
                 float topY = y - 4.0f * uiScale;
                 if (cfg.esp_exhaust_bar && isBoss && e.max_stamina > 1.0f) {
-                    const float barW = std::max(bW, 74.0f * uiScale), barH = 3.5f * uiScale;
+                    const float barW = std::clamp(bW, 74.0f * uiScale, 130.0f * uiScale), barH = 3.5f * uiScale;
                     const float bx = cx - barW * 0.5f, by = topY - barH;
                     const float sf = std::clamp(e.stamina / e.max_stamina, 0.0f, 1.0f);
-                    draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW, by + barH), IM_COL32(10, 12, 18, 210), 2.0f);
+                    draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW, by + barH), IM_COL32(10, 12, 18, 195), 2.0f);
                     draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW * sf, by + barH), IM_COL32(72, 206, 255, 255), 2.0f);
                     topY = by - 2.5f * uiScale;
                 }
                 if (cfg.esp_rage_bar && isBoss && e.max_rage > 0.001f) {
-                    const float barW = std::max(bW, 74.0f * uiScale), barH = 4.0f * uiScale;
+                    const float barW = std::clamp(bW, 74.0f * uiScale, 130.0f * uiScale), barH = 4.0f * uiScale;
                     const float bx = cx - barW * 0.5f, by = topY - barH;
                     const float rf = std::clamp(e.rage / e.max_rage, 0.0f, 1.0f);
-                    draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW, by + barH), IM_COL32(10, 12, 18, 210), 2.0f);
+                    draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW, by + barH), IM_COL32(10, 12, 18, 195), 2.0f);
                     draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW * rf, by + barH), IM_COL32(255, 148, 38, 255), 2.0f);
                     topY = by - 3.0f * uiScale;
                 }
                 if (cfg.esp_hp_bar && e.max_hp > 1.0f) {
-                    const float barW = std::max(bW, 84.0f * uiScale), barH = (isBoss ? 7.0f : 5.0f) * uiScale;
+                    const float barW = std::clamp(bW, 72.0f * uiScale, 130.0f * uiScale), barH = (isBoss ? 6.5f : 4.5f) * uiScale;
                     const float bx = cx - barW * 0.5f, by = topY - barH;
                     const float hf = std::clamp(e.hp / e.max_hp, 0.0f, 1.0f);
                     const ImU32 hpC = (hf > 0.5f) ? IM_COL32(62, 224, 118, 255)
                                     : (hf > 0.25f) ? IM_COL32(255, 198, 48, 255) : IM_COL32(255, 62, 74, 255);
-                    draw->AddRectFilled(ImVec2(bx - 1, by - 1), ImVec2(bx + barW + 1, by + barH + 1), IM_COL32(8, 10, 14, 230), 3.0f);
+                    draw->AddRectFilled(ImVec2(bx - 1, by - 1), ImVec2(bx + barW + 1, by + barH + 1), IM_COL32(8, 10, 14, 210), 2.5f);
                     draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + barW * hf, by + barH), hpC, 2.0f);
                     topY = by - 3.0f * uiScale;
                 }
+                // Optional clean shadow-only text (no dark background boxes!)
                 if (cfg.esp_name || cfg.esp_distance) {
-                    char buf[96];
+                    char buf[80];
                     if (cfg.esp_name && e.max_hp > 1.0f) {
-                        if (cfg.esp_distance) {
-                            if (isBoss && e.broken_parts > 0)
-                                std::snprintf(buf, sizeof(buf), "[BOSS] %s %.0f/%.0f [P:%d] (%.0fm)",
-                                              e.label.c_str(), e.hp, e.max_hp, e.broken_parts, e.dist_m);
-                            else
-                                std::snprintf(buf, sizeof(buf), "%s%s %.0f/%.0f (%.0fm)",
-                                              isBoss ? "[BOSS] " : "", e.label.c_str(), e.hp, e.max_hp, e.dist_m);
-                        }
+                        if (cfg.esp_distance)
+                            std::snprintf(buf, sizeof(buf), "%s %.0f/%.0f (%.0fm)", e.label.c_str(), e.hp, e.max_hp, e.dist_m);
                         else
-                            std::snprintf(buf, sizeof(buf), "%s%s %.0f/%.0f",
-                                          isBoss ? "[BOSS] " : "", e.label.c_str(), e.hp, e.max_hp);
+                            std::snprintf(buf, sizeof(buf), "%s %.0f/%.0f", e.label.c_str(), e.hp, e.max_hp);
                     } else if (cfg.esp_name && cfg.esp_distance) {
                         std::snprintf(buf, sizeof(buf), "%s %.0fm", e.label.c_str(), e.dist_m);
                     } else if (cfg.esp_name) {
@@ -2735,16 +2688,15 @@ static void RenderMhoEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, floa
                     } else {
                         std::snprintf(buf, sizeof(buf), "%.0fm", e.dist_m);
                     }
-                    const float px = (isBoss ? 13.5f : 12.2f) * uiScale;
+                    const float px = (isBoss ? 13.0f : 11.8f) * uiScale;
                     const ImVec2 ts = CalcFontSz(buf, px, true);
-                    const float pw = ts.x + 10.0f * uiScale, ph = ts.y + 4.0f * uiScale;
-                    const float bx = cx - pw * 0.5f, by = topY - ph;
-                    draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + pw, by + ph), IM_COL32(10, 12, 18, 215), 4.0f * uiScale);
-                    draw->AddRect(ImVec2(bx, by), ImVec2(bx + pw, by + ph), WithAlphaU32(col, 0.85f), 4.0f * uiScale, 0, 1.0f);
-                    DrawUiText(draw, ImVec2(bx + 5.0f * uiScale, by + 2.0f * uiScale), px, IM_COL32(252, 254, 255, 255), buf, true);
+                    const float tx = cx - ts.x * 0.5f, ty = topY - ts.y;
+                    DrawUiText(draw, ImVec2(tx + 1.0f, ty + 1.0f), px, IM_COL32(0, 0, 0, 225), buf, true);
+                    DrawUiText(draw, ImVec2(tx, ty), px, isBoss ? IM_COL32(255, 118, 118, 255) : IM_COL32(246, 250, 255, 245), buf, true);
                 }
             } else {
-                // Gathering / Treasure pills
+                // Loot ESP labels ONLY when explicitly enabled AND >3.8m away (never stack pulled items on character!)
+                if (!cfg.loot_show_labels || e.dist_m <= 3.8f) continue;
                 if (e.kind == ENT_TREASURE && !cfg.loot_treasures) continue;
                 if (e.kind == ENT_FLORA    && !cfg.loot_flora) continue;
                 if (e.kind == ENT_ENDEMIC  && !cfg.loot_endemic) continue;
@@ -2754,33 +2706,28 @@ static void RenderMhoEsp(const WorldSnapshot& ws, const OverlayConfig& cfg, floa
                 if (!ProjectUE5(ws.cam, e.pos, sw, sh, sx, sy, dep, cfg.w2s_aspect_mode)) continue;
                 if (sx < -20 || sx > sw + 20 || sy < -20 || sy > sh + 20) continue;
 
-                const ImU32 lc = (e.kind == ENT_TREASURE) ? IM_COL32(255, 204, 58, 255)
-                               : (e.kind == ENT_FLORA)    ? IM_COL32(96, 232, 148, 255)
-                               : (e.kind == ENT_ENDEMIC)  ? IM_COL32(92, 218, 255, 255)
-                                                          : IM_COL32(204, 152, 255, 255);
+                const ImU32 lc = (e.kind == ENT_TREASURE) ? IM_COL32(255, 210, 72, 255)
+                               : (e.kind == ENT_FLORA)    ? IM_COL32(110, 238, 158, 245)
+                               : (e.kind == ENT_ENDEMIC)  ? IM_COL32(104, 224, 255, 245)
+                                                          : IM_COL32(208, 162, 255, 245);
                 char lb[48]; std::snprintf(lb, sizeof(lb), "%s %.0fm", e.label.c_str(), e.dist_m);
-                const float lpx = std::clamp(cfg.loot_text_size, 11.0f, 20.0f) * uiScale;
+                const float lpx = std::clamp(cfg.loot_text_size, 11.0f, 18.0f) * uiScale;
                 const ImVec2 ts = CalcFontSz(lb, lpx, true);
-                const float pw = ts.x + 12.0f * uiScale, ph = ts.y + 5.0f * uiScale;
-                if (placedCnt < 48) {
-                    float bx = std::clamp(sx - pw * 0.5f, 4.0f, std::max(4.0f, sw - pw - 4.0f));
-                    float by = std::clamp(sy - ph - 4.0f * uiScale, 4.0f, std::max(4.0f, sh - ph - 4.0f));
-                    for (int pass = 0; pass < 4; ++pass) {
-                        bool hit = false;
-                        for (int pi = 0; pi < placedCnt; ++pi) {
-                            const auto& r = placed[pi];
-                            if (bx < r.x1 + 2 && bx + pw > r.x0 - 2 && by < r.y1 + 2 && by + ph > r.y0 - 2) {
-                                by = r.y0 - ph - 3.0f; hit = true;
-                            }
+                if (placedCnt < 32) {
+                    float bx = std::clamp(sx - ts.x * 0.5f, 4.0f, std::max(4.0f, sw - ts.x - 4.0f));
+                    float by = std::clamp(sy - ts.y - 4.0f * uiScale, 4.0f, std::max(4.0f, sh - ts.y - 4.0f));
+                    bool overlap = false;
+                    for (int pi = 0; pi < placedCnt; ++pi) {
+                        const auto& r = placed[pi];
+                        if (bx < r.x1 + 4 && bx + ts.x > r.x0 - 4 && by < r.y1 + 2 && by + ts.y > r.y0 - 2) {
+                            overlap = true; break;
                         }
-                        if (!hit) break;
                     }
-                    by = std::clamp(by, 4.0f, std::max(4.0f, sh - ph - 4.0f));
-                    placed[placedCnt++] = { bx, by, bx + pw, by + ph };
-                    draw->AddCircleFilled(ImVec2(sx, sy), 2.8f * uiScale, lc, 10);
-                    draw->AddRectFilled(ImVec2(bx, by), ImVec2(bx + pw, by + ph), IM_COL32(10, 12, 18, 215), 4.0f * uiScale);
-                    draw->AddRect(ImVec2(bx, by), ImVec2(bx + pw, by + ph), WithAlphaU32(lc, 0.80f), 4.0f * uiScale, 0, 1.0f);
-                    DrawUiText(draw, ImVec2(bx + 6.0f * uiScale, by + 2.5f * uiScale), lpx, lc, lb, true);
+                    if (overlap) continue; // Skip overlapping clutter instead of stacking tall towers!
+                    placed[placedCnt++] = { bx, by, bx + ts.x, by + ts.y };
+                    draw->AddCircleFilled(ImVec2(sx, sy), 2.4f * uiScale, lc, 10);
+                    DrawUiText(draw, ImVec2(bx + 1.0f, by + 1.0f), lpx, IM_COL32(0, 0, 0, 220), lb, true);
+                    DrawUiText(draw, ImVec2(bx, by), lpx, lc, lb, true);
                 }
             }
         }
@@ -3168,7 +3115,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         // Right version badge
         {
-            const char* ver = "STUDIO · 1.9";
+            const char* ver = "STUDIO · 2.0";
             const ImVec2 bsz = CalcFontSz(ver, 11.8f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 16.0f * S, topMidY - bsz.y * 0.5f), 11.8f * S, muted, ver, true);
         }
@@ -3220,12 +3167,14 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 }
                 ImGui::SetCursorScreenPos(ImVec2(bp.x + pw3 + pg, bp.y));
                 if (DrawActionPill("##m_p2", "Hunt + Loot", pw3, ph, S, trackBg, ink, border, dark, op, g_eng.scroll_l)) {
-                    cfg.esp_enabled = true; cfg.esp_boss_only = false; cfg.radar_enabled = true; cfg.loot_treasures = true; cfg.loot_flora = true; cfg.loot_endemic = true;
-                    SetToast("Preset: Hunt + Loot (All Mobs)");
+                    cfg.esp_enabled = true; cfg.esp_boss_only = false; cfg.radar_enabled = true;
+                    cfg.loot_treasures = true; cfg.loot_flora = true; cfg.loot_endemic = true;
+                    cfg.loot_show_labels = false; cfg.loot_auto_grab = true; cfg.loot_fast_gather = true;
+                    SetToast("Preset: Hunt + Clean Auto Grab");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(bp.x + (pw3 + pg) * 2.0f, bp.y));
                 if (DrawActionPill("##m_p3", "All OFF", pw3, ph, S, trackBg, ink, border, dark, op, g_eng.scroll_l)) {
-                    cfg.esp_enabled = cfg.radar_enabled = cfg.loot_treasures = cfg.loot_flora = cfg.loot_endemic = cfg.loot_world = false;
+                    cfg.esp_enabled = cfg.radar_enabled = cfg.loot_show_labels = cfg.loot_treasures = cfg.loot_flora = cfg.loot_endemic = cfg.loot_world = false;
                     cfg.loot_auto_grab = cfg.loot_fast_gather = cfg.loot_auto_open = cfg.tp_enabled = false;
                     cfg.cbt_dmg_mult = cfg.cbt_inst_part_break = cfg.cbt_mob_one_hp = cfg.cbt_crit_100 = cfg.cbt_weakspot = cfg.cbt_hp_mult = cfg.cbt_invincible = cfg.cbt_def_mult = false;
                     cfg.cbt_inf_stamina = cfg.cbt_inf_gauge = cfg.cbt_hunter_speed = cfg.cbt_mon_slow = cfg.cbt_zero_mon_atk = cfg.cbt_zero_weight = cfg.cbt_mob_magnet = cfg.cbt_boss_exhaust = false;
@@ -3234,8 +3183,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             } else if (cfg.active_page == 1) {
                 DrawUiText(ld, p0, 15.5f * S, ink, "Monster ESP (Read-Only)", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
-                DrawFlatToggleRow("##mv_en", "Enable Monster ESP", "All bosses & small mobs", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mv_bx", "Monster Box", "Corner / Full / 3D", &cfg.esp_box, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mv_en", "Enable Monster ESP", "Clean bars (no boxes)", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_hp", "Live HP Bar", "Exact Health / MaxHP", &cfg.esp_hp_bar, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_rg", "Rage Meter", "Boss enrage bar", &cfg.esp_rage_bar, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_ex", "Exhaust Bar", "Boss stamina bar", &cfg.esp_exhaust_bar, lw, S, cfg, g_eng.scroll_l);
@@ -3254,6 +3202,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##ml_tp", "Auto-TP (ON / OFF)", "Lock Mob or Farm Loot", &cfg.tp_enabled, lw, S, cfg, g_eng.scroll_l);
                 static const char* kTpM[3] = { "Lock Mob", "Farm Chest", "Farm Loot" };
                 DrawPillSeg("##ml_tm", &cfg.tp_mode, kTpM, 3, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##ml_lb", "Show Loot ESP Names", "Keep OFF for clean screen", &cfg.loot_show_labels, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_tr", "Treasures & Chests", "Gold tier chests", &cfg.loot_treasures, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_fl", "Herbs / Honey / Wheat", "Flora & Gather Nodes", &cfg.loot_flora, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_en", "Endemic & FlashFlies", "Toads, bugs & flies", &cfg.loot_endemic, lw, S, cfg, g_eng.scroll_l);
@@ -3350,10 +3299,8 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                     g_eng.tp_target_req.store(5, std::memory_order_release); g_eng.cfg_dirty.store(true);
                 }
             } else if (cfg.active_page == 1) {
-                DrawUiText(rd, p0, 15.5f * S, ink, "Box Style & Range", true);
+                DrawUiText(rd, p0, 15.5f * S, ink, "ESP Range & W2S", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
-                static const char* kBx[3] = { "Corner", "Full Box", "3D Box" };
-                DrawPillSeg("##mv_bs", &cfg.esp_box_style, kBx, 3, rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mv_md", "Max Monster Distance", &cfg.monster_max_dist, 40.0f, 500.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
                 static const char* kAsp[3] = { "Auto W2S", "XFOV", "YFOV 16:9" };
                 DrawPillSeg("##mv_as", &cfg.w2s_aspect_mode, kAsp, 3, rw, S, cfg, g_eng.scroll_r);
@@ -3562,7 +3509,7 @@ static void RenderThreadMain() {
 
         OverlayConfig cfg; { std::lock_guard<std::mutex> lk(g_eng.cfg_mtx); cfg = g_eng.cfg; }
         const bool any_vis = cfg.menu_open || cfg.esp_enabled || cfg.radar_enabled ||
-                             cfg.loot_treasures || cfg.loot_flora || cfg.loot_endemic || cfg.loot_world ||
+                             (cfg.loot_show_labels && (cfg.loot_treasures || cfg.loot_flora || cfg.loot_endemic || cfg.loot_world)) ||
                              cfg.show_touch_dot || (g_eng.record_pid.load() > 0);
         const bool had_touch = g_eng.touch_dirty.exchange(false, std::memory_order_acq_rel);
         const bool want_shot = g_eng.shot_requested.load();
