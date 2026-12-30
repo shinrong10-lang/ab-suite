@@ -51,7 +51,7 @@ namespace {
 
 static constexpr double kPiD = 3.14159265358979323846;
 static constexpr double kDeg2RadD = kPiD / 180.0;
-static constexpr int    kConfigVersion = 101;
+static constexpr int    kConfigVersion = 102;
 
 // Layer-4 stack-decoded paths (zero plaintext in .rodata)
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
@@ -117,6 +117,10 @@ struct RuntimeMhoOffsets {
     uint64_t scene_rel_loc = mho::kSceneRelLocation;
     uint64_t char_mesh = mho::kCharacterMesh;
     uint64_t char_attr_comp = mho::kCharAttrComp;
+    uint64_t char_atk_comp = 0x00001038ULL;       // ArashiPlayerAttackComponent_C
+    uint64_t atk_eff_thr_off = 0x00000250ULL;     // DamageComputationArgumentCache.EffectiveAttackThreshold (4 floats)
+    uint64_t rva_part_break_flat = 0x114320F0ULL; // ArashiDamageComputationParameter::SumPartBreakFlatBonus
+    uint64_t rva_part_break_pct  = 0x11432120ULL; // ArashiDamageComputationParameter::SumPartBreakPercentageBonus
     uint64_t char_survival_comp = mho::kCharSurvivalComp;
     uint64_t survival_curr_weight = mho::kSurvivalCurrWeight;
     uint64_t mon_is_boss = mho::kMonsterIsBoss;
@@ -305,17 +309,21 @@ struct OverlayConfig {
 
     // Combat Lab (Heap-Only, Strictly OFF on boot, auto-restores vanilla on OFF/Map/Exit)
     bool  cbt_dmg_mult = false;
-    float cbt_dmg_scale = 3.0f;        // 1.0x..20.0x
+    float cbt_dmg_scale = 25.0f;       // 1.0x..1000.0x (EffectiveAttackFloor + AttributeCollection)
+    bool  cbt_inst_part_break = false; // COW .text patch SumPartBreakFlatBonus/Pct + BreakableBonus
+    bool  cbt_mob_one_hp = false;      // Sets nearby monsters HP/MaxHP = 1.0
     bool  cbt_crit_100 = false;
     bool  cbt_weakspot = false;
     float cbt_weakspot_scale = 2.5f;   // 1.0x..10.0x
+    bool  cbt_hp_mult = false;         // 1x..1000x MaxHP + live fill
+    float cbt_hp_scale = 100.0f;
     bool  cbt_invincible = false;
     bool  cbt_def_mult = false;
     float cbt_def_scale = 5.0f;        // 1.0x..20.0x
     bool  cbt_inf_stamina = false;
     bool  cbt_inf_gauge = false;
     bool  cbt_hunter_speed = false;
-    float cbt_hunter_speed_val = 1.25f;// 1.0x..2.0x
+    float cbt_hunter_speed_val = 1.50f;// 1.0x..3.0x
     bool  cbt_mon_slow = false;
     float cbt_mon_slow_val = 0.25f;    // 0.05x..1.0x
     bool  cbt_zero_mon_atk = false;
@@ -447,6 +455,7 @@ struct EngineState {
     std::atomic<bool> hook_sealed{false};
     std::atomic<bool> dump_debug_req{false};
     std::atomic<bool> reload_ini_req{false};
+    std::atomic<int>  tp_target_req{0}; // 0=none, 1=nearest monster/boss, 2=nearest treasure
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
@@ -555,7 +564,7 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "radar_size") c.radar_size = std::clamp(fv, 130.0f, 300.0f);
     }
     // Never auto-enable Combat Lab writes on boot
-    c.cbt_dmg_mult = c.cbt_crit_100 = c.cbt_weakspot = c.cbt_invincible = c.cbt_def_mult = false;
+    c.cbt_dmg_mult = c.cbt_inst_part_break = c.cbt_mob_one_hp = c.cbt_crit_100 = c.cbt_weakspot = c.cbt_hp_mult = c.cbt_invincible = c.cbt_def_mult = false;
     c.cbt_inf_stamina = c.cbt_inf_gauge = c.cbt_hunter_speed = c.cbt_mon_slow = c.cbt_zero_mon_atk = c.cbt_zero_weight = false;
     c.menu_open = false;
 }
@@ -1062,19 +1071,25 @@ struct MonsterVanilla {
     bool has_move = false;   double orig_move = 1.0;
     bool has_atks = false;   double orig_atks = 1.0;
     bool has_matk = false;   float  orig_matk = 0.0f;
+    bool has_mhp  = false;   float  orig_mhp  = 0.0f;
     bool dirty_weak = false;
     bool dirty_slow = false;
     bool dirty_matk = false;
+    bool dirty_mhp  = false;
 };
 
 struct CombatLabState {
+    uint64_t bound_mod  = 0;
     uint64_t bound_pawn = 0;
     uint64_t bound_attr = 0;
+    uint64_t bound_atk_comp = 0;
     uint64_t bound_surv = 0;
     bool has_orig = false;
+    bool has_orig_atk_cache = false;
 
     float orig_atk = 0.0f;
     float orig_def = 0.0f;
+    float orig_max_hp = 100.0f;
     float orig_aff_rate = 0.0f;
     float orig_aff_dmg = 0.0f;
     float orig_bonus_dmg = 0.0f;
@@ -1088,8 +1103,11 @@ struct CombatLabState {
     float orig_dmg_res_pct = 0.0f;
     float orig_atk_lvl = 0.0f;
     float orig_time_dil = 1.0f;
+    float orig_eff_cache[4] = { 5.0f, 5.0f, 0.0f, 0.0f };
 
     bool dirty_dmg = false;
+    bool dirty_hp = false;
+    bool dirty_part_patch = false;
     bool dirty_crit = false;
     bool dirty_invinc = false;
     bool dirty_def = false;
@@ -1100,7 +1118,20 @@ struct CombatLabState {
     std::unordered_map<uint64_t, MonsterVanilla> mon_cache;
     std::chrono::steady_clock::time_point last_tick{};
 
+    void RestorePartBreakPatch(const byte_mem::Client& cli, const RuntimeMhoOffsets& ro) {
+        if (!dirty_part_patch || !bound_mod) return;
+        static constexpr uint32_t kOrigFlat[4] = { 0x2F00E400U, 0xB984A808U, 0x35000048U, 0xD65F03C0U };
+        static constexpr uint32_t kOrigPct[4]  = { 0x2F00E400U, 0xB984B808U, 0x35000048U, 0xD65F03C0U };
+        cli.WriteTextPatch(bound_mod + ro.rva_part_break_flat, kOrigFlat, sizeof(kOrigFlat));
+        cli.WriteTextPatch(bound_mod + ro.rva_part_break_pct,  kOrigPct,  sizeof(kOrigPct));
+        dirty_part_patch = false;
+    }
+
     void RestoreAll(const byte_mem::Client& cli, const RuntimeMhoOffsets& ro) {
+        RestorePartBreakPatch(cli, ro);
+        if (IsValidPtr(bound_atk_comp) && has_orig_atk_cache && dirty_dmg) {
+            cli.WriteRaw(bound_atk_comp + ro.atk_eff_thr_off, orig_eff_cache, sizeof(orig_eff_cache));
+        }
         if (IsValidPtr(bound_attr) && has_orig) {
             const uint64_t base = bound_attr + ro.attr_coll_off;
             if (dirty_dmg) {
@@ -1120,6 +1151,11 @@ struct CombatLabState {
                 cli.WriteRaw(base + ro.idx_affinity_rate * 4ULL, &orig_aff_rate, 4);
                 cli.WriteRaw(base + ro.idx_affinity_dmg * 4ULL, &orig_aff_dmg, 4);
                 dirty_crit = false;
+            }
+            if (dirty_hp) {
+                cli.WriteRaw(base + ro.idx_max_health * 4ULL, &orig_max_hp, 4);
+                cli.WriteRaw(base + ro.idx_health * 4ULL, &orig_max_hp, 4);
+                dirty_hp = false;
             }
             if (dirty_invinc) {
                 const float z = 0.0f;
@@ -1157,29 +1193,36 @@ struct CombatLabState {
                     cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_attack * 4ULL, &mv.orig_matk, 4);
                 mv.dirty_matk = false;
             }
+            if (mv.dirty_mhp) {
+                if (mv.has_mhp && IsValidPtr(mv.attr_comp))
+                    cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_max_health * 4ULL, &mv.orig_mhp, 4);
+                mv.dirty_mhp = false;
+            }
         }
         mon_cache.clear();
-        has_orig = false;
-        bound_pawn = 0; bound_attr = 0; bound_surv = 0;
+        has_orig = false; has_orig_atk_cache = false;
+        bound_pawn = 0; bound_attr = 0; bound_atk_comp = 0; bound_surv = 0;
         diag = "IDLE";
     }
 };
 
 static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& ro,
-                          const OverlayConfig& cfg, uint64_t local_pawn,
+                          const OverlayConfig& cfg, uint64_t mod_base, uint64_t local_pawn,
                           const std::vector<uint64_t>& monster_ptrs,
                           const std::chrono::steady_clock::time_point& now,
                           CombatLabState& st) {
-    const bool any_cbt = cfg.cbt_dmg_mult || cfg.cbt_crit_100 || cfg.cbt_weakspot ||
+    st.bound_mod = mod_base;
+    const bool any_cbt = cfg.cbt_dmg_mult || cfg.cbt_inst_part_break || cfg.cbt_mob_one_hp ||
+                         cfg.cbt_crit_100 || cfg.cbt_weakspot || cfg.cbt_hp_mult ||
                          cfg.cbt_invincible || cfg.cbt_def_mult || cfg.cbt_inf_stamina || cfg.cbt_inf_gauge ||
                          cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_zero_weight;
 
     if (!IsValidPtr(local_pawn)) {
-        if (st.has_orig || !st.mon_cache.empty()) st.RestoreAll(cli, ro);
+        if (st.has_orig || st.dirty_part_patch || !st.mon_cache.empty()) st.RestoreAll(cli, ro);
         return;
     }
     if (!any_cbt) {
-        if (st.dirty_dmg || st.dirty_crit || st.dirty_invinc || st.dirty_def || st.dirty_speed || !st.mon_cache.empty()) {
+        if (st.dirty_dmg || st.dirty_hp || st.dirty_part_patch || st.dirty_crit || st.dirty_invinc || st.dirty_def || st.dirty_speed || !st.mon_cache.empty()) {
             st.RestoreAll(cli, ro);
         }
         st.diag = "IDLE";
@@ -1189,9 +1232,11 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
     if (st.bound_pawn != local_pawn) {
         st.RestoreAll(cli, ro);
         st.bound_pawn = local_pawn;
-        uint64_t ac = 0, sc = 0;
+        uint64_t ac = 0, atkc = 0, sc = 0;
         if (cli.Read<uint64_t>(local_pawn + ro.char_attr_comp, ac) && IsValidPtr(ac))
             st.bound_attr = byte_mem::Client::UntagUserPtr(ac);
+        if (cli.Read<uint64_t>(local_pawn + ro.char_atk_comp, atkc) && IsValidPtr(atkc))
+            st.bound_atk_comp = byte_mem::Client::UntagUserPtr(atkc);
         if (cli.Read<uint64_t>(local_pawn + ro.char_survival_comp, sc) && IsValidPtr(sc))
             st.bound_surv = byte_mem::Client::UntagUserPtr(sc);
     }
@@ -1220,6 +1265,17 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
         cli.Read<float>(abase + ro.idx_dragon_dmg * 4ULL, st.orig_dragon);
         cli.Read<float>(abase + ro.idx_dmg_res_pct * 4ULL, st.orig_dmg_res_pct);
         cli.Read<float>(abase + ro.idx_attack_level * 4ULL, st.orig_atk_lvl);
+        float probe_mhp = 100.0f;
+        if (cli.Read<float>(abase + ro.idx_max_health * 4ULL, probe_mhp) && std::isfinite(probe_mhp) && probe_mhp >= 20.0f && probe_mhp <= 5000.0f)
+            st.orig_max_hp = probe_mhp;
+        if (IsValidPtr(st.bound_atk_comp)) {
+            float ec[4] = {};
+            if (cli.ReadRaw(st.bound_atk_comp + ro.atk_eff_thr_off, ec, sizeof(ec)) &&
+                std::isfinite(ec[0]) && std::isfinite(ec[1]) && ec[0] >= 0.0f && ec[0] < 1000.0f) {
+                std::memcpy(st.orig_eff_cache, ec, sizeof(ec));
+                st.has_orig_atk_cache = true;
+            }
+        }
         if (!cli.Read<float>(local_pawn + ro.actor_time_dilation, st.orig_time_dil) ||
             !std::isfinite(st.orig_time_dil) || st.orig_time_dil < 0.2f || st.orig_time_dil > 3.0f) {
             st.orig_time_dil = 1.0f;
@@ -1240,12 +1296,12 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
         }
     }
 
-    // 1. Damage Multiplier (Attack + BonusDamage + Phys/All Dmg% + AttackLevel + All 5 Elements)
+    // 1. REAL Damage Multiplier (EffectiveAttackFloor/Threshold on ArashiPlayerAttackComponent + AttributeCollection)
     if (cfg.cbt_dmg_mult) {
-        const float sc = std::clamp(cfg.cbt_dmg_scale, 1.0f, 50.0f);
+        const float sc = std::clamp(cfg.cbt_dmg_scale, 1.0f, 1000.0f);
         const float new_atk = std::max(10.0f, st.orig_atk) * sc;
         const float new_bonus = st.orig_bonus_dmg + std::max(10.0f, st.orig_atk) * (sc - 1.0f);
-        const float pct_bonus = (sc - 1.0f) * 10000.0f; // 10000 basis = +100%
+        const float pct_bonus = (sc - 1.0f) * 10000.0f;
         const float nw = st.orig_water * sc, nf = st.orig_fire * sc, ni = st.orig_ice * sc;
         const float nt = st.orig_thunder * sc, nd = st.orig_dragon * sc;
         cli.WriteRaw(abase + ro.idx_attack * 4ULL, &new_atk, 4);
@@ -1261,6 +1317,11 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
             const float new_al = st.orig_atk_lvl * sc;
             cli.WriteRaw(abase + ro.idx_attack_level * 4ULL, &new_al, 4);
         }
+        // Native C++ ApplyEffectiveAttackConstVariable (+0x250..+0x25C) floor override!
+        if (IsValidPtr(st.bound_atk_comp)) {
+            const float eff[4] = { 10000000.0f, new_atk, 10000000.0f, new_atk * 0.5f };
+            cli.WriteRaw(st.bound_atk_comp + ro.atk_eff_thr_off, eff, sizeof(eff));
+        }
         st.last_written_atk = new_atk;
         st.dirty_dmg = true;
     } else if (st.dirty_dmg) {
@@ -1274,13 +1335,53 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
         cli.WriteRaw(abase + ro.idx_thunder_dmg * 4ULL, &st.orig_thunder, 4);
         cli.WriteRaw(abase + ro.idx_dragon_dmg * 4ULL, &st.orig_dragon, 4);
         if (st.orig_atk_lvl > 1.0f) cli.WriteRaw(abase + ro.idx_attack_level * 4ULL, &st.orig_atk_lvl, 4);
+        if (IsValidPtr(st.bound_atk_comp) && st.has_orig_atk_cache) {
+            cli.WriteRaw(st.bound_atk_comp + ro.atk_eff_thr_off, st.orig_eff_cache, sizeof(st.orig_eff_cache));
+        }
         st.dirty_dmg = false;
     }
 
-    // 2b. True Invincibility (EArashiAttribute::Invincible idx[215])
+    // 1b. Instant Part Break (16-byte verified COW .text patch on SumPartBreakFlatBonus & SumPartBreakPercentageBonus!)
+    if (cfg.cbt_inst_part_break && !st.dirty_part_patch && mod_base != 0 && cli.HasTextPatch()) {
+        static constexpr uint32_t kOrigFlat[4]  = { 0x2F00E400U, 0xB984A808U, 0x35000048U, 0xD65F03C0U };
+        static constexpr uint32_t kOrigPct[4]   = { 0x2F00E400U, 0xB984B808U, 0x35000048U, 0xD65F03C0U };
+        // MOVZ X8, #0x40F8, LSL #48; MOVK X8, #0x6A00, LSL #32; FMOV D0, X8; RET -> returns double 100000.0
+        static constexpr uint32_t kPatch100k[4] = { 0xD2E81F08U, 0xF2CD4008U, 0x9E670100U, 0xD65F03C0U };
+        uint32_t cur_f[4] = {}, cur_p[4] = {};
+        if (cli.ReadTextPatch(mod_base + ro.rva_part_break_flat, cur_f, sizeof(cur_f)) &&
+            std::memcmp(cur_f, kOrigFlat, sizeof(cur_f)) == 0 &&
+            cli.ReadTextPatch(mod_base + ro.rva_part_break_pct, cur_p, sizeof(cur_p)) &&
+            std::memcmp(cur_p, kOrigPct, sizeof(cur_p)) == 0) {
+            if (cli.WriteTextPatch(mod_base + ro.rva_part_break_flat, kPatch100k, sizeof(kPatch100k)) &&
+                cli.WriteTextPatch(mod_base + ro.rva_part_break_pct,  kPatch100k, sizeof(kPatch100k))) {
+                st.dirty_part_patch = true;
+            }
+        }
+    } else if (!cfg.cbt_inst_part_break && st.dirty_part_patch) {
+        st.RestorePartBreakPatch(cli, ro);
+    }
+
+    // 2a. HP Multiplier (1x..1000x MaxHealth + live HP fill)
+    if (cfg.cbt_hp_mult) {
+        const float hsc = std::clamp(cfg.cbt_hp_scale, 1.0f, 1000.0f);
+        const float new_mhp = std::max(100.0f, st.orig_max_hp) * hsc;
+        cli.WriteRaw(abase + ro.idx_max_health * 4ULL, &new_mhp, 4);
+        cli.WriteRaw(abase + ro.idx_health * 4ULL, &new_mhp, 4);
+        st.dirty_hp = true;
+    } else if (st.dirty_hp) {
+        cli.WriteRaw(abase + ro.idx_max_health * 4ULL, &st.orig_max_hp, 4);
+        cli.WriteRaw(abase + ro.idx_health * 4ULL, &st.orig_max_hp, 4);
+        st.dirty_hp = false;
+    }
+
+    // 2b. Godmode (Invincible idx[215] + Continuous Full HP Fill)
     if (cfg.cbt_invincible) {
         const float one = 1.0f;
+        float cur_mhp = st.orig_max_hp;
+        cli.Read<float>(abase + ro.idx_max_health * 4ULL, cur_mhp);
+        if (!std::isfinite(cur_mhp) || cur_mhp < 10.0f) cur_mhp = st.orig_max_hp;
         cli.WriteRaw(abase + ro.idx_invincible * 4ULL, &one, 4);
+        cli.WriteRaw(abase + ro.idx_health * 4ULL, &cur_mhp, 4);
         st.dirty_invinc = true;
     } else if (st.dirty_invinc) {
         const float zero = 0.0f;
@@ -1362,7 +1463,7 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
     }
 
     // 8. Monster Weakspot / Fast Part-Break, Monster Slow & Zero Monster Attack
-    if (cfg.cbt_weakspot || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk) {
+    if (cfg.cbt_weakspot || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_mob_one_hp) {
         for (uint64_t mp : monster_ptrs) {
             if (!IsValidPtr(mp)) continue;
             auto& mv = st.mon_cache[mp];
@@ -1458,6 +1559,31 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
                     cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_attack * 4ULL, &mv.orig_matk, 4);
                 mv.dirty_matk = false;
             }
+            if (cfg.cbt_mob_one_hp) {
+                if (!IsValidPtr(mv.attr_comp)) {
+                    uint64_t ma = 0;
+                    if (cli.Read<uint64_t>(mp + ro.mon_attr_comp, ma) && IsValidPtr(ma))
+                        mv.attr_comp = byte_mem::Client::UntagUserPtr(ma);
+                }
+                if (IsValidPtr(mv.attr_comp)) {
+                    if (!mv.has_mhp) {
+                        if (cli.Read<float>(mv.attr_comp + ro.attr_coll_off + ro.idx_max_health * 4ULL, mv.orig_mhp) &&
+                            std::isfinite(mv.orig_mhp) && mv.orig_mhp > 2.0f) {
+                            mv.has_mhp = true;
+                        }
+                    }
+                    if (mv.has_mhp) {
+                        const float one_hp = 1.0f;
+                        cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_max_health * 4ULL, &one_hp, 4);
+                        cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_health * 4ULL, &one_hp, 4);
+                        mv.dirty_mhp = true;
+                    }
+                }
+            } else if (mv.dirty_mhp) {
+                if (mv.has_mhp && IsValidPtr(mv.attr_comp))
+                    cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_max_health * 4ULL, &mv.orig_mhp, 4);
+                mv.dirty_mhp = false;
+            }
         }
     } else if (!st.mon_cache.empty()) {
         for (auto& kv : st.mon_cache) {
@@ -1481,6 +1607,11 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
                     cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_attack * 4ULL, &mv.orig_matk, 4);
                 mv.dirty_matk = false;
             }
+            if (mv.dirty_mhp) {
+                if (mv.has_mhp && IsValidPtr(mv.attr_comp))
+                    cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_max_health * 4ULL, &mv.orig_mhp, 4);
+                mv.dirty_mhp = false;
+            }
         }
         st.mon_cache.clear();
     }
@@ -1495,7 +1626,7 @@ static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
     auto write_to = [&](const std::string& path) -> bool {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
-        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.4) ===\n");
+        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.5) ===\n");
         std::fprintf(f, "PID=%d Map=%s INI=%d GW=%s Cam=%d FOV=%.1f Cbt=%s\n",
                      ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.gw_diag.c_str(),
                      ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cbt_diag.c_str());
@@ -1589,11 +1720,12 @@ static void ReaderThreadMain() {
 
         const bool want_loot = cfg.loot_treasures || cfg.loot_flora || cfg.loot_endemic || cfg.loot_world ||
                                (cfg.radar_enabled && cfg.radar_show_loot);
-        const bool want_cbt = cfg.cbt_dmg_mult || cfg.cbt_crit_100 || cfg.cbt_weakspot ||
+        const bool want_cbt = cfg.cbt_dmg_mult || cfg.cbt_inst_part_break || cfg.cbt_mob_one_hp ||
+                              cfg.cbt_crit_100 || cfg.cbt_weakspot || cfg.cbt_hp_mult ||
                               cfg.cbt_invincible || cfg.cbt_def_mult || cfg.cbt_inf_stamina || cfg.cbt_inf_gauge ||
                               cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_zero_weight;
         const bool want_read = cfg.esp_enabled || cfg.radar_enabled || want_loot || want_cbt ||
-                               cbt_st.has_orig || g_eng.dump_debug_req.load(std::memory_order_relaxed);
+                               cbt_st.has_orig || cbt_st.dirty_part_patch || g_eng.dump_debug_req.load(std::memory_order_relaxed) || (g_eng.tp_target_req.load(std::memory_order_relaxed) != 0);
         const bool want_telem = cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 3);
 
         if (!want_read && !want_telem) {
@@ -1916,9 +2048,34 @@ static void ReaderThreadMain() {
                     }
                 }
 
+                // Safe Teleport to Nearest Boss/Monster or Treasure (requested from Home/Radar)
+                const int tp_req = g_eng.tp_target_req.exchange(0, std::memory_order_acq_rel);
+                if (tp_req != 0 && IsValidPtr(ws.local_pawn)) {
+                    uint64_t lroot = 0;
+                    if (cli.Read<uint64_t>(ws.local_pawn + ro.actor_root_comp, lroot) && IsValidPtr(lroot)) {
+                        const EntitySnap* best = nullptr;
+                        for (const auto& e : ws.entities) {
+                            const bool match = (tp_req == 1) ? (e.kind == ENT_BOSS || e.kind == ENT_SMALL_MON)
+                                                             : (e.kind == ENT_TREASURE);
+                            if (!match) continue;
+                            if (!best || (tp_req == 1 && e.kind == ENT_BOSS && best->kind != ENT_BOSS) ||
+                                (e.kind == best->kind && e.dist_m < best->dist_m)) {
+                                best = &e;
+                            }
+                        }
+                        if (best) {
+                            const double dst[3] = { best->pos.x + 220.0, best->pos.y, best->pos.z + 180.0 };
+                            cli.WriteRaw(byte_mem::Client::UntagUserPtr(lroot) + ro.scene_rel_loc, dst, sizeof(dst));
+                            SetToast("TP -> " + best->label);
+                        } else {
+                            SetToast(tp_req == 1 ? "No monster nearby (enable ESP)" : "No treasure nearby (enable Loot)");
+                        }
+                    }
+                }
+
                 // Combat Lab step (All OFF -> 0 writes, clean vanilla restore)
-                StepCombatLab(cli, ro, cfg, ws.local_pawn, mon_ptrs, loop_start, cbt_st);
-                ws.cbt_diag = cbt_st.diag;
+                StepCombatLab(cli, ro, cfg, cached_base, ws.local_pawn, mon_ptrs, loop_start, cbt_st);
+                ws.cbt_diag = cbt_st.dirty_part_patch ? (cbt_st.diag + "+PB") : cbt_st.diag;
                 ws.local_base_atk = cbt_st.has_orig ? cbt_st.orig_atk : ws.local_atk;
 
                 if (g_eng.dump_debug_req.exchange(false)) DumpDiagLog(ws, ro);
@@ -2580,7 +2737,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         // Right version badge
         {
-            const char* ver = "STUDIO · 1.4";
+            const char* ver = "STUDIO · 1.5";
             const ImVec2 bsz = CalcFontSz(ver, 11.8f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 16.0f * S, topMidY - bsz.y * 0.5f), 11.8f * S, muted, ver, true);
         }
@@ -2638,7 +2795,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 ImGui::SetCursorScreenPos(ImVec2(bp.x + (pw3 + pg) * 2.0f, bp.y));
                 if (DrawActionPill("##m_p3", "All OFF", pw3, ph, S, trackBg, ink, border, dark, op, g_eng.scroll_l)) {
                     cfg.esp_enabled = cfg.radar_enabled = cfg.loot_treasures = cfg.loot_flora = cfg.loot_endemic = cfg.loot_world = false;
-                    cfg.cbt_dmg_mult = cfg.cbt_crit_100 = cfg.cbt_weakspot = cfg.cbt_invincible = cfg.cbt_def_mult = false;
+                    cfg.cbt_dmg_mult = cfg.cbt_inst_part_break = cfg.cbt_mob_one_hp = cfg.cbt_crit_100 = cfg.cbt_weakspot = cfg.cbt_hp_mult = cfg.cbt_invincible = cfg.cbt_def_mult = false;
                     cfg.cbt_inf_stamina = cfg.cbt_inf_gauge = cfg.cbt_hunter_speed = cfg.cbt_mon_slow = cfg.cbt_zero_mon_atk = cfg.cbt_zero_weight = false;
                     SetToast("All OFF (Vanilla)");
                 }
@@ -2666,11 +2823,14 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             } else if (cfg.active_page == 3) {
                 DrawUiText(ld, p0, 15.5f * S, ink, "Combat Lab (Heap-Only)", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
-                DrawFlatToggleRow("##mc_dm", "Damage Mult [DS]", "Server-checked stat", &cfg.cbt_dmg_mult, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_dm", "Damage Multiplier", "EffectiveAtkFloor 1-1000x", &cfg.cbt_dmg_mult, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_pb", "Instant Part Break", "First-hit +100k break", &cfg.cbt_inst_part_break, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_1h", "Mob 1-HP", "Set nearby mobs to 1 HP", &cfg.cbt_mob_one_hp, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_cr", "100% Crit (Affinity)", "Max AffinityRate", &cfg.cbt_crit_100, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mc_ws", "Weakspot / Part Break", "Monster dmg ratio", &cfg.cbt_weakspot, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mc_iv", "Invincible [DS]", "Server-checked stat", &cfg.cbt_invincible, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mc_df", "Defense [DS]", "Server-checked stat", &cfg.cbt_def_mult, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_ws", "Weakspot Ratio", "Monster dmg ratio", &cfg.cbt_weakspot, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_hp", "HP Multiplier", "MaxHP x1-1000 + fill", &cfg.cbt_hp_mult, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_iv", "Godmode + Auto-Heal", "Invincible + full HP", &cfg.cbt_invincible, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_df", "Defense Multiplier", "Defence & DmgRes%", &cfg.cbt_def_mult, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_st", "Inf Stamina & Glider", "Player + Pet + Food", &cfg.cbt_inf_stamina, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_gg", "Inf Weapon & Ult", "Bow / HBG / Combine", &cfg.cbt_inf_gauge, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_sp", "Hunter Speed", "TimeDilation boost", &cfg.cbt_hunter_speed, lw, S, cfg, g_eng.scroll_l);
@@ -2729,6 +2889,15 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 ImGui::SetCursorScreenPos(ImVec2(a1.x + hw + cg, a1.y));
                 if (DrawActionPill("##mh_dg", "Save Diag Log", hw, bh, S, trackBg, ink, border, dark, op, g_eng.scroll_r))
                     g_eng.dump_debug_req.store(true);
+                ImGui::SetCursorScreenPos(ImVec2(a1.x, a1.y + bh + 10 * S));
+                const ImVec2 a2 = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##mh_tpm", "TP Nearest Mob", hw, bh, S, trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.tp_target_req.store(1, std::memory_order_release); g_eng.cfg_dirty.store(true);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(a2.x + hw + cg, a2.y));
+                if (DrawActionPill("##mh_tpt", "TP Treasure", hw, bh, S, trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.tp_target_req.store(2, std::memory_order_release); g_eng.cfg_dirty.store(true);
+                }
             } else if (cfg.active_page == 1) {
                 DrawUiText(rd, p0, 15.5f * S, ink, "Box Style & Range", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
@@ -2749,8 +2918,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 char hdr[80]; std::snprintf(hdr, sizeof(hdr), "Atk %.0f->%.0f · DS: %s", ws.local_base_atk, ws.local_atk, ws.cbt_diag.c_str());
                 DrawUiText(rd, p0, 14.2f * S, WithAlphaU32(acc, op), hdr, true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
-                DrawGlassSlider("##mc_ds", "Damage Multiplier", &cfg.cbt_dmg_scale, 1.0f, 50.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
-                DrawGlassSlider("##mc_ws", "Weakspot / Break Mult", &cfg.cbt_weakspot_scale, 1.0f, 10.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##mc_ds", "Damage Multiplier", &cfg.cbt_dmg_scale, 1.0f, 1000.0f, "%.0fx", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##mc_hp", "HP Multiplier", &cfg.cbt_hp_scale, 1.0f, 1000.0f, "%.0fx", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##mc_ws", "Weakspot Ratio", &cfg.cbt_weakspot_scale, 1.0f, 10.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_df", "Defense Multiplier", &cfg.cbt_def_scale, 1.0f, 20.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_hs", "Hunter Speed (DPS)", &cfg.cbt_hunter_speed_val, 1.0f, 3.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_ms", "Monster Slow Factor", &cfg.cbt_mon_slow_val, 0.05f, 1.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
