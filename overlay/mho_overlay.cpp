@@ -376,6 +376,8 @@ struct WorldSnapshot {
     float local_hp = 0.0f;
     float local_max_hp = 0.0f;
     float local_stam = 0.0f;
+    int levels_total = 0;
+    std::vector<std::string> nearby_actors_diag;
     std::vector<std::pair<std::string, int>> sample_classes;
     std::vector<EntitySnap> entities;
 };
@@ -916,6 +918,7 @@ static std::string FormatMhoLabel(const std::string& cls, bool is_monster) {
         if (lo.find("xiaozeilong") != std::string::npos) return "Jagras";
         if (lo.find("manelong") != std::string::npos) return "Anjanath";
         if (lo.find("shicaolong") != std::string::npos) return "Aptonoth";
+        if (lo.find("baoyilong_rgz") != std::string::npos) return "Radiant Kestodon";
         if (lo.find("baoyilong") != std::string::npos) return "Kestodon";
         if (lo.find("ironhelmcrab") != std::string::npos) return "Hermitaur";
         if (lo.find("huolong") != std::string::npos || lo.find("rathalos") != std::string::npos) return "Rathalos";
@@ -975,18 +978,42 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
         return ci;
     }
 
+    // 1. Classify Gathering / Treasure / Endemic FIRST (before SuperStruct walk, so FlashFly/Paratoad/ScoutBug never become [BOSS]!)
+    if (lo.find("treasure") != std::string::npos || lo.find("chest") != std::string::npos ||
+        lo.find("supplybox") != std::string::npos) {
+        ci.is_loot = true; ci.loot_kind = ENT_TREASURE; ci.label = FormatMhoLabel(nm, false);
+        return ci;
+    }
+    if (lo.find("flashfly") != std::string::npos || lo.find("runyingchong") != std::string::npos ||
+        lo.find("bp_em_") != std::string::npos || lo.find("wasiwa") != std::string::npos ||
+        lo.find("blissbill") != std::string::npos || lo.find("dragonfly") != std::string::npos) {
+        ci.is_loot = true; ci.loot_kind = ENT_ENDEMIC; ci.label = FormatMhoLabel(nm, false);
+        return ci;
+    }
+    if (lo.find("herb") != std::string::npos || lo.find("honey") != std::string::npos ||
+        lo.find("chili") != std::string::npos || lo.find("mushroom") != std::string::npos ||
+        lo.find("berry") != std::string::npos || lo.find("ore") != std::string::npos ||
+        lo.find("bonepile") != std::string::npos || lo.find("targetcollectionactor") != std::string::npos) {
+        ci.is_loot = true; ci.loot_kind = ENT_FLORA;
+        ci.label = (lo.find("targetcollectionactor") != std::string::npos) ? "Gather Node" : FormatMhoLabel(nm, false);
+        return ci;
+    }
+    if (lo.find("destructible") != std::string::npos || lo.find("fishingfallpoint") != std::string::npos) {
+        ci.is_loot = true; ci.loot_kind = ENT_WORLD; ci.label = FormatMhoLabel(nm, false);
+        return ci;
+    }
+
     const bool is_npc_or_pet = (lo.find("_npc_") != std::string::npos || lo.find("mhnpc") != std::string::npos ||
                                 lo.find("tanfan") != std::string::npos || lo.find("companion") != std::string::npos);
 
-    // Walk SuperStruct chain to detect MHMonsterBase / MHCreatureBase / MHEnvMonster inheritance
+    // 2. Walk SuperStruct chain ONLY for true combat monsters (MHMonsterBase / MHMonster_C — NOT MHCreatureBase!)
     if (!is_npc_or_pet) {
         uint64_t cur = cls_ptr;
         for (int hop = 0; hop < 14 && IsValidPtr(cur); ++hop) {
             uint32_t sfi = 0;
             if (cli.Read<uint32_t>(cur + ro.uobj_name, sfi)) {
                 const std::string snm = fn.Get(cli, sfi);
-                if (snm == "MHMonsterBase" || snm == "MHMonster_C" ||
-                    snm == "MHCreatureBase" || snm == "MHEnvMonsterBase") {
+                if (snm == "MHMonsterBase" || snm == "MHMonster_C") {
                     ci.is_monster = true;
                     ci.label = FormatMhoLabel(nm, true);
                     return ci;
@@ -999,7 +1026,7 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
         }
     }
 
-    // Name-based fallback for known monsters (in case a BP skips MHMonsterBase or SuperStruct shifts)
+    // 3. Name-based fallback for known monsters (including Radiant _RGZ variants)
     if (!is_npc_or_pet &&
         (lo.find("dazeilong") != std::string::npos || lo.find("xiaozeilong") != std::string::npos ||
          lo.find("manelong") != std::string::npos || lo.find("shicaolong") != std::string::npos ||
@@ -1007,30 +1034,15 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
          lo.find("huolong") != std::string::npos || lo.find("feileilong") != std::string::npos ||
          lo.find("duyaoniao") != std::string::npos || lo.find("saoniao") != std::string::npos ||
          lo.find("tunilong") != std::string::npos || lo.find("fushulong") != std::string::npos ||
-         lo.find("jiaolong") != std::string::npos || lo.find("hugeworm") != std::string::npos ||
-         lo.find("bp_worm") != std::string::npos || lo.find("crab") != std::string::npos)) {
+         lo.find("jiaolong") != std::string::npos || lo.find("leilanglong") != std::string::npos ||
+         lo.find("xunlong") != std::string::npos || lo.find("hugeworm") != std::string::npos ||
+         lo.find("bp_worm") != std::string::npos)) {
         ci.is_monster = true;
         ci.label = FormatMhoLabel(nm, true);
         return ci;
     }
 
-    // Gathering / Treasure / Endemic classification
-    if (lo.find("treasure") != std::string::npos || lo.find("chest") != std::string::npos ||
-        lo.find("supplybox") != std::string::npos) {
-        ci.is_loot = true; ci.loot_kind = ENT_TREASURE; ci.label = FormatMhoLabel(nm, false);
-    } else if (lo.find("herb") != std::string::npos || lo.find("honey") != std::string::npos ||
-               lo.find("chili") != std::string::npos || lo.find("mushroom") != std::string::npos ||
-               lo.find("berry") != std::string::npos || lo.find("ore") != std::string::npos ||
-               lo.find("bonepile") != std::string::npos) {
-        ci.is_loot = true; ci.loot_kind = ENT_FLORA; ci.label = FormatMhoLabel(nm, false);
-    } else if (lo.find("flashfly") != std::string::npos || lo.find("runyingchong") != std::string::npos ||
-               lo.find("bp_em_") != std::string::npos || lo.find("wasiwa") != std::string::npos) {
-        ci.is_loot = true; ci.loot_kind = ENT_ENDEMIC; ci.label = FormatMhoLabel(nm, false);
-    } else if (lo.find("destructible") != std::string::npos || lo.find("fishingfallpoint") != std::string::npos) {
-        ci.is_loot = true; ci.loot_kind = ENT_WORLD; ci.label = FormatMhoLabel(nm, false);
-    } else {
-        ci.rejected = true;
-    }
+    ci.rejected = true;
     return ci;
 }
 
@@ -1331,7 +1343,7 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
 
     // 6. Hunter Speed (CustomTimeDilation)
     if (cfg.cbt_hunter_speed) {
-        const float sp = std::clamp(cfg.cbt_hunter_speed_val, 1.0f, 2.0f);
+        const float sp = std::clamp(cfg.cbt_hunter_speed_val, 1.0f, 3.0f);
         cli.WriteRaw(local_pawn + ro.actor_time_dilation, &sp, 4);
         st.dirty_speed = true;
     } else if (st.dirty_speed) {
@@ -1479,15 +1491,19 @@ static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
     auto write_to = [&](const std::string& path) -> bool {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
-        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.2) ===\n");
+        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.3) ===\n");
         std::fprintf(f, "PID=%d Map=%s INI=%d GW=%s Cam=%d FOV=%.1f Cbt=%s\n",
                      ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.gw_diag.c_str(),
                      ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cbt_diag.c_str());
         std::fprintf(f, "Local: Pos=(%.1f,%.1f,%.1f) HP=%.0f/%.0f Stam=%.0f BaseAtk=%.1f CurAtk=%.1f Def=%.1f\n",
                      ws.local_pos.x, ws.local_pos.y, ws.local_pos.z,
                      ws.local_hp, ws.local_max_hp, ws.local_stam, ws.local_base_atk, ws.local_atk, ws.local_def);
-        std::fprintf(f, "Counts: Levels=%d Total=%d Boss=%d Small=%d Loot=%d\n",
-                     ws.levels_scanned, ws.total_actors, ws.count_boss, ws.count_small, ws.count_loot);
+        std::fprintf(f, "Counts: Levels=%d/%d Total=%d Boss=%d Small=%d Loot=%d\n",
+                     ws.levels_scanned, ws.levels_total, ws.total_actors, ws.count_boss, ws.count_small, ws.count_loot);
+        if (!ws.nearby_actors_diag.empty()) {
+            std::fprintf(f, "Nearby Actors <=35m (%zu):\n", ws.nearby_actors_diag.size());
+            for (const auto& s : ws.nearby_actors_diag) std::fprintf(f, "  %s\n", s.c_str());
+        }
         for (const auto& e : ws.entities) {
             if (e.kind == ENT_BOSS || e.kind == ENT_SMALL_MON) {
                 std::fprintf(f, "  [%s] %-18s %5.1fm HP=%.0f/%.0f Rage=%.2f/%.2f Stam=%.0f/%.0f Broken=%d\n",
@@ -1708,8 +1724,9 @@ static void ReaderThreadMain() {
                     uint64_t plvl = 0;
                     if (cli.Read<uint64_t>(gw + ro.world_persistent_lvl, plvl)) add_lvl(plvl);
                     struct { uint64_t data; int32_t cnt; int32_t mx; } larr{};
-                    if (cli.Read(gw + ro.world_levels, larr) && IsValidPtr(larr.data) && larr.cnt > 0 && larr.cnt <= 512) {
-                        const int32_t ln = std::min<int32_t>(larr.cnt, 96);
+                    if (cli.Read(gw + ro.world_levels, larr) && IsValidPtr(larr.data) && larr.cnt > 0 && larr.cnt <= 1024) {
+                        ws.levels_total = larr.cnt;
+                        const int32_t ln = std::min<int32_t>(larr.cnt, 256);
                         std::vector<uint64_t> lps(static_cast<size_t>(ln), 0ULL);
                         if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(larr.data), lps.data(),
                                         static_cast<uint32_t>(lps.size() * 8U))) {
@@ -1774,7 +1791,23 @@ static void ReaderThreadMain() {
                                     else continue;
                                 }
                                 const auto& ci = cit->second;
-                                if (diag_now && !ci.raw_name.empty()) diag_cls_cnt[ci.raw_name]++;
+                                if (diag_now && !ci.raw_name.empty()) {
+                                    diag_cls_cnt[ci.raw_name]++;
+                                    if (ws.nearby_actors_diag.size() < 40U) {
+                                        uint64_t drt = 0; Vec3d dpos{};
+                                        if (cli.Read<uint64_t>(ap + ro.actor_root_comp, drt) &&
+                                            ReadSceneLoc(cli, drt, ro.scene_rel_loc, ro.lwc_double, dpos)) {
+                                            const double ddx = dpos.x - ws.local_pos.x, ddy = dpos.y - ws.local_pos.y, ddz = dpos.z - ws.local_pos.z;
+                                            const float ddm = static_cast<float>(std::sqrt(ddx*ddx + ddy*ddy + ddz*ddz) * 0.01);
+                                            if (ddm >= 0.5f && ddm <= 35.0f) {
+                                                char nb[128];
+                                                std::snprintf(nb, sizeof(nb), "%-34s %5.1fm (mon=%d loot=%d rej=%d)",
+                                                              ci.raw_name.c_str(), ddm, ci.is_monster ? 1 : 0, ci.is_loot ? 1 : 0, ci.rejected ? 1 : 0);
+                                                ws.nearby_actors_diag.emplace_back(nb);
+                                            }
+                                        }
+                                    }
+                                }
                                 if (ci.rejected) continue;
 
                                 if (ci.is_monster) {
@@ -1783,11 +1816,21 @@ static void ReaderThreadMain() {
 
                                     uint8_t is_boss = 0, is_small = 1;
                                     cli.Read<uint8_t>(ap + ro.mon_is_boss, is_boss);
-                                    const bool got_sm = cli.Read<uint8_t>(ap + ro.mon_is_small, is_small);
-                                    const bool boss = (is_boss == 1U) || (got_sm && is_small == 0U &&
-                                                      ToLowerStr(ci.raw_name).find("shicaolong") == std::string::npos &&
-                                                      ToLowerStr(ci.raw_name).find("crab") == std::string::npos &&
-                                                      ToLowerStr(ci.raw_name).find("worm") == std::string::npos);
+                                    cli.Read<uint8_t>(ap + ro.mon_is_small, is_small);
+                                    const std::string rlo = ToLowerStr(ci.raw_name);
+                                    const bool known_boss =
+                                        rlo.find("dazeilong") != std::string::npos ||
+                                        rlo.find("manelong") != std::string::npos ||
+                                        rlo.find("huolong") != std::string::npos ||
+                                        rlo.find("feileilong") != std::string::npos ||
+                                        rlo.find("duyaoniao") != std::string::npos ||
+                                        rlo.find("saoniao") != std::string::npos ||
+                                        rlo.find("tunilong") != std::string::npos ||
+                                        rlo.find("fushulong") != std::string::npos ||
+                                        rlo.find("jiaolong") != std::string::npos ||
+                                        rlo.find("leilanglong") != std::string::npos ||
+                                        rlo.find("xunlong") != std::string::npos;
+                                    const bool boss = (is_boss == 1U) || known_boss;
                                     if (cfg.esp_boss_only && !boss) continue;
 
                                     uint64_t rt = 0;
@@ -2531,7 +2574,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         // Right version badge
         {
-            const char* ver = "STUDIO · 1.2";
+            const char* ver = "STUDIO · 1.3";
             const ImVec2 bsz = CalcFontSz(ver, 11.8f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 16.0f * S, topMidY - bsz.y * 0.5f), 11.8f * S, muted, ver, true);
         }
@@ -2611,17 +2654,17 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawUiText(ld, p0, 15.5f * S, ink, "Gathering & Treasure ESP", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
                 DrawFlatToggleRow("##ml_tr", "Treasures & Chests", "Gold tier chests", &cfg.loot_treasures, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##ml_fl", "Herbs / Honey / Chili", "Gathering flora", &cfg.loot_flora, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##ml_fl", "Herbs / Honey / Nodes", "Flora & Gather Nodes", &cfg.loot_flora, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_en", "Endemic & FlashFlies", "Toads, bugs & flies", &cfg.loot_endemic, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_wd", "Traps & Fishing", "Vine traps & spots", &cfg.loot_world, lw, S, cfg, g_eng.scroll_l, false);
             } else if (cfg.active_page == 3) {
                 DrawUiText(ld, p0, 15.5f * S, ink, "Combat Lab (Heap-Only)", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
-                DrawFlatToggleRow("##mc_dm", "Damage Multiplier", "Atk + Elem + Dmg%", &cfg.cbt_dmg_mult, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_dm", "Damage Mult [DS]", "Server-checked stat", &cfg.cbt_dmg_mult, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_cr", "100% Crit (Affinity)", "Max AffinityRate", &cfg.cbt_crit_100, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_ws", "Weakspot / Part Break", "Monster dmg ratio", &cfg.cbt_weakspot, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mc_iv", "Godmode (Invincible)", "EArashi Invincible=1", &cfg.cbt_invincible, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mc_df", "Defense / Tank", "Defence & DmgRes%", &cfg.cbt_def_mult, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_iv", "Invincible [DS]", "Server-checked stat", &cfg.cbt_invincible, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_df", "Defense [DS]", "Server-checked stat", &cfg.cbt_def_mult, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_st", "Inf Stamina & Glider", "Player + Pet + Food", &cfg.cbt_inf_stamina, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_gg", "Inf Weapon & Ult", "Bow / HBG / Combine", &cfg.cbt_inf_gauge, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_sp", "Hunter Speed", "TimeDilation boost", &cfg.cbt_hunter_speed, lw, S, cfg, g_eng.scroll_l);
@@ -2703,7 +2746,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawGlassSlider("##mc_ds", "Damage Multiplier", &cfg.cbt_dmg_scale, 1.0f, 50.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_ws", "Weakspot / Break Mult", &cfg.cbt_weakspot_scale, 1.0f, 10.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_df", "Defense Multiplier", &cfg.cbt_def_scale, 1.0f, 20.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
-                DrawGlassSlider("##mc_hs", "Hunter Speed", &cfg.cbt_hunter_speed_val, 1.0f, 2.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##mc_hs", "Hunter Speed (DPS)", &cfg.cbt_hunter_speed_val, 1.0f, 3.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_ms", "Monster Slow Factor", &cfg.cbt_mon_slow_val, 0.05f, 1.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 4) {
                 DrawUiText(rd, p0, 15.5f * S, ink, "Radar Sizing", true);
