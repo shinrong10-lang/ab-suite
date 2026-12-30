@@ -51,7 +51,7 @@ namespace {
 
 static constexpr double kPiD = 3.14159265358979323846;
 static constexpr double kDeg2RadD = kPiD / 180.0;
-static constexpr int    kConfigVersion = 105;
+static constexpr int    kConfigVersion = 106;
 
 // Layer-4 stack-decoded paths (zero plaintext in .rodata)
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
@@ -474,10 +474,13 @@ struct EngineState {
     std::atomic<bool> dump_debug_req{false};
     std::atomic<bool> reload_ini_req{false};
     std::atomic<int>  tp_target_req{0}; // 0=none, 1=one-shot mob, 2=one-shot treasure, 3=skip/next, 4=save pos, 5=return pos, 6=reset visited
-    std::atomic<bool> auto_open_trigger{false};
-    std::atomic<int>  auto_open_px{0};
-    std::atomic<int>  auto_open_py{0};
-    std::thread       tap_thread;
+    std::atomic<bool>    auto_open_trigger{false};
+    std::atomic<int>     auto_open_px{0};
+    std::atomic<int>     auto_open_py{0};
+    std::atomic<bool>    game_ui_paused{false};     // Auto-pauses Auto-Open when user opens Shop/Achievements/Map/Bag
+    std::atomic<bool>    user_finger_down{false};   // True while real finger is on touchscreen
+    std::atomic<int64_t> last_user_touch_ms{0};     // Steady-clock ms of last real finger activity
+    std::thread          tap_thread;
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
@@ -641,6 +644,8 @@ static void AutoOpenTapThreadMain() {
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
             continue;
         }
+        if (g_eng.user_finger_down.load(std::memory_order_relaxed) ||
+            g_eng.game_ui_paused.load(std::memory_order_acquire)) continue;
         const int tx = g_eng.auto_open_px.load(std::memory_order_relaxed);
         const int ty = g_eng.auto_open_py.load(std::memory_order_relaxed);
         if (tx <= 0 || ty <= 0) continue;
@@ -739,6 +744,22 @@ static void TouchThreadMain() {
                 if (rot == 1) { sx = ny * sw; sy = (1.0f - nx) * sh; }
                 else if (rot == 2) { sx = (1.0f - nx) * sw; sy = (1.0f - ny) * sh; }
                 else if (rot == 3) { sx = (1.0f - ny) * sw; sy = nx * sh; }
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                g_eng.user_finger_down.store(slot0_down, std::memory_order_relaxed);
+                g_eng.last_user_touch_ms.store(now_ms, std::memory_order_relaxed);
+                if (slot0_down && sw > 100.0f && sh > 100.0f) {
+                    const float rx = sx / sw, ry = sy / sh;
+                    const bool in_top_ui   = (ry < 0.16f && (rx < 0.38f || rx > 0.62f)); // Shop/Events/Achieve/Bag/Mail/Map (exclude center menu pill)
+                    const bool in_minimap  = (rx < 0.26f && ry < 0.44f);
+                    const bool in_right_ui = (rx > 0.88f && ry < 0.62f);
+                    const bool in_joystick = (rx < 0.34f && ry > 0.54f);
+                    if (in_top_ui || in_minimap || in_right_ui) {
+                        g_eng.game_ui_paused.store(true, std::memory_order_release);
+                    } else if (in_joystick) {
+                        g_eng.game_ui_paused.store(false, std::memory_order_release);
+                    }
+                }
                 {
                     std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
                     if (g_eng.touch_queue.size() < 64) g_eng.touch_queue.push_back(TouchEvent{ sx, sy, slot0_down });
@@ -1101,6 +1122,8 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
         lo.find("trigger") != std::string::npos || lo.find("spawn") != std::string::npos ||
         lo.find("targetcollection") != std::string::npos || lo.find("escaperoute") != std::string::npos ||
         lo.find("pteryxpoint") != std::string::npos || lo.find("bp_atlas") != std::string::npos ||
+        lo.find("huntinglock") != std::string::npos || lo.find("phantombuilding") != std::string::npos ||
+        lo.find("paralysisvine") != std::string::npos || lo.find("collisionproxy") != std::string::npos ||
         lo.find("huntingpet") != std::string::npos || lo.find("mhcharacter") != std::string::npos) {
         ci.rejected = true;
         return ci;
@@ -1783,7 +1806,7 @@ static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
     auto write_to = [&](const std::string& path) -> bool {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
-        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.8) ===\n");
+        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.9) ===\n");
         std::fprintf(f, "PID=%d Map=%s INI=%d GW=%s Cam=%d FOV=%.1f Cbt=%s\n",
                      ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.gw_diag.c_str(),
                      ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cbt_diag.c_str());
@@ -1863,6 +1886,10 @@ static void ReaderThreadMain() {
     bool was_tp_enabled = false;
     bool has_prev_lpos = false;
     Vec3d prev_lpos{};
+    int auto_open_burst_used = 0;
+    Vec3d last_open_spot{};
+    bool has_open_spot = false;
+    std::unordered_set<uint64_t> seen_close_loot;
     bool was_idle = false;
     auto last_pid_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
     auto last_telem_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -1937,7 +1964,7 @@ static void ReaderThreadMain() {
                 if (cbt_st.has_orig) cbt_st.RestoreAll(cli, ro);
                 cached_pid = pid; cached_base = 0; cached_gworld = 0; cached_cam_mgr = 0;
                 g_eng.live_cam_mgr.store(0ULL, std::memory_order_release);
-                fnames.Reset(0, ro); class_cache.clear(); root_slots.clear(); grab_cache.clear(); tp_visited.clear(); tp_burst_ticks = 0;
+                fnames.Reset(0, ro); class_cache.clear(); root_slots.clear(); grab_cache.clear(); tp_visited.clear(); seen_close_loot.clear(); auto_open_burst_used = 0; tp_burst_ticks = 0;
             }
             if (cached_pid > 0) {
                 cli.SetTargetPid(cached_pid);
@@ -1961,7 +1988,7 @@ static void ReaderThreadMain() {
                 gw = byte_mem::Client::UntagUserPtr(gw);
                 if (gw != cached_gworld) {
                     if (cbt_st.has_orig) cbt_st.RestoreAll(cli, ro);
-                    cached_gworld = gw; cached_cam_mgr = 0; root_slots.clear(); grab_cache.clear(); tp_visited.clear(); tp_burst_ticks = 0;
+                    cached_gworld = gw; cached_cam_mgr = 0; root_slots.clear(); grab_cache.clear(); tp_visited.clear(); seen_close_loot.clear(); auto_open_burst_used = 0; tp_burst_ticks = 0;
                 }
                 ws.gw_diag = "LIVE";
             } else if (cached_gworld != 0) {
@@ -2346,9 +2373,28 @@ static void ReaderThreadMain() {
                 }
 
                 // -----------------------------------------------------------------
-                // B) Auto Grab (Real Loot Vacuum) + Grab Distance + Clean Restore
+                // B) Hunter Movement State + Ground-Safe Auto Grab (Vacuum)
                 // -----------------------------------------------------------------
+                bool hunter_still = false;
+                bool hunter_airborne = false;
+                if (ws.has_local_pos) {
+                    if (has_prev_lpos) {
+                        const double mv_xy = std::hypot(ws.local_pos.x - prev_lpos.x, ws.local_pos.y - prev_lpos.y);
+                        const double mv_z  = std::fabs(ws.local_pos.z - prev_lpos.z);
+                        hunter_still = (mv_xy < 6.0 && mv_z < 5.0);
+                        hunter_airborne = (mv_z > 8.0);
+                    }
+                    // Moving > 1.8m from last Auto-Open spot resets burst budget & clears stale UI pause
+                    if (has_open_spot) {
+                        const double dspot = std::hypot(ws.local_pos.x - last_open_spot.x, ws.local_pos.y - last_open_spot.y);
+                        if (dspot > 180.0) { auto_open_burst_used = 0; has_open_spot = false; }
+                    }
+                    prev_lpos = ws.local_pos; has_prev_lpos = true;
+                }
+
                 bool has_close_loot = false;
+                bool found_new_close_loot = false;
+                const bool tp_farm_active = cfg.tp_enabled && !cfg.menu_open && cfg.tp_mode != 0;
                 if (ws.has_local_pos) {
                     const float gdist = std::clamp(cfg.loot_grab_dist, 5.0f, 120.0f);
                     const Vec3d pull_dst{
@@ -2356,11 +2402,17 @@ static void ReaderThreadMain() {
                         ws.local_pos.y + ws.cam.fwd.y * 110.0,
                         ws.local_pos.z + 5.0
                     };
+                    int pulled_cnt = 0;
                     for (const auto& e : ws.entities) {
                         const bool is_l = (e.kind == ENT_TREASURE || e.kind == ENT_FLORA || e.kind == ENT_ENDEMIC);
                         if (!is_l) continue;
-                        if (e.dist_m <= 3.6f) has_close_loot = true;
-                        if (!cfg.loot_auto_grab || e.dist_m > gdist) continue;
+                        if (e.dist_m <= 3.6f) {
+                            has_close_loot = true;
+                            if (seen_close_loot.insert(e.actor).second) found_new_close_loot = true;
+                        }
+                        // Don't pull loot while gliding/falling, while TP-farming (avoids mid-air TP loop), or >8 items at once
+                        if (!cfg.loot_auto_grab || hunter_airborne || tp_farm_active || pulled_cnt >= 8 || e.dist_m > gdist) continue;
+                        if (std::fabs(e.pos.z - ws.local_pos.z) > 1400.0) continue; // Keep grounded within ±14m height
                         uint64_t rt = 0, ac = 0;
                         if (!cli.Read<uint64_t>(e.actor + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
                         if (!cli.Read<uint64_t>(e.actor + ro.uobj_cls, ac) || !IsValidPtr(ac)) continue;
@@ -2371,7 +2423,9 @@ static void ReaderThreadMain() {
                             grab_cache.emplace(e.actor, GrabOrig{ ac, rt, e.pos });
                         }
                         WriteSceneLocFull(cli, rt, ro.scene_rel_loc, ro.lwc_double, pull_dst, root_slots);
+                        pulled_cnt++;
                         has_close_loot = true;
+                        if (seen_close_loot.insert(e.actor).second) found_new_close_loot = true;
                     }
                     if (!cfg.loot_auto_grab && !grab_cache.empty()) {
                         for (const auto& kv : grab_cache) {
@@ -2384,30 +2438,35 @@ static void ReaderThreadMain() {
                         grab_cache.clear();
                     }
                 }
+                if (found_new_close_loot) { auto_open_burst_used = 0; }
+                if (seen_close_loot.size() > 512U) seen_close_loot.clear();
 
                 // -----------------------------------------------------------------
-                // C) Optional Auto Open + Fast Gather Idle Detection
+                // C) Fast Gather Anim Skip + Shop/Menu-Safe Auto Open (Max 5 taps/spot)
                 // -----------------------------------------------------------------
-                bool hunter_still = false;
-                if (ws.has_local_pos) {
-                    if (has_prev_lpos) {
-                        const double mv = std::hypot(ws.local_pos.x - prev_lpos.x, ws.local_pos.y - prev_lpos.y);
-                        hunter_still = (mv < 6.0); // <6 cm/tick = standing still / gathering
-                    }
-                    prev_lpos = ws.local_pos; has_prev_lpos = true;
-                }
-                const bool fast_gather_pulse = cfg.loot_fast_gather && !cfg.menu_open && has_close_loot && hunter_still;
+                const bool ui_paused = g_eng.game_ui_paused.load(std::memory_order_acquire);
+                const bool fast_gather_pulse = cfg.loot_fast_gather && !cfg.menu_open && !ui_paused && has_close_loot && hunter_still;
 
-                if (cfg.loot_auto_open && !cfg.menu_open && has_close_loot) {
+                const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(loop_start.time_since_epoch()).count();
+                const int64_t since_touch_ms = now_ms - g_eng.last_user_touch_ms.load(std::memory_order_relaxed);
+                const bool finger_quiet = !g_eng.user_finger_down.load(std::memory_order_relaxed) && (since_touch_ms >= 1200);
+
+                if (cfg.loot_auto_open && !cfg.menu_open && !ui_paused && finger_quiet &&
+                    has_close_loot && auto_open_burst_used < 5) {
                     const int64_t ms_need = static_cast<int64_t>(std::clamp(cfg.loot_open_interval, 0.35f, 2.0f) * 1000.0f);
                     if (std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_open_tap_tp).count() >= ms_need) {
                         last_open_tap_tp = loop_start;
+                        auto_open_burst_used++;
+                        if (ws.has_local_pos) { last_open_spot = ws.local_pos; has_open_spot = true; }
                         const int sw_i = g_eng.screen_w.load(std::memory_order_relaxed);
                         const int sh_i = g_eng.screen_h.load(std::memory_order_relaxed);
                         g_eng.auto_open_px.store(static_cast<int>(std::clamp(cfg.loot_open_tap_x, 0.10f, 0.95f) * sw_i), std::memory_order_relaxed);
                         g_eng.auto_open_py.store(static_cast<int>(std::clamp(cfg.loot_open_tap_y, 0.10f, 0.95f) * sh_i), std::memory_order_relaxed);
                         g_eng.auto_open_trigger.store(true, std::memory_order_release);
                     }
+                } else if (!cfg.loot_auto_open) {
+                    auto_open_burst_used = 0;
+                    g_eng.game_ui_paused.store(false, std::memory_order_relaxed);
                 }
 
                 // -----------------------------------------------------------------
@@ -3109,7 +3168,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         // Right version badge
         {
-            const char* ver = "STUDIO · 1.8";
+            const char* ver = "STUDIO · 1.9";
             const ImVec2 bsz = CalcFontSz(ver, 11.8f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 16.0f * S, topMidY - bsz.y * 0.5f), 11.8f * S, muted, ver, true);
         }
@@ -3191,7 +3250,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
                 DrawFlatToggleRow("##ml_ag", "Auto Grab (Vacuum)", "Pull real loot to hunter", &cfg.loot_auto_grab, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_fg", "Fast Gather (Skip Anim)", "3.5x anim while looting", &cfg.loot_fast_gather, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##ml_ao", "Auto Open (Optional)", "Auto-tap Interact btn", &cfg.loot_auto_open, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##ml_ao", "Auto Open (UI-Safe)", "Off in Shop/Bag, max 5 taps", &cfg.loot_auto_open, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_tp", "Auto-TP (ON / OFF)", "Lock Mob or Farm Loot", &cfg.tp_enabled, lw, S, cfg, g_eng.scroll_l);
                 static const char* kTpM[3] = { "Lock Mob", "Farm Chest", "Farm Loot" };
                 DrawPillSeg("##ml_tm", &cfg.tp_mode, kTpM, 3, lw, S, cfg, g_eng.scroll_l);
