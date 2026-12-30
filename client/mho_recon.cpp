@@ -1,11 +1,10 @@
-// BYTE Engineering — Monster Hunter Outlanders (UE5.5 ARM64) Deep Combat & Native UFunction Recon v1.4
+// BYTE Engineering — Monster Hunter Outlanders (UE5.5 ARM64) CombatSnapshot + ARM64 C++ Recon v1.5
 // Strictly 100% READ-ONLY (Zero Memory Writes, Zero .text Patches).
 // Dumps:
-//  1. Full MHAttributeComponent (0x0000..0x9C00) float slabs & every occurrence of Atk/Def/MaxHP/HP/Stam
-//  2. CombatSnapshot (+0x03F0) & DamageComputationArgumentCache (+0x0250) struct reflection + live values
-//  3. Auto-calibrated UFunction::Func -> EXACT native ARM64 libUnreal.so RVAs + prologues for all
-//     Damage, Attribute, Invincible, SuperArmor, PartBreak, Weapon Charge/Gauge, & Track/Teleport UFunctions
-//  4. Live Monsters across ALL UWorld::Levels (+0x188) with Boss/Small flags, AttrComp, and HP/MaxHP
+//  1. All Factor / CombatAttribute UEnums + EVERY non-zero float in CombatSnapshot (+0x03F0) & Backup (+0x9690)
+//  2. First 2 live Modifier Container entries (+0x36A0..+0x9370) to reveal exact modifier struct layout
+//  3. Auto-followed inner C++ ARM64 machine code (64 insns) of the 12 core Damage / Snapshot / PartBreak functions
+//  4. Remaining UFunctions for Weapon Charge/Gauge, Dodge/Evade, SuperArmor, Ailment, BreakablePart & Track/Teleport
 
 #include <algorithm>
 #include <array>
@@ -23,6 +22,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -282,11 +282,9 @@ static bool ReadRegionPageSafe(const byte_mem::Client& cli, uint64_t start, uint
 class DynamicFNameResolver {
 public:
     bool Ready() const { return ready_; }
-    uint64_t BlocksVa() const { return blocks_va_; }
 
     bool Discover(const byte_mem::Client& cli, const std::vector<MemoryRegionBuf>& regs,
                   uint64_t mod_base, uint64_t mod_end) {
-        int best_score = 0;
         for (const auto& reg : regs) {
             if (reg.size < 0x100) continue;
             for (size_t off = 0; off + 0x40 <= reg.size; off += 4) {
@@ -299,14 +297,10 @@ public:
                 if (cur_blk == 1U && cur_cur == 0U) continue;
                 const size_t blk_delta = ((off & 7U) == 0U) ? 8U : 12U;
                 if (off + blk_delta + 24U > reg.size) continue;
-                uint64_t b0 = 0, b1 = 0, b2 = 0;
+                uint64_t b0 = 0, b1 = 0;
                 std::memcpy(&b0, reg.data.data() + off + blk_delta, 8);
                 std::memcpy(&b1, reg.data.data() + off + blk_delta + 8, 8);
                 if (!IsHeapPtr(b0, mod_base, mod_end) || !IsHeapPtr(b1, mod_base, mod_end) || b0 == b1) continue;
-                if (cur_blk >= 2U) {
-                    std::memcpy(&b2, reg.data.data() + off + blk_delta + 16, 8);
-                    if (!IsHeapPtr(b2, mod_base, mod_end) || b1 == b2) continue;
-                }
                 uint8_t sample[256] = {};
                 if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(b0), sample, sizeof(sample))) continue;
                 for (uint32_t hsz : {2U, 4U}) {
@@ -317,18 +311,16 @@ public:
                         uint16_t h0 = 0; std::memcpy(&h0, sample, 2);
                         uint32_t sh = 6U;
                         for (uint32_t cand : {6U, 1U, 2U, 5U}) { if (((h0 >> cand) & 0x3FFU) == 4U) { sh = cand; break; } }
-                        uint32_t strd = (hbp && pb >= hsz && (pb - hsz) == 8U) ? 4U : 2U;
-                        if (200 > best_score) {
-                            best_score = 200;
-                            blocks_va_ = reg.start + off + blk_delta;
-                            cur_block_ = cur_blk; hdr_bytes_ = hsz; len_shift_ = sh; stride_ = strd;
-                            ready_ = true;
-                        }
+                        blocks_va_ = reg.start + off + blk_delta;
+                        cur_block_ = cur_blk; hdr_bytes_ = hsz; len_shift_ = sh;
+                        stride_ = (hbp && pb >= hsz && (pb - hsz) == 8U) ? 4U : 2U;
+                        ready_ = true;
+                        return true;
                     }
                 }
             }
         }
-        return ready_;
+        return false;
     }
 
     std::string Get(const byte_mem::Client& cli, uint32_t idx) {
@@ -385,25 +377,10 @@ struct GObjMeta {
     uint32_t chunk_sz = 65536, stride = 24;
 };
 
-struct ReflLayout {
-    uint64_t uobj_cls = 0x10ULL;
-    uint64_t uobj_outer = 0x18ULL;
-    uint64_t uobj_name = 0x20ULL;
-    uint32_t super_off = 0x40U;
-    uint32_t child_props_off = 0x50U;
-    uint32_t ff_class_off = 0x08U;
-    uint32_t ff_cls_name_off = 0x00U;
-    uint32_t ff_next_off = 0x18U;
-    uint32_t ff_name_off = 0x20U;
-    uint32_t fp_offset_off = 0x60U;
-    uint32_t fp_struct_off = 0x90U; // FStructProperty::Struct (auto-calibrated)
-    uint32_t ufunc_exec_off = 0U;   // UFunction::Func (auto-calibrated)
-};
-
-static std::string ObjName(const byte_mem::Client& cli, DynamicFNameResolver& fn, uint64_t obj, uint64_t noff) {
+static std::string ObjName(const byte_mem::Client& cli, DynamicFNameResolver& fn, uint64_t obj) {
     if (!IsValidPtr(obj)) return "";
     uint32_t fi = 0;
-    if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(obj) + noff, fi)) return "";
+    if (!cli.Read<uint32_t>(byte_mem::Client::UntagUserPtr(obj) + 0x20ULL, fi)) return "";
     return fn.Get(cli, fi);
 }
 
@@ -470,129 +447,90 @@ static bool ReadChunkStrideAligned(const byte_mem::Client& cli, uint64_t chunk_p
     return !out_objs.empty();
 }
 
-struct PropInfo {
-    std::string name, type, owner;
-    uint32_t off = 0;
-    uint64_t raw_prop = 0;
-};
-
-static std::vector<PropInfo> CollectProps(const byte_mem::Client& cli, DynamicFNameResolver& fn,
-                                          uint64_t cls_ptr, const ReflLayout& rl, int max_depth = 8) {
-    std::vector<PropInfo> out;
-    std::set<std::string> seen_n;
-    std::set<uint64_t> seen_c;
-    uint64_t cur_c = byte_mem::Client::UntagUserPtr(cls_ptr);
-    for (int d = 0; d < max_depth && IsValidPtr(cur_c) && seen_c.insert(cur_c).second; ++d) {
-        const std::string own = ObjName(cli, fn, cur_c, rl.uobj_name);
-        if (own == "Object" || own.empty()) break;
-        uint64_t head = ObjPtrAt(cli, cur_c, rl.child_props_off);
-        std::set<uint64_t> seen_f;
-        for (int step = 0; step < 512 && IsValidPtr(head) && seen_f.insert(head).second; ++step) {
-            uint8_t b[0xB0] = {};
-            if (!cli.ReadRaw(head, b, sizeof(b))) break;
-            uint64_t fcls = 0, nxt = 0; uint32_t fi = 0, po = 0;
-            std::memcpy(&fcls, b + rl.ff_class_off, 8);
-            std::memcpy(&nxt,  b + rl.ff_next_off, 8);
-            std::memcpy(&fi,   b + rl.ff_name_off, 4);
-            std::memcpy(&po,   b + rl.fp_offset_off, 4);
-            const std::string pnm = fn.Get(cli, fi);
-            if (!pnm.empty() && pnm != "None" && po < 0x20000U && seen_n.insert(pnm).second) {
-                PropInfo pi{};
-                pi.name = pnm; pi.owner = own; pi.off = po; pi.raw_prop = head;
-                fcls = byte_mem::Client::UntagUserPtr(fcls);
-                if (IsValidPtr(fcls)) {
-                    uint32_t tf = 0;
-                    if (cli.Read<uint32_t>(fcls + rl.ff_cls_name_off, tf)) pi.type = fn.Get(cli, tf);
-                }
-                out.push_back(std::move(pi));
-            }
-            head = byte_mem::Client::UntagUserPtr(nxt);
+static bool ReadUeEnumEntries(const byte_mem::Client& cli, DynamicFNameResolver& fn,
+                              uint64_t enum_obj, std::vector<std::pair<int64_t, std::string>>& out) {
+    out.clear();
+    uint8_t eb[0x80] = {};
+    if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(enum_obj), eb, sizeof(eb))) return false;
+    for (uint32_t o = 0x30U; o + 16U <= sizeof(eb); o += 8U) {
+        uint64_t d = 0; int32_t cnt = 0, mx = 0;
+        std::memcpy(&d, eb + o, 8); std::memcpy(&cnt, eb + o + 8, 4); std::memcpy(&mx, eb + o + 12, 4);
+        if (!IsValidPtr(d) || cnt < 3 || cnt > 4096 || mx < cnt || mx > 8192) continue;
+        const int32_t rn = std::min<int32_t>(cnt, 2048);
+        std::vector<uint8_t> raw(static_cast<size_t>(rn) * 16U, 0U);
+        if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(d), raw.data(), static_cast<uint32_t>(raw.size()))) continue;
+        std::vector<std::pair<int64_t, std::string>> tmp;
+        for (int32_t i = 0; i < rn; ++i) {
+            uint32_t fi = 0; int64_t val = 0;
+            std::memcpy(&fi, raw.data() + static_cast<size_t>(i) * 16U, 4);
+            std::memcpy(&val, raw.data() + static_cast<size_t>(i) * 16U + 8U, 8);
+            const std::string nm = fn.Get(cli, fi);
+            if (nm.find("::") != std::string::npos) tmp.emplace_back(val, nm);
         }
-        cur_c = ObjPtrAt(cli, cur_c, rl.super_off);
-    }
-    return out;
-}
-
-static uint64_t ResolveStructFromStructProp(const byte_mem::Client& cli, DynamicFNameResolver& fn,
-                                            uint64_t fprop, const ReflLayout& rl) {
-    uint8_t b[0xC0] = {};
-    if (!cli.ReadRaw(fprop, b, sizeof(b))) return 0ULL;
-    for (uint32_t o = 0x70U; o + 8U <= sizeof(b); o += 8U) {
-        uint64_t cand = 0; std::memcpy(&cand, b + o, 8);
-        cand = byte_mem::Client::UntagUserPtr(cand);
-        if (!IsValidPtr(cand)) continue;
-        const std::string cn = ObjName(cli, fn, ObjPtrAt(cli, cand, rl.uobj_cls), rl.uobj_name);
-        if (cn == "ScriptStruct" || cn == "UserDefinedStruct") return cand;
-    }
-    return 0ULL;
-}
-
-static void DumpStructLive(DualLog& log, const byte_mem::Client& cli, DynamicFNameResolver& fn,
-                           const char* title, uint64_t struct_cls, uint64_t inst_va, const ReflLayout& rl) {
-    const auto props = CollectProps(cli, fn, struct_cls, rl, 6);
-    log.Printf("\n--- [%s] Struct='%s' @ 0x%llx (%zu props) ---\n",
-               title, ObjName(cli, fn, struct_cls, rl.uobj_name).c_str(),
-               static_cast<unsigned long long>(inst_va), props.size());
-    for (const auto& p : props) {
-        if (p.type == "FloatProperty") {
-            float v = 0; cli.Read<float>(inst_va + p.off, v);
-            log.Printf("  +0x%04X %-38s (float)  = %.4f\n", p.off, p.name.c_str(), v);
-        } else if (p.type == "DoubleProperty") {
-            double v = 0; cli.Read<double>(inst_va + p.off, v);
-            log.Printf("  +0x%04X %-38s (double) = %.4f\n", p.off, p.name.c_str(), v);
-        } else if (p.type == "IntProperty" || p.type == "UInt32Property") {
-            int32_t v = 0; cli.Read<int32_t>(inst_va + p.off, v);
-            log.Printf("  +0x%04X %-38s (int32)  = %d\n", p.off, p.name.c_str(), v);
-        } else if (p.type == "BoolProperty") {
-            uint8_t v = 0; cli.Read<uint8_t>(inst_va + p.off, v);
-            log.Printf("  +0x%04X %-38s (bool)   = 0x%02X\n", p.off, p.name.c_str(), v);
-        } else if (p.type == "ObjectProperty") {
-            uint64_t v = ObjPtrAt(cli, inst_va, p.off);
-            log.Printf("  +0x%04X %-38s (ObjPtr) = 0x%llx (%s)\n",
-                       p.off, p.name.c_str(), static_cast<unsigned long long>(v),
-                       v ? ObjName(cli, fn, ObjPtrAt(cli, v, rl.uobj_cls), rl.uobj_name).c_str() : "NULL");
-        } else if (p.type == "ArrayProperty") {
-            struct { uint64_t d; int32_t c; int32_t m; } a{};
-            cli.Read(inst_va + p.off, a);
-            log.Printf("  +0x%04X %-38s (TArray) = cnt=%d max=%d data=0x%llx\n",
-                       p.off, p.name.c_str(), a.c, a.m, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(a.d)));
-        } else {
-            log.Printf("  +0x%04X %-38s (%s)\n", p.off, p.name.c_str(), p.type.c_str());
-        }
-    }
-}
-
-static bool IsInterestingFuncOwnerOrName(const std::string& own_lo, const std::string& fn_lo) {
-    // High-signal owner classes
-    if (own_lo.find("mhattribute") != std::string::npos ||
-        own_lo.find("arashinative") != std::string::npos ||
-        own_lo.find("arashiplayerattack") != std::string::npos ||
-        own_lo.find("arashimonsterattack") != std::string::npos ||
-        own_lo.find("breakablepart") != std::string::npos ||
-        own_lo.find("mhweaponstrategy") != std::string::npos ||
-        own_lo.find("mhweaponauxiliary") != std::string::npos ||
-        own_lo.find("mhcombatresource") != std::string::npos ||
-        own_lo.find("mhactorshield") != std::string::npos ||
-        own_lo.find("mhdodge") != std::string::npos ||
-        own_lo.find("mhevade") != std::string::npos ||
-        own_lo.find("mhtrack") != std::string::npos ||
-        own_lo.find("mhfreehunt") != std::string::npos) {
-        return true;
-    }
-    // High-signal function names on MH/Arashi classes
-    const bool is_game_cls = (own_lo.find("mh") != std::string::npos || own_lo.find("arashi") != std::string::npos);
-    if (!is_game_cls) return false;
-    static const char* kFnKeys[] = {
-        "damage", "invinc", "god", "superarmor", "flinch", "ailment", "blight",
-        "breakpart", "partbreak", "breakable", "charge", "stamina", "spirit",
-        "phial", "reload", "ammo", "attackspeed", "movespeed", "teleport",
-        "track", "freehunt", "getattribute", "setattribute", "modifyattribute",
-        "addattribute", "changeattribute", "ultimate", "combine", "evade", "dodge"
-    };
-    for (const char* k : kFnKeys) {
-        if (fn_lo.find(k) != std::string::npos) return true;
+        if (tmp.size() >= 3U) { out = std::move(tmp); return true; }
     }
     return false;
+}
+
+static bool DecodeArm64BranchTarget(uint64_t pc, uint32_t insn, uint64_t& target, bool& is_bl) {
+    const uint32_t op = insn >> 26;
+    if (op == 0x25U || op == 0x05U) {
+        int32_t imm26 = static_cast<int32_t>(insn & 0x03FFFFFFU);
+        if (imm26 & 0x02000000) imm26 |= static_cast<int32_t>(0xFC000000U);
+        target = pc + static_cast<int64_t>(imm26) * 4LL;
+        is_bl = (op == 0x25U);
+        return true;
+    }
+    return false;
+}
+
+static void DumpFuncCode(DualLog& log, const byte_mem::Client& cli, const ModuleCluster& ue5,
+                         const std::string& label, uint64_t exec_va) {
+    uint32_t insns[48] = {};
+    if (!cli.ReadTextPatch(exec_va, insns, sizeof(insns))) {
+        log.Printf("  [%s @ 0x%08llX] READ FAILED\n", label.c_str(), static_cast<unsigned long long>(exec_va - ue5.base));
+        return;
+    }
+    log.Printf("\n[THUNK %s @ rva=0x%08llX]\n", label.c_str(), static_cast<unsigned long long>(exec_va - ue5.base));
+    std::vector<uint64_t> bl_targets;
+    size_t stop_at = 48;
+    for (size_t i = 0; i < 48; ++i) {
+        uint64_t tgt = 0; bool is_bl = false;
+        if (DecodeArm64BranchTarget(exec_va + i * 4ULL, insns[i], tgt, is_bl) &&
+            IsModPtr(tgt, ue5.text_start, ue5.text_end)) {
+            if (is_bl || i > 4) bl_targets.push_back(tgt);
+        }
+        if (insns[i] == 0xD65F03C0U && i >= 2) { stop_at = i + 1; break; }
+    }
+    for (size_t i = 0; i < stop_at; i += 8) {
+        log.Printf("  +0x%02zX:", i * 4);
+        for (size_t j = 0; j < 8 && i + j < stop_at; ++j) log.Printf(" %08X", insns[i + j]);
+        log.Printf("\n");
+    }
+    if (!bl_targets.empty()) {
+        log.Printf("  BL/B targets:");
+        std::vector<uint64_t> uniq;
+        for (uint64_t t : bl_targets) {
+            if (std::find(uniq.begin(), uniq.end(), t) == uniq.end()) {
+                uniq.push_back(t);
+                log.Printf(" 0x%08llX", static_cast<unsigned long long>(t - ue5.base));
+            }
+        }
+        log.Printf("\n");
+        // Follow the LAST BL/B target (in UE5 exec thunks, the actual native C++ call is the final BL after FFrame::StepCompiledIn!)
+        const uint64_t inner = bl_targets.back();
+        uint32_t iinsns[64] = {};
+        if (cli.ReadTextPatch(inner, iinsns, sizeof(iinsns))) {
+            log.Printf("  [INNER C++ @ rva=0x%08llX]\n", static_cast<unsigned long long>(inner - ue5.base));
+            size_t istop = 64;
+            for (size_t i = 0; i < 64; ++i) if (iinsns[i] == 0xD65F03C0U && i >= 4) { istop = i + 1; break; }
+            for (size_t i = 0; i < istop; i += 8) {
+                log.Printf("    +0x%02zX:", i * 4);
+                for (size_t j = 0; j < 8 && i + j < istop; ++j) log.Printf(" %08X", iinsns[i + j]);
+                log.Printf("\n");
+            }
+        }
+    }
 }
 
 } // namespace
@@ -611,7 +549,7 @@ int main(int argc, char** argv) {
     DualLog log;
     log.Open(out_path);
     log.Printf("========================================================================\n");
-    log.Printf("  BYTE Engineering — MH Outlanders (UE5.5) Deep Combat & UFunction Recon v1.4\n");
+    log.Printf("  BYTE Engineering — MH Outlanders CombatSnapshot + ARM64 C++ Recon v1.5\n");
     log.Printf("  Timestamp: %s | Package: %s\n", CurrentTimestampUtc().c_str(), pkg_name.c_str());
     log.Printf("========================================================================\n");
 
@@ -627,11 +565,6 @@ int main(int argc, char** argv) {
     ModuleCluster ue5{};
     if (!ResolveRealModuleCluster(maps, "libUnreal.so", ue5)) { log.Printf("[ERROR] libUnreal.so not found.\n"); return 1; }
     AttachElfPtLoadBss(cli, maps, info.page_size, ue5);
-    log.Printf("[OK] PID=%d libUnreal=0x%llx .text=0x%llx..0x%llx .bss_end=0x%llx\n",
-               pid, static_cast<unsigned long long>(ue5.base),
-               static_cast<unsigned long long>(ue5.text_start),
-               static_cast<unsigned long long>(ue5.text_end),
-               static_cast<unsigned long long>(ue5.bss_end));
 
     std::vector<MemoryRegionBuf> rw_regs;
     for (const auto& seg : ue5.writable_segs) {
@@ -643,166 +576,63 @@ int main(int argc, char** argv) {
     GObjMeta gobj{};
     if (!fnames.Discover(cli, rw_regs, ue5.base, ue5.bss_end) ||
         !DiscoverGUObjectArray(cli, rw_regs, ue5.base, ue5.bss_end, gobj)) {
-        log.Printf("[ERROR] Core FNamePool / GUObjectArray discovery failed.\n");
+        log.Printf("[ERROR] Core discovery failed.\n");
         return 1;
     }
 
-    ReflLayout rl{};
-    uint64_t gworld = 0, pc = 0, local_pawn = 0;
+    uint64_t gworld = 0, local_pawn = 0, attr = 0;
     {
         uint64_t gw_cand = 0;
-        if (cli.Read<uint64_t>(ue5.base + 0x14413C58ULL, gw_cand) && IsHeapPtr(gw_cand, ue5.base, ue5.bss_end)) {
+        if (cli.Read<uint64_t>(ue5.base + 0x14413C58ULL, gw_cand) && IsHeapPtr(gw_cand, ue5.base, ue5.bss_end))
             gworld = byte_mem::Client::UntagUserPtr(gw_cand);
-        } else {
-            for (const auto& reg : rw_regs) {
-                for (size_t off = 0; off + 8 <= reg.size && !gworld; off += 8) {
-                    const uint32_t pg = static_cast<uint32_t>(off / reg.page_size);
-                    if (!reg.page_valid[pg]) { off = (static_cast<size_t>(pg + 1) * reg.page_size) - 8; continue; }
-                    uint64_t v = 0; std::memcpy(&v, reg.data.data() + off, 8);
-                    if (!IsHeapPtr(v, ue5.base, ue5.bss_end)) continue;
-                    uint64_t u = byte_mem::Client::UntagUserPtr(v);
-                    if (ObjName(cli, fnames, ObjPtrAt(cli, u, rl.uobj_cls), rl.uobj_name) == "World") {
-                        uint64_t gi = ObjPtrAt(cli, u, 0x1F8ULL);
-                        if (gi) { gworld = u; break; }
-                    }
-                }
-            }
-        }
     }
     if (gworld) {
         uint64_t gi = ObjPtrAt(cli, gworld, 0x1F8ULL);
         uint64_t lpa = ObjPtrAt(cli, gi, 0x38ULL);
         uint64_t lp0 = ObjPtrAt(cli, lpa, 0x00ULL);
-        pc = ObjPtrAt(cli, lp0, 0x30ULL);
+        uint64_t pc = ObjPtrAt(cli, lp0, 0x30ULL);
         local_pawn = ObjPtrAt(cli, pc, 0x440ULL);
+        attr = local_pawn ? ObjPtrAt(cli, local_pawn, 0x1028ULL) : 0ULL;
     }
-    log.Printf("[OK] GWorld=0x%llx ('%s') LocalPawn=0x%llx ('%s')\n",
-               static_cast<unsigned long long>(gworld), ObjName(cli, fnames, gworld, rl.uobj_name).c_str(),
+    log.Printf("[OK] PID=%d libUnreal=0x%llx GWorld=0x%llx LocalPawn=0x%llx Attr=0x%llx\n",
+               pid, static_cast<unsigned long long>(ue5.base),
+               static_cast<unsigned long long>(gworld),
                static_cast<unsigned long long>(local_pawn),
-               local_pawn ? ObjName(cli, fnames, ObjPtrAt(cli, local_pawn, rl.uobj_cls), rl.uobj_name).c_str() : "NULL");
+               static_cast<unsigned long long>(attr));
 
-    // =========================================================================
-    // SECTION 1: FULL MHAttributeComponent (0x0000..0x9C00) FLOAT SLAB SCAN!
-    // =========================================================================
-    if (local_pawn) {
-        const uint64_t attr = ObjPtrAt(cli, local_pawn, 0x1028ULL);
-        const uint64_t atk_comp = ObjPtrAt(cli, local_pawn, 0x1038ULL);
-        const uint64_t wpn_aux = ObjPtrAt(cli, local_pawn, 0x10C8ULL);
-        const uint64_t wpn_strat = wpn_aux ? ObjPtrAt(cli, wpn_aux, 0x00F8ULL) : 0ULL;
-
-        if (attr) {
-            log.Printf("\n=== [1] FULL MHAttributeComponent (0x%llx) SLAB & VALUE MAP (0x0000..0x9C00) ===\n",
-                       static_cast<unsigned long long>(attr));
-            std::vector<uint8_t> abuf(0x9C00U, 0U);
-            for (size_t off = 0; off < abuf.size(); off += 0x400U) {
-                cli.ReadRaw(attr + off, abuf.data() + off, 0x400U);
-            }
-            auto f_at = [&](uint32_t o) -> float {
-                float v = 0.0f;
-                if (o + 4U <= abuf.size()) std::memcpy(&v, abuf.data() + o, 4);
-                return v;
-            };
-            const float ref_atk = f_at(0x1ED8U + 1U * 4U);
-            const float ref_def = f_at(0x1ED8U + 2U * 4U);
-            const float ref_mhp = f_at(0x1ED8U + 3U * 4U);
-            const float ref_hp  = f_at(0x1ED8U + 241U * 4U);
-            const float ref_stm = f_at(0x1ED8U + 322U * 4U);
-            log.Printf("Reference @ +0x1ED8: Atk=%.2f Def=%.2f MaxHP=%.2f HP=%.2f Stam=%.2f\n",
-                       ref_atk, ref_def, ref_mhp, ref_hp, ref_stm);
-
-            // Check every 0x1640-byte slab starting from +0x0898
-            log.Printf("\n[1A] Parallel 0x1640-byte Slabs in MHAttributeComponent:\n");
-            for (uint32_t sbase = 0x0898U; sbase + 0x1640U <= abuf.size(); sbase += 0x1640U) {
-                int nz = 0;
-                for (uint32_t i = 0; i < 1424U; ++i) {
-                    const float fv = f_at(sbase + i * 4U);
-                    if (std::isfinite(fv) && std::fabs(fv) > 1e-4f && std::fabs(fv) < 1e7f) nz++;
-                }
-                log.Printf("  Slab +0x%04X..+0x%04X: non_zero=%4d | [1]Atk=%8.2f [2]Def=%8.2f [3]MaxHP=%8.2f [241]HP=%8.2f [322]Stam=%8.2f\n",
-                           sbase, sbase + 0x1640U, nz,
-                           f_at(sbase + 1U * 4U), f_at(sbase + 2U * 4U), f_at(sbase + 3U * 4U),
-                           f_at(sbase + 241U * 4U), f_at(sbase + 322U * 4U));
-            }
-
-            // Scan ENTIRE 0x0000..0x9C00 for ANY float matching ref_atk / ref_def / ref_hp (outside +0x1ED8..+0x3518)
-            log.Printf("\n[1B] Every Occurrence of Atk(%.1f) or Def(%.1f) or MaxHP(%.1f) in MHAttributeComponent (0x0000..0x9C00):\n",
-                       ref_atk, ref_def, ref_mhp);
-            int hits = 0;
-            for (uint32_t o = 0x00C0U; o + 4U <= abuf.size() && hits < 120; o += 4U) {
-                const float v = f_at(o);
-                if (!std::isfinite(v)) continue;
-                const bool m_atk = (ref_atk > 5.0f && std::fabs(v - ref_atk) < 0.05f);
-                const bool m_def = (ref_def > 5.0f && std::fabs(v - ref_def) < 0.05f);
-                const bool m_mhp = (ref_mhp > 20.0f && std::fabs(v - ref_mhp) < 0.05f && (o < 0x1ED8U || o >= 0x3518U));
-                if (m_atk || m_def || m_mhp) {
-                    const char* tag = m_atk ? "ATK" : (m_def ? "DEF" : "MHP");
-                    log.Printf("  +0x%04X (%s) = %.4f  (neighbors: -4=%.2f +4=%.2f +8=%.2f)\n",
-                               o, tag, v, f_at(o - 4U), f_at(o + 4U), f_at(o + 8U));
-                    hits++;
-                }
-            }
-
-            // Scan for Heap TArrays / TMaps / Pointers inside +0x3518..+0x9BF8
-            log.Printf("\n[1C] Non-zero Pointer/TArray Candidates in +0x3518..+0x9BF8:\n");
-            int phits = 0;
-            for (uint32_t o = 0x3518U; o + 16U <= 0x9BF8U && phits < 50; o += 8U) {
-                uint64_t p = 0; int32_t c = 0, m = 0;
-                std::memcpy(&p, abuf.data() + o, 8);
-                std::memcpy(&c, abuf.data() + o + 8, 4);
-                std::memcpy(&m, abuf.data() + o + 12, 4);
-                if (IsHeapPtr(p, ue5.base, ue5.bss_end) && c > 0 && c <= 2048 && m >= c && m <= 4096) {
-                    log.Printf("  +0x%04X TArray/TMap data=0x%llx cnt=%d max=%d\n",
-                               o, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(p)), c, m);
-                    phits++;
-                }
-            }
-
-            // Reflect CombatSnapshot (+0x03F0)
-            const auto attr_props = CollectProps(cli, fnames, ObjPtrAt(cli, attr, rl.uobj_cls), rl, 6);
-            for (const auto& p : attr_props) {
-                if (p.name == "CombatSnapshot") {
-                    const uint64_t sc = ResolveStructFromStructProp(cli, fnames, p.raw_prop, rl);
-                    if (sc) DumpStructLive(log, cli, fnames, "LOCAL.AttributeComponent.CombatSnapshot", sc, attr + p.off, rl);
-                }
-            }
-        }
-
-        // =========================================================================
-        // SECTION 2: ArashiPlayerAttackComponent + WeaponStrategy Reflection
-        // =========================================================================
-        if (atk_comp) {
-            const auto ap = CollectProps(cli, fnames, ObjPtrAt(cli, atk_comp, rl.uobj_cls), rl, 6);
-            for (const auto& p : ap) {
-                if (p.name == "DamageComputationArgumentCache") {
-                    const uint64_t sc = ResolveStructFromStructProp(cli, fnames, p.raw_prop, rl);
-                    if (sc) DumpStructLive(log, cli, fnames, "LOCAL.ArashiPlayerAttackComponent.DamageComputationArgumentCache", sc, atk_comp + p.off, rl);
-                }
-            }
-        }
-        if (wpn_strat) {
-            DumpStructLive(log, cli, fnames, "LOCAL.CurrentWeaponStrategy", ObjPtrAt(cli, wpn_strat, rl.uobj_cls), wpn_strat, rl);
-        }
-    }
-
-    // =========================================================================
-    // SECTION 3: UFunction::Func AUTO-CALIBRATION + NATIVE libUnreal.so RVA TABLE
-    // =========================================================================
-    log.Printf("\n=== [3] NATIVE UFUNCTION ARM64 libUnreal.so RVA TABLE ===\n");
+    // Scan GUObjectArray for:
+    //  A) ALL Factor / CombatAttribute UEnums
+    //  B) The 12 golden combat UFunctions + remaining Weapon/Charge/Dodge/PartBreak/Track UFunctions
     std::vector<uint64_t> chunks(static_cast<size_t>(gobj.num_ch), 0ULL);
     cli.ReadRaw(gobj.objs_ptr, chunks.data(), static_cast<uint32_t>(chunks.size() * 8U));
 
-    uint64_t cls_ufunc = 0ULL;
-    std::vector<uint64_t> sample_funcs;
-    struct FuncHit { std::string owner, name; uint64_t func_obj; uint64_t exec_va; };
-    std::vector<FuncHit> hits;
+    uint64_t cls_enum = 0ULL, cls_ufunc = 0ULL;
+    std::vector<std::pair<std::string, uint64_t>> factor_enums;
+    std::map<std::string, uint64_t> golden_funcs;
+    std::vector<std::tuple<std::string, std::string, uint64_t>> extra_funcs;
+
+    static const std::set<std::string> kGolden = {
+        "ArashiAttackUtils::ExecuteNativeDamageComputation",
+        "ArashiAttackUtils::CreateCheatHealthDamageResult",
+        "ArashiCombatAttributeSnapshotWrapper::GetAttributeValue",
+        "ArashiDamageComputationParameter::PrepareDamageComputationParameters",
+        "ArashiDamageComputationParameter::SumPartBreakFlatBonus",
+        "ArashiNativeAdventurerAttackComponent::ApplyDirectDamageMotionValue",
+        "ArashiNativeAdventurerAttackComponent::ApplyCombatScaling",
+        "ArashiNativeAdventurerAttackComponent::ApplyEffectiveAttackConstVariable",
+        "ArashiNativeMonsterAttackComponent::CalculateBreakablePartAttack",
+        "ArashiNativeMonsterAttackComponent::PrepareAndComputeDamageAsVictim",
+        "ArashiNativeMonsterAttackComponent::TakeHealthDamage",
+        "MHAttributeComponent::ForkCombatSnapshot",
+        "MHAttributeComponent::GetAttributeValue",
+        "MHAttributeComponent::SetAttribute"
+    };
 
     struct RawMini { uint8_t b[0x30]; };
     std::vector<uint64_t> objs;
     std::vector<RawMini> hdrs(BYTE_MAX_BATCH_OPS);
     std::vector<byte_batch_item> batch;
 
-    // Pass 1: find all interesting UFunctions + collect sample UFunctions for Func offset calibration
-    std::vector<std::tuple<uint64_t, std::string, std::string>> cand_funcs;
     for (int32_t ci = 0; ci < gobj.num_ch; ++ci) {
         const int32_t in_ch = std::min<int32_t>(static_cast<int32_t>(gobj.chunk_sz),
                                                 gobj.num_el - ci * static_cast<int32_t>(gobj.chunk_sz));
@@ -817,137 +647,162 @@ int main(int argc, char** argv) {
             if (!cli.BatchRead(batch)) continue;
             for (size_t k = 0; k < n; ++k) {
                 if (batch[k].status != 0) continue;
-                uint64_t rc = 0, ro_ptr = 0; uint32_t nidx = 0;
-                std::memcpy(&rc, hdrs[k].b + rl.uobj_cls, 8);
-                std::memcpy(&ro_ptr, hdrs[k].b + rl.uobj_outer, 8);
-                std::memcpy(&nidx, hdrs[k].b + rl.uobj_name, 4);
+                uint64_t rc = 0, ro_p = 0; uint32_t nidx = 0;
+                std::memcpy(&rc, hdrs[k].b + 0x10, 8);
+                std::memcpy(&ro_p, hdrs[k].b + 0x18, 8);
+                std::memcpy(&nidx, hdrs[k].b + 0x20, 4);
                 const uint64_t c = byte_mem::Client::UntagUserPtr(rc);
                 if (!IsValidPtr(c)) continue;
-                bool is_fn = (c == cls_ufunc);
-                if (!is_fn && !cls_ufunc) {
-                    if (ObjName(cli, fnames, c, rl.uobj_name) == "Function") { cls_ufunc = c; is_fn = true; }
+                bool is_en = (c == cls_enum), is_fn = (c == cls_ufunc);
+                if (!is_en && !is_fn) {
+                    const std::string cn = ObjName(cli, fnames, c);
+                    if (cn == "Enum") { cls_enum = c; is_en = true; }
+                    else if (cn == "Function") { cls_ufunc = c; is_fn = true; }
                 }
-                if (!is_fn) continue;
-                if (sample_funcs.size() < 48U) sample_funcs.push_back(objs[bi + k]);
-                const uint64_t out_o = byte_mem::Client::UntagUserPtr(ro_ptr);
-                if (!IsValidPtr(out_o)) continue;
-                const std::string own = ObjName(cli, fnames, out_o, rl.uobj_name);
-                const std::string fnm = fnames.Get(cli, nidx);
-                if (own.empty() || fnm.empty()) continue;
-                if (IsInterestingFuncOwnerOrName(ToLowerStr(own), ToLowerStr(fnm))) {
-                    cand_funcs.emplace_back(objs[bi + k], own, fnm);
+                if (is_en) {
+                    const std::string nm = fnames.Get(cli, nidx);
+                    const std::string lo = ToLowerStr(nm);
+                    if (lo.find("factor") != std::string::npos ||
+                        (lo.find("arashi") != std::string::npos && lo.find("attr") != std::string::npos)) {
+                        factor_enums.emplace_back(nm, objs[bi + k]);
+                    }
+                } else if (is_fn) {
+                    const uint64_t out_o = byte_mem::Client::UntagUserPtr(ro_p);
+                    if (!IsValidPtr(out_o)) continue;
+                    const std::string own = ObjName(cli, fnames, out_o);
+                    const std::string fnm = fnames.Get(cli, nidx);
+                    if (own.empty() || fnm.empty()) continue;
+                    const std::string full = own + "::" + fnm;
+                    if (kGolden.count(full)) {
+                        uint64_t ep = 0;
+                        if (cli.Read<uint64_t>(objs[bi + k] + 0xC8ULL, ep) && IsModPtr(ep, ue5.text_start, ue5.text_end)) {
+                            golden_funcs[full] = byte_mem::Client::UntagUserPtr(ep);
+                        }
+                    } else {
+                        const std::string olo = ToLowerStr(own), flo = ToLowerStr(fnm);
+                        const bool want_owner =
+                            olo.find("mhweaponstrategy") != std::string::npos ||
+                            olo.find("mhweaponauxiliary") != std::string::npos ||
+                            olo.find("mhcombatresource") != std::string::npos ||
+                            olo.find("breakablepart") != std::string::npos ||
+                            olo.find("mhcharacter") != std::string::npos ||
+                            olo.find("mhdodge") != std::string::npos ||
+                            olo.find("mhevade") != std::string::npos ||
+                            olo.find("mhtrack") != std::string::npos ||
+                            olo.find("mhfreehunt") != std::string::npos;
+                        const bool want_name =
+                            flo.find("charge") != std::string::npos ||
+                            flo.find("break") != std::string::npos ||
+                            flo.find("invinc") != std::string::npos ||
+                            flo.find("superarmor") != std::string::npos ||
+                            flo.find("ailment") != std::string::npos ||
+                            flo.find("phial") != std::string::npos ||
+                            flo.find("spirit") != std::string::npos ||
+                            flo.find("reload") != std::string::npos ||
+                            flo.find("dodge") != std::string::npos ||
+                            flo.find("evade") != std::string::npos ||
+                            flo.find("teleport") != std::string::npos ||
+                            flo.find("track") != std::string::npos ||
+                            flo.find("attackspeed") != std::string::npos ||
+                            flo.find("movespeed") != std::string::npos;
+                        if (want_owner && want_name) {
+                            uint64_t ep = 0;
+                            if (cli.Read<uint64_t>(objs[bi + k] + 0xC8ULL, ep) && IsModPtr(ep, ue5.text_start, ue5.text_end)) {
+                                const uint64_t rva = byte_mem::Client::UntagUserPtr(ep) - ue5.base;
+                                if (rva != 0x0BC8AFDCULL && rva != 0x0ED91E18ULL) { // skip generic BP/RPC thunks
+                                    extra_funcs.emplace_back(own, fnm, byte_mem::Client::UntagUserPtr(ep));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Calibrate UFunction::Func offset (pointer pointing inside libUnreal.so .text)
-    uint32_t best_foff = 0U; int best_fcnt = 0;
-    for (uint32_t fo = 0x80U; fo <= 0x120U; fo += 8U) {
-        int good = 0;
-        for (uint64_t fobj : sample_funcs) {
-            uint64_t ep = 0;
-            if (cli.Read<uint64_t>(fobj + fo, ep) && IsModPtr(ep, ue5.text_start, ue5.text_end)) good++;
-        }
-        if (good > best_fcnt) { best_fcnt = good; best_foff = fo; }
-    }
-    rl.ufunc_exec_off = best_foff;
-    log.Printf("[OK] Calibrated UFunction::Func = +0x%X (%d/%zu in .text) | Matched %zu candidate UFunctions\n",
-               best_foff, best_fcnt, sample_funcs.size(), cand_funcs.size());
-
-    if (best_foff != 0U) {
-        for (const auto& cf : cand_funcs) {
-            uint64_t ep = 0;
-            if (cli.Read<uint64_t>(std::get<0>(cf) + best_foff, ep) && IsModPtr(ep, ue5.text_start, ue5.text_end)) {
-                hits.push_back(FuncHit{ std::get<1>(cf), std::get<2>(cf), std::get<0>(cf), byte_mem::Client::UntagUserPtr(ep) });
+    // =========================================================================
+    // SECTION 1: FACTOR UENUMS & COMBATSNAPSHOT (+0x03F0) / (+0x9690) LIVE DUMP
+    // =========================================================================
+    log.Printf("\n=== [1] FACTOR / COMBAT ATTRIBUTE UENUMS (%zu) ===\n", factor_enums.size());
+    std::unordered_map<int64_t, std::string> factor_map;
+    for (const auto& fe : factor_enums) {
+        std::vector<std::pair<int64_t, std::string>> ents;
+        ReadUeEnumEntries(cli, fnames, fe.second, ents);
+        log.Printf("  UEnum %-48s (count=%zu)\n", fe.first.c_str(), ents.size());
+        if (ToLowerStr(fe.first).find("factor") != std::string::npos && ents.size() >= 100 && ents.size() <= 400 && factor_map.empty()) {
+            for (const auto& kv : ents) factor_map[kv.first] = kv.second;
+            for (size_t i = 0; i < std::min<size_t>(ents.size(), 40U); ++i) {
+                log.Printf("    [%3lld] %s\n", static_cast<long long>(ents[i].first), ents[i].second.c_str());
             }
         }
-        std::sort(hits.begin(), hits.end(), [](const FuncHit& a, const FuncHit& b) {
-            if (a.owner != b.owner) return a.owner < b.owner;
-            return a.name < b.name;
-        });
-        log.Printf("Native UFunctions pointing into libUnreal.so .text (%zu, showing up to 220):\n", hits.size());
-        const size_t lim = std::min<size_t>(hits.size(), 220U);
-        for (size_t i = 0; i < lim; ++i) {
-            uint32_t insns[4] = {};
-            cli.ReadTextPatch(hits[i].exec_va, insns, sizeof(insns));
-            log.Printf("  %-38s::%-36s rva=0x%08llX  [%08X %08X %08X %08X]\n",
-                       hits[i].owner.c_str(), hits[i].name.c_str(),
-                       static_cast<unsigned long long>(hits[i].exec_va - ue5.base),
-                       insns[0], insns[1], insns[2], insns[3]);
-        }
     }
 
-    // =========================================================================
-    // SECTION 4: LIVE MONSTERS ACROSS ALL UWorld::Levels (+0x188)
-    // =========================================================================
-    log.Printf("\n=== [4] LIVE MONSTERS ACROSS ALL UWorld::Levels ===\n");
-    if (gworld) {
-        double lpos[3] = {};
-        if (local_pawn) {
-            uint64_t lrt = ObjPtrAt(cli, local_pawn, 0x1D0ULL);
-            if (lrt) cli.ReadRaw(lrt + 0x150ULL, lpos, sizeof(lpos));
-        }
-        std::vector<uint64_t> lvls;
-        auto add_lv = [&](uint64_t lp) {
-            lp = byte_mem::Client::UntagUserPtr(lp);
-            if (IsValidPtr(lp) && std::find(lvls.begin(), lvls.end(), lp) == lvls.end()) lvls.push_back(lp);
+    if (attr) {
+        std::vector<uint8_t> abuf(0x9C00U, 0U);
+        for (size_t off = 0; off < abuf.size(); off += 0x400U) cli.ReadRaw(attr + off, abuf.data() + off, 0x400U);
+        auto dump_snap = [&](const char* tag, uint32_t base_off) {
+            log.Printf("\n--- [%s @ MHAttributeComponent+0x%04X..+0x%04X] (non-zero floats) ---\n",
+                       tag, base_off, base_off + 0x448U);
+            int nz = 0;
+            for (uint32_t i = 0; i < 274U; ++i) {
+                float v = 0; std::memcpy(&v, abuf.data() + base_off + i * 4U, 4);
+                if (std::isfinite(v) && std::fabs(v) > 1e-4f && std::fabs(v) < 1e8f) {
+                    const char* nm = factor_map.count(i) ? factor_map[i].c_str() : "";
+                    log.Printf("  fac[%3u] (+0x%04X) = %10.4f  %s\n", i, base_off + i * 4U, v, nm);
+                    nz++;
+                }
+            }
+            log.Printf("  Total non-zero in %s: %d\n", tag, nz);
         };
-        add_lv(ObjPtrAt(cli, gworld, 0x30ULL));
-        struct { uint64_t d; int32_t c; int32_t m; } la{};
-        if (cli.Read(gworld + 0x188ULL, la) && IsValidPtr(la.d) && la.c > 0 && la.c <= 1024) {
-            std::vector<uint64_t> lps(static_cast<size_t>(std::min<int32_t>(la.c, 256)), 0ULL);
-            if (cli.ReadRaw(byte_mem::Client::UntagUserPtr(la.d), lps.data(), static_cast<uint32_t>(lps.size() * 8U))) {
-                for (uint64_t lp : lps) add_lv(lp);
+        dump_snap("CombatSnapshot", 0x03F0U);
+        dump_snap("BackupSnapshot", 0x9690U);
+
+        // Dump first 6 non-zero modifier TArray containers in +0x3518..+0x5000
+        log.Printf("\n--- [MODIFIER CONTAINERS SAMPLE (+0x3518..+0x5000)] ---\n");
+        int shown = 0;
+        for (uint32_t o = 0x3518U; o + 16U <= 0x5000U && shown < 6; o += 8U) {
+            uint64_t p = 0; int32_t c = 0, m = 0;
+            std::memcpy(&p, abuf.data() + o, 8);
+            std::memcpy(&c, abuf.data() + o + 8, 4);
+            std::memcpy(&m, abuf.data() + o + 12, 4);
+            if (!IsHeapPtr(p, ue5.base, ue5.bss_end) || c <= 0 || c > 64 || m < c || m > 256) continue;
+            uint8_t mb[64] = {};
+            cli.ReadRaw(byte_mem::Client::UntagUserPtr(p), mb, sizeof(mb));
+            log.Printf("  Container +0x%04X (deltaFrom3518=0x%04X, /0x50=%u) data=0x%llx cnt=%d:\n",
+                       o, o - 0x3518U, (o - 0x3518U) / 0x50U, static_cast<unsigned long long>(byte_mem::Client::UntagUserPtr(p)), c);
+            log.Printf("    u32:");
+            for (int k = 0; k < 16; ++k) { uint32_t u = 0; std::memcpy(&u, mb + k * 4, 4); log.Printf(" %08X", u); }
+            log.Printf("\n    flt:");
+            for (int k = 0; k < 16; ++k) {
+                float f = 0; std::memcpy(&f, mb + k * 4, 4);
+                if (std::isfinite(f) && std::fabs(f) > 1e-4f && std::fabs(f) < 1e7f) log.Printf(" [%d]=%.2f", k, f);
             }
+            log.Printf("\n");
+            shown++;
         }
-        log.Printf("Levels scanned: %zu (UWorld::Levels.cnt=%d)\n", lvls.size(), la.c);
-        std::unordered_set<uint64_t> seen_a;
-        int mfound = 0;
-        for (uint64_t lv : lvls) {
-            struct { uint64_t d; int32_t c; int32_t m; } aa{};
-            if (!cli.Read(lv + 0xA0ULL, aa) || !IsValidPtr(aa.d) || aa.c <= 0 || aa.c > 32768) continue;
-            std::vector<uint64_t> aps(static_cast<size_t>(std::min<int32_t>(aa.c, 2048)), 0ULL);
-            if (!cli.ReadRaw(byte_mem::Client::UntagUserPtr(aa.d), aps.data(), static_cast<uint32_t>(aps.size() * 8U))) continue;
-            for (uint64_t ap : aps) {
-                ap = byte_mem::Client::UntagUserPtr(ap);
-                if (!IsValidPtr(ap) || ap == local_pawn || !seen_a.insert(ap).second) continue;
-                const uint64_t cp = ObjPtrAt(cli, ap, rl.uobj_cls);
-                if (!cp) continue;
-                bool is_mon = false;
-                uint64_t cur = cp;
-                for (int h = 0; h < 12 && IsValidPtr(cur); ++h) {
-                    const std::string sn = ObjName(cli, fnames, cur, rl.uobj_name);
-                    if (sn == "MHMonsterBase" || sn == "MHMonster_C") { is_mon = true; break; }
-                    if (sn == "Object" || sn == "Actor" || sn.empty()) break;
-                    cur = ObjPtrAt(cli, cur, rl.super_off);
-                }
-                if (!is_mon) continue;
-                uint8_t ib = 0, ism = 0;
-                cli.Read<uint8_t>(ap + 0xCA0ULL, ib);
-                cli.Read<uint8_t>(ap + 0x138CULL, ism);
-                double mp[3] = {};
-                uint64_t mrt = ObjPtrAt(cli, ap, 0x1D0ULL);
-                if (mrt) cli.ReadRaw(mrt + 0x150ULL, mp, sizeof(mp));
-                const double dist = std::sqrt((mp[0]-lpos[0])*(mp[0]-lpos[0]) + (mp[1]-lpos[1])*(mp[1]-lpos[1]) + (mp[2]-lpos[2])*(mp[2]-lpos[2])) * 0.01;
-                uint64_t mat = ObjPtrAt(cli, ap, 0x1300ULL);
-                float hp = 0, mhp = 0, matk = 0;
-                if (mat) {
-                    cli.Read<float>(mat + 0x1ED8ULL + 241U * 4ULL, hp);
-                    cli.Read<float>(mat + 0x1ED8ULL + 3U * 4ULL, mhp);
-                    cli.Read<float>(mat + 0x1ED8ULL + 1U * 4ULL, matk);
-                }
-                log.Printf("  Mon 0x%llx %-32s %5.1fm Boss=%u Small=%u Attr=0x%llx HP=%.1f/%.1f Atk=%.1f\n",
-                           static_cast<unsigned long long>(ap), ObjName(cli, fnames, cp, rl.uobj_name).c_str(),
-                           dist, ib, ism, static_cast<unsigned long long>(mat), hp, mhp, matk);
-                mfound++;
-            }
-        }
-        log.Printf("Total MHMonsterBase actors found: %d\n", mfound);
+    }
+
+    // =========================================================================
+    // SECTION 2: GOLDEN COMBAT FUNCTIONS (THUNK + INNER NATIVE C++ ARM64 CODE)
+    // =========================================================================
+    log.Printf("\n=== [2] GOLDEN COMBAT FUNCTIONS (THUNK + INNER C++ ARM64) (%zu) ===\n", golden_funcs.size());
+    for (const auto& gf : golden_funcs) {
+        DumpFuncCode(log, cli, ue5, gf.first, gf.second);
+    }
+
+    // =========================================================================
+    // SECTION 3: WEAPON / CHARGE / DODGE / SUPERARMOR / PARTBREAK / TRACK UFUNCS
+    // =========================================================================
+    std::sort(extra_funcs.begin(), extra_funcs.end());
+    log.Printf("\n=== [3] WEAPON / CHARGE / DODGE / SUPERARMOR / PARTBREAK / TRACK UFUNCS (%zu) ===\n", extra_funcs.size());
+    for (const auto& ef : extra_funcs) {
+        log.Printf("  %-38s::%-36s rva=0x%08llX\n",
+                   std::get<0>(ef).c_str(), std::get<1>(ef).c_str(),
+                   static_cast<unsigned long long>(std::get<2>(ef) - ue5.base));
     }
 
     log.Printf("\n========================================================================\n");
-    log.Printf("  Recon v1.4 Complete -> %s\n", out_path.c_str());
+    log.Printf("  Recon v1.5 Complete -> %s\n", out_path.c_str());
     log.Printf("========================================================================\n");
     return 0;
 }
