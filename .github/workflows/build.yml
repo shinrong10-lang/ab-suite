@@ -1,4 +1,4 @@
-name: Build BYTE Unified Single-SH Suite (AB v3.47 + CODM Stage 3.8 + C-OPS v1.0 / Layer-4 Stealth + GKI 6.1 Kernel v4.2)
+name: Build BYTE Unified Single-SH Suite (AB + CODM + C-OPS + MHO v1.0 / Layer-4 Stealth + GKI 6.1 Kernel v4.2)
 
 on:
   workflow_dispatch:
@@ -82,6 +82,12 @@ jobs:
             "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id out_updaters/mho_recon
             chmod 755 out_updaters/mho_recon
           fi
+          if [ -f client/mho_auto_update.cpp ]; then
+            "$CXX" $COMMON_FLAGS \
+              -Iinclude -Iclient -Ioverlay client/mho_auto_update.cpp -o out_updaters/mho_auto_update
+            "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id out_updaters/mho_auto_update
+            chmod 755 out_updaters/mho_auto_update
+          fi
           "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id \
             out_updaters/ab_auto_update out_updaters/codm_auto_update
           chmod 755 out_updaters/ab_auto_update out_updaters/codm_auto_update
@@ -163,6 +169,21 @@ jobs:
             "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id out_overlays/.sys_surface.so
           fi
 
+          # 3b. Monster Hunter Outlanders Overlay v1.0 (Layer-4 Stealth, UE5.5 ARM64)
+          if [ -f overlay/mho_overlay.cpp ]; then
+            "$CXX" $SO_FLAGS \
+              -Iinclude -Iclient -Ioverlay -Ithird_party/imgui -Ithird_party/imgui/backends \
+              overlay/mho_overlay.cpp \
+              overlay/StudioFonts.cpp \
+              third_party/imgui/imgui.cpp \
+              third_party/imgui/imgui_draw.cpp \
+              third_party/imgui/imgui_tables.cpp \
+              third_party/imgui/imgui_widgets.cpp \
+              third_party/imgui/backends/imgui_impl_opengl3.cpp \
+              -lEGL -lGLESv3 -landroid -llog -o out_overlays/.sys_render.so
+            "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id out_overlays/.sys_render.so
+          fi
+
           # 4. Shared SurfaceControl DEX Host — DisplayCompositorHost
           ANDROID_JAR=$(ls -1 "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -n 1)
           D8_BIN=$(ls -1 "$ANDROID_HOME"/build-tools/*/d8 | sort -V | tail -n 1)
@@ -199,7 +220,7 @@ jobs:
           ls -lah stage_bundle/
 
           # 1. Verify all expected payload artifacts arrived
-          for req in byte_mem.ko .sys_compat.so .sys_compositor.so .sys_surface.so .sys_compositor.dex ab_auto_update codm_auto_update cops_auto_update mho_recon; do
+          for req in byte_mem.ko .sys_compat.so .sys_compositor.so .sys_surface.so .sys_render.so .sys_compositor.dex ab_auto_update codm_auto_update cops_auto_update mho_auto_update mho_recon; do
             if [ ! -s "stage_bundle/$req" ]; then
               echo "[FAIL] Missing or empty required artifact: stage_bundle/$req" >&2
               exit 1
@@ -221,13 +242,14 @@ jobs:
           }
 
           # 2. Scan overlay .so binaries (must have 0 brand, game, engine, or path leaks)
-          for so in stage_bundle/.sys_compat.so stage_bundle/.sys_compositor.so stage_bundle/.sys_surface.so; do
+          for so in stage_bundle/.sys_compat.so stage_bundle/.sys_compositor.so stage_bundle/.sys_surface.so stage_bundle/.sys_render.so; do
             scan_file "$so" \
               "byte_kmem" "ByteOverlayHost" "BYTE Engineering" "BYTE CODM" "BYTE UE4" \
               "Streamproof" "ab_offsets.ini" "codm_offsets.ini" "cops_offsets.ini" "byte_probe.txt" "byte_skills.ini" \
               "com.proximabeta.mf.uamo" "libUE4.so" \
               "com.garena.game.codm" "com.activision.callofduty.shooter" "libunity.so" \
               "com.criticalforceentertainment.criticalops" "libil2cpp.so" "Critical Ops" \
+              "com.garena.game.mho" "libUnreal.so" ".dc_m_off.dat" \
               "/dev/diag_ipc0" "/dev/input" ".dc_a_off.dat" ".dc_c_off.dat" ".dc_co_off.dat"
           done
 

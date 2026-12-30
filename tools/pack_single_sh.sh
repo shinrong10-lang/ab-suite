@@ -433,6 +433,50 @@ run_cops_updater() {
 }
 
 
+
+run_mho_updater() {
+    ensure_root
+    extract_payload
+    apply_sepolicy
+    ensure_driver
+
+    BIN="${STAGE_DIR}/mho_auto_update"
+    if [ ! -f "$BIN" ]; then
+        echo "[ERROR] mho_auto_update not packed in this bundle."
+        exit 1
+    fi
+    chown 0:0 "$BIN" 2>/dev/null || true
+    chmod 755 "$BIN" 2>/dev/null || true
+
+    PKG="com.garena.game.mho"
+    VER_NAME="$(dumpsys package "$PKG" 2>/dev/null | grep -m 1 'versionName=' | sed 's/.*versionName=//' | tr -d ' \r\n')"
+    VER_CODE="$(dumpsys package "$PKG" 2>/dev/null | grep -m 1 'versionCode=' | sed 's/.*versionCode=//' | awk '{print $1}' | tr -d ' \r\n')"
+    [ -z "$VER_NAME" ] && VER_NAME="unknown"
+    [ -z "$VER_CODE" ] && VER_CODE="0"
+
+    mkdir -p "$UPD_OUT_DIR"
+    chown 0:0 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+    chmod 700 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+
+    OUT_INI="${UPD_OUT_DIR}/.sys_mho_offsets.ini"
+    rm -f "$OUT_INI" 2>/dev/null || true
+
+    echo "[*] Running MH Outlanders Auto-Offset Updater (ver=${VER_NAME})..."
+    "$BIN" --dev "" --pkg "$PKG" --ver "$VER_NAME" --vcode "$VER_CODE" \
+           --out-hpp "${UPD_OUT_DIR}/.sys_mho_offsets.hpp" \
+           --out-ini "$OUT_INI" \
+           --out-report "${UPD_OUT_DIR}/.sys_mho_report.txt"
+    UPD_RC=$?
+    if [ "$UPD_RC" -eq 0 ] && [ -s "$OUT_INI" ] && grep -q "CoreVerified=1" "$OUT_INI" 2>/dev/null; then
+        [ -f "${TMP_ROOT}/.dc_m_off.dat" ] && cp -f "${TMP_ROOT}/.dc_m_off.dat" "${TMP_ROOT}/.dc_m_off.dat.bak" 2>/dev/null || true
+        cp -f "$OUT_INI" "${TMP_ROOT}/.dc_m_off.dat" 2>/dev/null || true
+        chmod 600 "${TMP_ROOT}/.dc_m_off.dat" "${TMP_ROOT}/.dc_m_off.dat.bak" 2>/dev/null || true
+        echo "[OK] CoreVerified=1 -> installed ${TMP_ROOT}/.dc_m_off.dat (backup .bak)"
+    else
+        echo "[WARN] Updater failed (rc=${UPD_RC}) or CoreVerified=1 missing (enter open world & retry)"
+    fi
+}
+
 run_mho_recon() {
     ensure_root
     extract_payload
@@ -476,7 +520,7 @@ show_menu() {
     fi
 
     echo "================================================="
-    echo "  BYTE Suite — Single-File Launcher (AB + CODM + C-OPS)"
+    echo "  BYTE Suite — Single-File Launcher (AB + CODM + C-OPS + MHO)"
     echo "================================================="
     echo "  Driver  : ${DRV_STAT}"
     echo "  SELinux : $(getenforce 2>/dev/null || echo unknown)"
@@ -487,11 +531,13 @@ show_menu() {
     echo "  [4] Call of Duty: Mobile    — Auto-Update Offsets"
     echo "  [5] Critical Ops            — Launch Overlay (v1.0 — Layer-4 Stealth + ESP/AA)"
     echo "  [6] Critical Ops            — Auto-Update Offsets"
-    echo "  [7] MH Outlanders (UE5.5)   — Read-Only Recon & Class Dump"
-    echo "  [8] Stop Running Overlay & Clean Temp Files"
+    echo "  [7] MH Outlanders (UE5.5)   — Launch Overlay (v1.0 — Layer-4 Stealth + ESP/HP/Combat)"
+    echo "  [8] MH Outlanders (UE5.5)   — Auto-Update Offsets"
+    echo "  [9] MH Outlanders (UE5.5)   — Read-Only Recon & Class Dump"
+    echo "  [10] Stop Running Overlay & Clean Temp Files"
     echo "  [0] Exit"
     echo "-------------------------------------------------"
-    printf "Select option [0-8]: "
+    printf "Select option [0-10]: "
 }
 
 dispatch_choice() {
@@ -514,10 +560,16 @@ dispatch_choice() {
         6|cops-update|cops-offsets)
             run_cops_updater
             ;;
-        7|mho|mho-recon)
+        7|mho|mho-overlay)
+            launch_overlay ".sys_render.so" "MH Outlanders v1.0 Overlay"
+            ;;
+        8|mho-update|mho-offsets)
+            run_mho_updater
+            ;;
+        9|mho-recon)
             run_mho_recon
             ;;
-        8|stop|clean)
+        10|stop|clean)
             ensure_root
             stop_overlays
             ;;
