@@ -5092,7 +5092,7 @@ static bool ValidateMpcInstAlive(const byte_mem::Client& cli, uint64_t gworld,
     }
     if (!found) return false;
     uint64_t col = 0;
-    if (!cli.Read<uint64_t>(st.mpc_inst + 0x0030ULL, col)) return false;
+    if (!cli.Read<uint64_t>(st.mpc_inst + g_rt_layout.mpc_inst_collection, col)) return false;
     return byte_mem::Client::UntagUserPtr(col) == st.mpc_asset;
 }
 

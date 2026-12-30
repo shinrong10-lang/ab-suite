@@ -76,6 +76,12 @@ jobs:
             "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id out_updaters/cops_auto_update
             chmod 755 out_updaters/cops_auto_update
           fi
+          if [ -f client/mho_recon.cpp ]; then
+            "$CXX" $COMMON_FLAGS \
+              -Iinclude -Iclient client/mho_recon.cpp -o out_updaters/mho_recon
+            "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id out_updaters/mho_recon
+            chmod 755 out_updaters/mho_recon
+          fi
           "$STRIP" --strip-unneeded -R .comment -R .note.gnu.build-id \
             out_updaters/ab_auto_update out_updaters/codm_auto_update
           chmod 755 out_updaters/ab_auto_update out_updaters/codm_auto_update
@@ -193,7 +199,7 @@ jobs:
           ls -lah stage_bundle/
 
           # 1. Verify all expected payload artifacts arrived
-          for req in byte_mem.ko .sys_compat.so .sys_compositor.so .sys_surface.so .sys_compositor.dex ab_auto_update codm_auto_update cops_auto_update; do
+          for req in byte_mem.ko .sys_compat.so .sys_compositor.so .sys_surface.so .sys_compositor.dex ab_auto_update codm_auto_update cops_auto_update mho_recon; do
             if [ ! -s "stage_bundle/$req" ]; then
               echo "[FAIL] Missing or empty required artifact: stage_bundle/$req" >&2
               exit 1

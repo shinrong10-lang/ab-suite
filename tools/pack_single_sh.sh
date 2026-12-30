@@ -432,6 +432,40 @@ run_cops_updater() {
     fi
 }
 
+
+run_mho_recon() {
+    ensure_root
+    extract_payload
+    apply_sepolicy
+    ensure_driver
+
+    BIN="${STAGE_DIR}/mho_recon"
+    if [ ! -f "$BIN" ]; then
+        echo "[ERROR] mho_recon not packed in this bundle."
+        exit 1
+    fi
+    chown 0:0 "$BIN" 2>/dev/null || true
+    chmod 755 "$BIN" 2>/dev/null || true
+
+    PKG="com.garena.game.mho"
+    mkdir -p "$UPD_OUT_DIR"
+    chown 0:0 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+    chmod 700 "$UPD_OUT_ROOT" "$UPD_OUT_DIR" 2>/dev/null || true
+
+    OUT_REP="${UPD_OUT_DIR}/.sys_mho_recon.txt"
+    SD_REP="/sdcard/Download/mho_recon_report.txt"
+
+    echo "[*] Running Monster Hunter Outlanders UE5.5 Read-Only Recon..."
+    "$BIN" --dev "" --pkg "$PKG" --out "$OUT_REP"
+    RC=$?
+    if [ -f "$OUT_REP" ]; then
+        cp -f "$OUT_REP" "$SD_REP" 2>/dev/null || true
+        echo "[OK] Recon report -> $OUT_REP"
+        echo "[OK] Copy saved   -> $SD_REP"
+    fi
+    return "$RC"
+}
+
 show_menu() {
     BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo 0)"
     BOOT_STAMP="${TMP_ROOT}/.dc_b"
@@ -453,10 +487,11 @@ show_menu() {
     echo "  [4] Call of Duty: Mobile    — Auto-Update Offsets"
     echo "  [5] Critical Ops            — Launch Overlay (v1.0 — Layer-4 Stealth + ESP/AA)"
     echo "  [6] Critical Ops            — Auto-Update Offsets"
-    echo "  [7] Stop Running Overlay & Clean Temp Files"
+    echo "  [7] MH Outlanders (UE5.5)   — Read-Only Recon & Class Dump"
+    echo "  [8] Stop Running Overlay & Clean Temp Files"
     echo "  [0] Exit"
     echo "-------------------------------------------------"
-    printf "Select option [0-7]: "
+    printf "Select option [0-8]: "
 }
 
 dispatch_choice() {
@@ -479,7 +514,10 @@ dispatch_choice() {
         6|cops-update|cops-offsets)
             run_cops_updater
             ;;
-        7|stop|clean)
+        7|mho|mho-recon)
+            run_mho_recon
+            ;;
+        8|stop|clean)
             ensure_root
             stop_overlays
             ;;
