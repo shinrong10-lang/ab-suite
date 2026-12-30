@@ -51,7 +51,7 @@ namespace {
 
 static constexpr double kPiD = 3.14159265358979323846;
 static constexpr double kDeg2RadD = kPiD / 180.0;
-static constexpr int    kConfigVersion = 103;
+static constexpr int    kConfigVersion = 104;
 
 // Layer-4 stack-decoded paths (zero plaintext in .rodata)
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
@@ -298,7 +298,7 @@ struct OverlayConfig {
     float monster_max_dist = 320.0f;
     int   w2s_aspect_mode = 0; // 0=Auto, 1=XFOV, 2=YFOV 16:9
 
-    // Loot (100% Read-Only Gathering & Treasure ESP)
+    // Loot, Auto-Grab (Vacuum), Auto-Open & Toggleable TP
     bool  loot_treasures = false;
     bool  loot_flora = false;
     bool  loot_endemic = false;
@@ -306,6 +306,18 @@ struct OverlayConfig {
     float loot_max_dist = 80.0f;
     float loot_max_shown = 24.0f;
     float loot_text_size = 13.5f;
+
+    bool  loot_auto_grab = false;      // Magnet/vacuum loot nodes & chests to hunter
+    float loot_grab_dist = 45.0f;      // 5m..150m grab radius
+    bool  loot_auto_open = false;      // Auto-tap MHO Interact/Open button when loot <=4.5m
+    float loot_open_interval = 0.65f;  // 0.35s..2.00s tap interval
+    float loot_open_tap_x = 0.71f;     // Normalized screen X of Open/Gather button (0.10..0.95)
+    float loot_open_tap_y = 0.51f;     // Normalized screen Y of Open/Gather button (0.10..0.95)
+
+    bool  tp_enabled = false;          // Master ON/OFF Teleport toggle
+    int   tp_mode = 0;                 // 0=Lock Mob/Boss, 1=Farm Chests, 2=Farm All Loot
+    float tp_height = 160.0f;          // cm above target (0..500)
+    float tp_hop_delay = 2.2f;         // seconds per chest/loot in Farm mode (0.8..6.0)
 
     // Combat Lab (Heap-Only, Strictly OFF on boot, auto-restores vanilla on OFF/Map/Exit)
     bool  cbt_dmg_mult = false;
@@ -328,6 +340,9 @@ struct OverlayConfig {
     float cbt_mon_slow_val = 0.35f;    // 0.20x..1.0x (safe floor avoids /0 freeze)
     bool  cbt_zero_mon_atk = false;
     bool  cbt_zero_weight = false;
+    bool  cbt_mob_magnet = false;      // Vacuum nearby monsters in front of hunter
+    float cbt_mob_magnet_dist = 35.0f; // 5m..100m
+    bool  cbt_boss_exhaust = false;    // Lock Boss Stamina=0 & Rage=0 (no enrage, exhausted)
 
     // 2D Circular Mini-Radar
     bool  radar_enabled = false;
@@ -455,7 +470,11 @@ struct EngineState {
     std::atomic<bool> hook_sealed{false};
     std::atomic<bool> dump_debug_req{false};
     std::atomic<bool> reload_ini_req{false};
-    std::atomic<int>  tp_target_req{0}; // 0=none, 1=nearest monster/boss, 2=nearest treasure
+    std::atomic<int>  tp_target_req{0}; // 0=none, 1=one-shot mob, 2=one-shot treasure, 3=skip/next, 4=save pos, 5=return pos, 6=reset visited
+    std::atomic<bool> auto_open_trigger{false};
+    std::atomic<int>  auto_open_px{0};
+    std::atomic<int>  auto_open_py{0};
+    std::thread       tap_thread;
 
     ImFont* body_font = nullptr;
     ImFont* title_font = nullptr;
@@ -507,6 +526,8 @@ static void SaveConfigToFile(const OverlayConfig& c) {
     std::fprintf(f, "loot_treasures=%d\nloot_flora=%d\nloot_endemic=%d\nloot_world=%d\nloot_max_dist=%.1f\nloot_max_shown=%.0f\nloot_text_size=%.1f\n",
                  c.loot_treasures ? 1 : 0, c.loot_flora ? 1 : 0, c.loot_endemic ? 1 : 0, c.loot_world ? 1 : 0,
                  c.loot_max_dist, c.loot_max_shown, c.loot_text_size);
+    std::fprintf(f, "loot_grab_dist=%.1f\nloot_open_interval=%.2f\nloot_open_tap_x=%.3f\nloot_open_tap_y=%.3f\ntp_mode=%d\ntp_height=%.1f\ntp_hop_delay=%.2f\n",
+                 c.loot_grab_dist, c.loot_open_interval, c.loot_open_tap_x, c.loot_open_tap_y, c.tp_mode, c.tp_height, c.tp_hop_delay);
     std::fprintf(f, "radar_enabled=%d\nradar_rotate=%d\nradar_show_loot=%d\nradar_range=%.1f\nradar_size=%.1f\n",
                  c.radar_enabled ? 1 : 0, c.radar_rotate ? 1 : 0, c.radar_show_loot ? 1 : 0, c.radar_range, c.radar_size);
     std::fclose(f);
@@ -561,11 +582,19 @@ static void LoadConfigFromFile(OverlayConfig& c) {
         else if (k == "radar_rotate") c.radar_rotate = (iv != 0);
         else if (k == "radar_show_loot") c.radar_show_loot = (iv != 0);
         else if (k == "radar_range") c.radar_range = std::clamp(fv, 40.0f, 350.0f);
+        else if (k == "loot_grab_dist") c.loot_grab_dist = std::clamp(fv, 5.0f, 150.0f);
+        else if (k == "loot_open_interval") c.loot_open_interval = std::clamp(fv, 0.35f, 2.0f);
+        else if (k == "loot_open_tap_x") c.loot_open_tap_x = std::clamp(fv, 0.10f, 0.95f);
+        else if (k == "loot_open_tap_y") c.loot_open_tap_y = std::clamp(fv, 0.10f, 0.95f);
+        else if (k == "tp_mode") c.tp_mode = std::clamp(iv, 0, 2);
+        else if (k == "tp_height") c.tp_height = std::clamp(fv, 0.0f, 500.0f);
+        else if (k == "tp_hop_delay") c.tp_hop_delay = std::clamp(fv, 0.8f, 6.0f);
         else if (k == "radar_size") c.radar_size = std::clamp(fv, 130.0f, 300.0f);
     }
-    // Never auto-enable Combat Lab writes on boot
+    // Never auto-enable Combat Lab / TP / Vacuum writes on boot
+    c.loot_auto_grab = c.loot_auto_open = c.tp_enabled = false;
     c.cbt_dmg_mult = c.cbt_inst_part_break = c.cbt_mob_one_hp = c.cbt_crit_100 = c.cbt_weakspot = c.cbt_hp_mult = c.cbt_invincible = c.cbt_def_mult = false;
-    c.cbt_inf_stamina = c.cbt_inf_gauge = c.cbt_hunter_speed = c.cbt_mon_slow = c.cbt_zero_mon_atk = c.cbt_zero_weight = false;
+    c.cbt_inf_stamina = c.cbt_inf_gauge = c.cbt_hunter_speed = c.cbt_mon_slow = c.cbt_zero_mon_atk = c.cbt_zero_weight = c.cbt_mob_magnet = c.cbt_boss_exhaust = false;
     c.menu_open = false;
 }
 
@@ -599,6 +628,33 @@ static void ToggleRootScreenRecord() {
     pid_t pid = fork();
     if (pid == 0) { execl("/system/bin/screenrecord", "screenrecord", "--time-limit", "180", path, nullptr); _exit(127); }
     else if (pid > 0) { g_eng.record_path = path; g_eng.record_pid.store(pid); SetToast("Recording started..."); }
+}
+
+static void AutoOpenTapThreadMain() {
+    prctl(PR_SET_NAME, "UiSync", 0, 0, 0);
+    while (g_eng.running.load(std::memory_order_relaxed)) {
+        if (!g_eng.auto_open_trigger.exchange(false, std::memory_order_acq_rel)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            continue;
+        }
+        const int tx = g_eng.auto_open_px.load(std::memory_order_relaxed);
+        const int ty = g_eng.auto_open_py.load(std::memory_order_relaxed);
+        if (tx <= 0 || ty <= 0) continue;
+        char xs[16], ys[16];
+        std::snprintf(xs, sizeof(xs), "%d", tx);
+        std::snprintf(ys, sizeof(ys), "%d", ty);
+        const std::string bin_input = DC_STR("/system/bin/input");
+        const pid_t pid = fork();
+        if (pid == 0) {
+            const int nfd = open("/dev/null", O_WRONLY);
+            if (nfd >= 0) { dup2(nfd, 1); dup2(nfd, 2); close(nfd); }
+            execl(bin_input.c_str(), "input", "tap", xs, ys, nullptr);
+            _exit(127);
+        } else if (pid > 0) {
+            int st = 0;
+            waitpid(pid, &st, 0);
+        }
+    }
 }
 
 // =========================================================================
@@ -889,6 +945,49 @@ static bool ProjectUE5(const Ue5Camera& cam, const Vec3d& world, float sw, float
     return std::isfinite(out_sx) && std::isfinite(out_sy);
 }
 
+struct RootTransformSlots {
+    uint64_t c2w_off = 0; // Discovered ComponentToWorld.Translation offset on USceneComponent
+    bool probed = false;
+};
+
+static bool WriteSceneLocFull(const byte_mem::Client& cli, uint64_t root, uint64_t rel_off,
+                              bool is_double, const Vec3d& dst,
+                              std::unordered_map<uint64_t, RootTransformSlots>& slot_cache) {
+    if (!IsValidPtr(root)) return false;
+    root = byte_mem::Client::UntagUserPtr(root);
+    auto& sl = slot_cache[root];
+    if (!sl.probed && is_double) {
+        sl.probed = true;
+        uint8_t buf[0x280] = {};
+        if (cli.ReadRaw(root + rel_off, buf, sizeof(buf))) {
+            double ref[3] = {};
+            std::memcpy(ref, buf, 24);
+            if (std::isfinite(ref[0]) && std::isfinite(ref[1]) && std::isfinite(ref[2]) &&
+                (std::fabs(ref[0]) + std::fabs(ref[1]) + std::fabs(ref[2])) > 10.0) {
+                for (uint32_t o = 0x20U; o + 24U <= sizeof(buf); o += 8U) {
+                    double cand[3] = {};
+                    std::memcpy(cand, buf + o, 24);
+                    if (std::fabs(cand[0] - ref[0]) < 2.0 &&
+                        std::fabs(cand[1] - ref[1]) < 2.0 &&
+                        std::fabs(cand[2] - ref[2]) < 2.0) {
+                        sl.c2w_off = rel_off + o;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (is_double) {
+        const double d[3] = { dst.x, dst.y, dst.z };
+        const bool ok = cli.WriteRaw(root + rel_off, d, sizeof(d));
+        if (sl.c2w_off != 0) cli.WriteRaw(root + sl.c2w_off, d, sizeof(d));
+        return ok;
+    } else {
+        const float f[3] = { static_cast<float>(dst.x), static_cast<float>(dst.y), static_cast<float>(dst.z) };
+        return cli.WriteRaw(root + rel_off, f, sizeof(f));
+    }
+}
+
 static bool ReadSceneLoc(const byte_mem::Client& cli, uint64_t root, uint64_t loc_off, bool is_double, Vec3d& out) {
     if (!IsValidPtr(root)) return false;
     root = byte_mem::Client::UntagUserPtr(root);
@@ -952,6 +1051,11 @@ static std::string FormatMhoLabel(const std::string& cls, bool is_monster) {
         if (lo.find("chili") != std::string::npos) return "Chili";
         if (lo.find("uchikeshi") != std::string::npos) return "Nulberry";
         if (lo.find("antidote") != std::string::npos) return "Antidote Herb";
+        if (lo.find("wheat") != std::string::npos) return "Wheat";
+        if (lo.find("paralysismushroom") != std::string::npos) return "Parashroom";
+        if (lo.find("mushroom") != std::string::npos) return "Mushroom";
+        if (lo.find("renascencegrass") != std::string::npos) return "Revive Grass";
+        if (lo.find("poisoncup") != std::string::npos) return "Poisoncup";
         if (lo.find("fruit") != std::string::npos || lo.find("seed") != std::string::npos) return "Fruit/Seed";
         if (lo.find("flashfly") != std::string::npos) return "Flashfly";
         if (lo.find("runyingchong") != std::string::npos) return "Scout Bug";
@@ -1009,6 +1113,7 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
     if (lo.find("herb") != std::string::npos || lo.find("honey") != std::string::npos ||
         lo.find("chili") != std::string::npos || lo.find("mushroom") != std::string::npos ||
         lo.find("berry") != std::string::npos || lo.find("fruit") != std::string::npos ||
+        lo.find("wheat") != std::string::npos || lo.find("plant") != std::string::npos ||
         lo.find("seed") != std::string::npos || lo.find("ore") != std::string::npos ||
         lo.find("crystal") != std::string::npos || lo.find("mineral") != std::string::npos ||
         lo.find("bonepile") != std::string::npos || lo.find("targetcollectionactor") != std::string::npos) {
@@ -1226,7 +1331,8 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
     const bool any_cbt = cfg.cbt_dmg_mult || cfg.cbt_inst_part_break || cfg.cbt_mob_one_hp ||
                          cfg.cbt_crit_100 || cfg.cbt_weakspot || cfg.cbt_hp_mult ||
                          cfg.cbt_invincible || cfg.cbt_def_mult || cfg.cbt_inf_stamina || cfg.cbt_inf_gauge ||
-                         cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_zero_weight;
+                         cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_zero_weight ||
+                         cfg.cbt_boss_exhaust;
 
     if (!IsValidPtr(local_pawn)) {
         if (st.has_orig || st.dirty_part_patch || !st.mon_cache.empty()) st.RestoreAll(cli, ro);
@@ -1480,7 +1586,7 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
     }
 
     // 8. Monster Weakspot / Fast Part-Break, Monster Slow & Zero Monster Attack
-    if (cfg.cbt_weakspot || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_mob_one_hp) {
+    if (cfg.cbt_weakspot || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_mob_one_hp || cfg.cbt_boss_exhaust) {
         // Prune despawned/GC'd monsters from cache so we never touch freed heap memory
         for (auto it = st.mon_cache.begin(); it != st.mon_cache.end(); ) {
             if (std::find(monster_ptrs.begin(), monster_ptrs.end(), it->first) == monster_ptrs.end())
@@ -1612,6 +1718,18 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
                     cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_max_health * 4ULL, &mv.orig_mhp, 4);
                 mv.dirty_mhp = false;
             }
+            if (cfg.cbt_boss_exhaust) {
+                if (!IsValidPtr(mv.attr_comp)) {
+                    uint64_t ma = 0;
+                    if (cli.Read<uint64_t>(mp + ro.mon_attr_comp, ma) && IsValidPtr(ma))
+                        mv.attr_comp = byte_mem::Client::UntagUserPtr(ma);
+                }
+                if (IsValidPtr(mv.attr_comp)) {
+                    const float z = 0.0f;
+                    cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_cur_mon_stam * 4ULL, &z, 4);
+                    cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_cur_rage * 4ULL, &z, 4);
+                }
+            }
         }
     } else if (!st.mon_cache.empty()) {
         for (auto& kv : st.mon_cache) {
@@ -1654,7 +1772,7 @@ static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
     auto write_to = [&](const std::string& path) -> bool {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
-        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.6) ===\n");
+        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.7) ===\n");
         std::fprintf(f, "PID=%d Map=%s INI=%d GW=%s Cam=%d FOV=%.1f Cbt=%s\n",
                      ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.gw_diag.c_str(),
                      ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cbt_diag.c_str());
@@ -1720,6 +1838,17 @@ static void ReaderThreadMain() {
     CachedFNamePool fnames;
     std::unordered_map<uint64_t, CachedClassInfo> class_cache;
     CombatLabState cbt_st{};
+    std::unordered_map<uint64_t, RootTransformSlots> root_slots;
+    struct GrabOrig { uint64_t cls = 0; uint64_t root = 0; Vec3d pos{}; };
+    std::unordered_map<uint64_t, GrabOrig> grab_cache;
+    std::unordered_set<uint64_t> tp_visited;
+    uint64_t tp_cur_actor = 0;
+    auto tp_cur_since = std::chrono::steady_clock::now();
+    bool has_saved_pos = false;
+    Vec3d saved_pos{};
+    int tp_burst_ticks = 0;
+    Vec3d tp_burst_dst{};
+    auto last_open_tap_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
     bool was_idle = false;
     auto last_pid_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
     auto last_telem_tp = std::chrono::steady_clock::now() - std::chrono::seconds(5);
@@ -1747,13 +1876,18 @@ static void ReaderThreadMain() {
         }
 
         const bool want_loot = cfg.loot_treasures || cfg.loot_flora || cfg.loot_endemic || cfg.loot_world ||
+                               cfg.loot_auto_grab || cfg.loot_auto_open ||
+                               (cfg.tp_enabled && cfg.tp_mode != 0) ||
                                (cfg.radar_enabled && cfg.radar_show_loot);
         const bool want_cbt = cfg.cbt_dmg_mult || cfg.cbt_inst_part_break || cfg.cbt_mob_one_hp ||
                               cfg.cbt_crit_100 || cfg.cbt_weakspot || cfg.cbt_hp_mult ||
                               cfg.cbt_invincible || cfg.cbt_def_mult || cfg.cbt_inf_stamina || cfg.cbt_inf_gauge ||
-                              cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_zero_weight;
+                              cfg.cbt_hunter_speed || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_zero_weight ||
+                              cfg.cbt_mob_magnet || cfg.cbt_boss_exhaust;
         const bool want_read = cfg.esp_enabled || cfg.radar_enabled || want_loot || want_cbt ||
-                               cbt_st.has_orig || cbt_st.dirty_part_patch || g_eng.dump_debug_req.load(std::memory_order_relaxed) || (g_eng.tp_target_req.load(std::memory_order_relaxed) != 0);
+                               cfg.tp_enabled || (tp_burst_ticks > 0) || !grab_cache.empty() ||
+                               cbt_st.has_orig || cbt_st.dirty_part_patch || g_eng.dump_debug_req.load(std::memory_order_relaxed) ||
+                               (g_eng.tp_target_req.load(std::memory_order_relaxed) != 0);
         const bool want_telem = cfg.menu_open && (cfg.active_page == 0 || cfg.active_page == 3);
 
         if (!want_read && !want_telem) {
@@ -1789,7 +1923,7 @@ static void ReaderThreadMain() {
                 if (cbt_st.has_orig) cbt_st.RestoreAll(cli, ro);
                 cached_pid = pid; cached_base = 0; cached_gworld = 0; cached_cam_mgr = 0;
                 g_eng.live_cam_mgr.store(0ULL, std::memory_order_release);
-                fnames.Reset(0, ro); class_cache.clear();
+                fnames.Reset(0, ro); class_cache.clear(); root_slots.clear(); grab_cache.clear(); tp_visited.clear(); tp_burst_ticks = 0;
             }
             if (cached_pid > 0) {
                 cli.SetTargetPid(cached_pid);
@@ -1813,7 +1947,7 @@ static void ReaderThreadMain() {
                 gw = byte_mem::Client::UntagUserPtr(gw);
                 if (gw != cached_gworld) {
                     if (cbt_st.has_orig) cbt_st.RestoreAll(cli, ro);
-                    cached_gworld = gw; cached_cam_mgr = 0;
+                    cached_gworld = gw; cached_cam_mgr = 0; root_slots.clear(); grab_cache.clear(); tp_visited.clear(); tp_burst_ticks = 0;
                 }
                 ws.gw_diag = "LIVE";
             } else if (cached_gworld != 0) {
@@ -1977,7 +2111,7 @@ static void ReaderThreadMain() {
 
                                 if (ci.is_monster) {
                                     mon_ptrs.push_back(ap);
-                                    if (!cfg.esp_enabled && !cfg.radar_enabled && !g_eng.dump_debug_req.load()) continue;
+                                    if (!cfg.esp_enabled && !cfg.radar_enabled && !cfg.tp_enabled && !cfg.cbt_mob_magnet && !g_eng.dump_debug_req.load()) continue;
 
                                     uint8_t is_boss = 0, is_small = 1;
                                     cli.Read<uint8_t>(ap + ro.mon_is_boss, is_boss);
@@ -2038,10 +2172,18 @@ static void ReaderThreadMain() {
                                     if (boss) ws.count_boss++; else ws.count_small++;
                                     ws.entities.push_back(std::move(es));
                                 } else if (ci.is_loot && want_loot) {
-                                    if (ci.loot_kind == ENT_TREASURE && !cfg.loot_treasures && !(cfg.radar_enabled && cfg.radar_show_loot)) continue;
-                                    if (ci.loot_kind == ENT_FLORA    && !cfg.loot_flora) continue;
-                                    if (ci.loot_kind == ENT_ENDEMIC  && !cfg.loot_endemic) continue;
-                                    if (ci.loot_kind == ENT_WORLD    && !cfg.loot_world) continue;
+                                    const bool any_esp_loot = cfg.loot_treasures || cfg.loot_flora || cfg.loot_endemic || cfg.loot_world;
+                                    const bool grab_all = (cfg.loot_auto_grab || cfg.loot_auto_open) && !any_esp_loot;
+                                    const bool tp_chest = cfg.tp_enabled && cfg.tp_mode == 1;
+                                    const bool tp_all_l = cfg.tp_enabled && cfg.tp_mode == 2;
+                                    const bool allow_tr = cfg.loot_treasures || grab_all || tp_chest || tp_all_l || (cfg.radar_enabled && cfg.radar_show_loot);
+                                    const bool allow_fl = cfg.loot_flora     || grab_all || tp_all_l;
+                                    const bool allow_en = cfg.loot_endemic   || grab_all || tp_all_l;
+                                    const bool allow_wd = cfg.loot_world;
+                                    if (ci.loot_kind == ENT_TREASURE && !allow_tr) continue;
+                                    if (ci.loot_kind == ENT_FLORA    && !allow_fl) continue;
+                                    if (ci.loot_kind == ENT_ENDEMIC  && !allow_en) continue;
+                                    if (ci.loot_kind == ENT_WORLD    && !allow_wd) continue;
 
                                     uint64_t rt = 0;
                                     Vec3d pos{};
@@ -2049,7 +2191,8 @@ static void ReaderThreadMain() {
                                         !ReadSceneLoc(cli, rt, ro.scene_rel_loc, ro.lwc_double, pos)) continue;
                                     const double dx = pos.x - ws.local_pos.x, dy = pos.y - ws.local_pos.y, dz = pos.z - ws.local_pos.z;
                                     const float dm = static_cast<float>(std::sqrt(dx*dx + dy*dy + dz*dz) * 0.01);
-                                    if (dm < 0.5f || dm > cfg.loot_max_dist) continue;
+                                    const float max_scan_d = std::max(cfg.loot_max_dist, cfg.loot_auto_grab ? cfg.loot_grab_dist : 0.0f);
+                                    if (dm > std::max(max_scan_d, cfg.tp_enabled ? 220.0f : 0.0f)) continue;
 
                                     EntitySnap ls{};
                                     ls.actor = ap; ls.kind = ci.loot_kind; ls.label = ci.label; ls.pos = pos; ls.dist_m = dm;
@@ -2076,27 +2219,179 @@ static void ReaderThreadMain() {
                     }
                 }
 
-                // Safe Teleport to Nearest Boss/Monster or Treasure (requested from Home/Radar)
-                const int tp_req = g_eng.tp_target_req.exchange(0, std::memory_order_acq_rel);
-                if (tp_req != 0 && IsValidPtr(ws.local_pawn)) {
-                    uint64_t lroot = 0;
-                    if (cli.Read<uint64_t>(ws.local_pawn + ro.actor_root_comp, lroot) && IsValidPtr(lroot)) {
+                // -----------------------------------------------------------------
+                // A) Dual-Slot UE5.5 Teleport (One-Shot Burst + Toggleable ON/OFF)
+                // -----------------------------------------------------------------
+                uint64_t lroot = 0;
+                if (IsValidPtr(ws.local_pawn) && cli.Read<uint64_t>(ws.local_pawn + ro.actor_root_comp, lroot) && IsValidPtr(lroot)) {
+                    lroot = byte_mem::Client::UntagUserPtr(lroot);
+                    const int tp_req = g_eng.tp_target_req.exchange(0, std::memory_order_acq_rel);
+                    if (tp_req == 4 && ws.has_local_pos) {
+                        saved_pos = ws.local_pos; has_saved_pos = true;
+                        SetToast("Saved waypoint pos");
+                    } else if (tp_req == 5) {
+                        if (has_saved_pos) {
+                            tp_burst_dst = { saved_pos.x, saved_pos.y, saved_pos.z + 60.0 };
+                            tp_burst_ticks = 14;
+                            SetToast("Returning to saved pos");
+                        } else SetToast("No saved pos yet");
+                    } else if (tp_req == 6) {
+                        tp_visited.clear(); tp_cur_actor = 0;
+                        SetToast("Cleared visited targets");
+                    } else if (tp_req == 3) {
+                        if (tp_cur_actor != 0) tp_visited.insert(tp_cur_actor);
+                        tp_cur_actor = 0;
+                        SetToast("Skipping to next target");
+                    } else if (tp_req == 1 || tp_req == 2) {
                         const EntitySnap* best = nullptr;
                         for (const auto& e : ws.entities) {
                             const bool match = (tp_req == 1) ? (e.kind == ENT_BOSS || e.kind == ENT_SMALL_MON)
                                                              : (e.kind == ENT_TREASURE);
                             if (!match) continue;
+                            if (tp_req == 2 && tp_visited.count(e.actor)) continue;
                             if (!best || (tp_req == 1 && e.kind == ENT_BOSS && best->kind != ENT_BOSS) ||
                                 (e.kind == best->kind && e.dist_m < best->dist_m)) {
                                 best = &e;
                             }
                         }
                         if (best) {
-                            const double dst[3] = { best->pos.x, best->pos.y, best->pos.z + 120.0 };
-                            cli.WriteRaw(byte_mem::Client::UntagUserPtr(lroot) + ro.scene_rel_loc, dst, sizeof(dst));
+                            if (tp_req == 2) tp_visited.insert(best->actor);
+                            const double hz = (tp_req == 1) ? static_cast<double>(std::clamp(cfg.tp_height, 40.0f, 500.0f)) : 80.0;
+                            tp_burst_dst = { best->pos.x, best->pos.y, best->pos.z + hz };
+                            tp_burst_ticks = 14;
                             SetToast("TP -> " + best->label);
                         } else {
-                            SetToast(tp_req == 1 ? "No monster nearby (enable ESP)" : "No treasure nearby (enable Loot)");
+                            if (tp_req == 2 && !tp_visited.empty()) { tp_visited.clear(); SetToast("All chests visited — list reset"); }
+                            else SetToast(tp_req == 1 ? "No monster found nearby" : "No treasure found nearby");
+                        }
+                    }
+
+                    // Active one-shot burst (writes RelativeLocation + ComponentToWorld.Translation across 14 ticks!)
+                    if (tp_burst_ticks > 0) {
+                        WriteSceneLocFull(cli, lroot, ro.scene_rel_loc, ro.lwc_double, tp_burst_dst, root_slots);
+                        tp_burst_ticks--;
+                    }
+
+                    // Continuous TP ON/OFF mode (Lock Mob / Farm Chests / Farm All Loot)
+                    if (cfg.tp_enabled && tp_burst_ticks == 0) {
+                        const EntitySnap* tgt = nullptr;
+                        if (cfg.tp_mode == 0) {
+                            // Mode 0: Lock onto nearest Boss (or Small Mob if no Boss)
+                            for (const auto& e : ws.entities) {
+                                if (e.kind != ENT_BOSS && e.kind != ENT_SMALL_MON) continue;
+                                if (!tgt || (e.kind == ENT_BOSS && tgt->kind != ENT_BOSS) ||
+                                    (e.kind == tgt->kind && e.dist_m < tgt->dist_m)) tgt = &e;
+                            }
+                            if (tgt) {
+                                const double hz = static_cast<double>(std::clamp(cfg.tp_height, 0.0f, 500.0f));
+                                const Vec3d dst{ tgt->pos.x - ws.cam.fwd.x * 160.0, tgt->pos.y - ws.cam.fwd.y * 160.0, tgt->pos.z + hz };
+                                WriteSceneLocFull(cli, lroot, ro.scene_rel_loc, ro.lwc_double, dst, root_slots);
+                            }
+                        } else {
+                            // Mode 1: Farm Chests | Mode 2: Farm All Loot (auto-hops & skips visited)
+                            for (const auto& e : ws.entities) {
+                                if (e.actor == tp_cur_actor) { tgt = &e; break; }
+                            }
+                            const double elapsed = std::chrono::duration<double>(loop_start - tp_cur_since).count();
+                            if (!tgt || elapsed >= static_cast<double>(std::clamp(cfg.tp_hop_delay, 0.8f, 6.0f))) {
+                                if (tp_cur_actor != 0) tp_visited.insert(tp_cur_actor);
+                                tgt = nullptr;
+                                for (const auto& e : ws.entities) {
+                                    const bool ok = (cfg.tp_mode == 1) ? (e.kind == ENT_TREASURE)
+                                                                       : (e.kind == ENT_TREASURE || e.kind == ENT_FLORA || e.kind == ENT_ENDEMIC);
+                                    if (!ok || tp_visited.count(e.actor)) continue;
+                                    if (!tgt || (e.kind == ENT_TREASURE && tgt->kind != ENT_TREASURE) ||
+                                        (e.kind == tgt->kind && e.dist_m < tgt->dist_m)) tgt = &e;
+                                }
+                                if (tgt) {
+                                    tp_cur_actor = tgt->actor;
+                                    tp_cur_since = loop_start;
+                                    SetToast("Farm -> " + tgt->label);
+                                } else if (!tp_visited.empty()) {
+                                    tp_visited.clear(); tp_cur_actor = 0;
+                                }
+                            }
+                            if (tgt) {
+                                const Vec3d dst{ tgt->pos.x, tgt->pos.y, tgt->pos.z + 65.0 };
+                                WriteSceneLocFull(cli, lroot, ro.scene_rel_loc, ro.lwc_double, dst, root_slots);
+                            }
+                        }
+                    } else if (!cfg.tp_enabled) {
+                        tp_cur_actor = 0;
+                    }
+                }
+
+                // -----------------------------------------------------------------
+                // B) Auto Grab (Loot Vacuum / Magnet) + Grab Distance + Clean Restore
+                // -----------------------------------------------------------------
+                bool has_close_loot = false;
+                if (ws.has_local_pos) {
+                    const float gdist = std::clamp(cfg.loot_grab_dist, 5.0f, 150.0f);
+                    const Vec3d pull_dst{
+                        ws.local_pos.x + ws.cam.fwd.x * 115.0,
+                        ws.local_pos.y + ws.cam.fwd.y * 115.0,
+                        ws.local_pos.z + 15.0
+                    };
+                    for (const auto& e : ws.entities) {
+                        const bool is_l = (e.kind == ENT_TREASURE || e.kind == ENT_FLORA || e.kind == ENT_ENDEMIC || e.kind == ENT_WORLD);
+                        if (!is_l) continue;
+                        if (e.dist_m <= 4.8f) has_close_loot = true;
+                        if (!cfg.loot_auto_grab || e.dist_m > gdist) continue;
+                        uint64_t rt = 0, ac = 0;
+                        if (!cli.Read<uint64_t>(e.actor + ro.actor_root_comp, rt) || !IsValidPtr(rt)) continue;
+                        if (!cli.Read<uint64_t>(e.actor + ro.uobj_cls, ac) || !IsValidPtr(ac)) continue;
+                        rt = byte_mem::Client::UntagUserPtr(rt);
+                        ac = byte_mem::Client::UntagUserPtr(ac);
+                        auto git = grab_cache.find(e.actor);
+                        if (git == grab_cache.end()) {
+                            grab_cache.emplace(e.actor, GrabOrig{ ac, rt, e.pos });
+                        }
+                        WriteSceneLocFull(cli, rt, ro.scene_rel_loc, ro.lwc_double, pull_dst, root_slots);
+                        has_close_loot = true;
+                    }
+                    if (!cfg.loot_auto_grab && !grab_cache.empty()) {
+                        for (const auto& kv : grab_cache) {
+                            uint64_t cur_c = 0;
+                            if (cli.Read<uint64_t>(kv.first + ro.uobj_cls, cur_c) &&
+                                byte_mem::Client::UntagUserPtr(cur_c) == kv.second.cls) {
+                                WriteSceneLocFull(cli, kv.second.root, ro.scene_rel_loc, ro.lwc_double, kv.second.pos, root_slots);
+                            }
+                        }
+                        grab_cache.clear();
+                    }
+                }
+
+                // -----------------------------------------------------------------
+                // C) Auto Open / Gather (Rate-limited tap on Interact button when loot <=4.8m)
+                // -----------------------------------------------------------------
+                if (cfg.loot_auto_open && !cfg.menu_open && has_close_loot) {
+                    const int64_t ms_need = static_cast<int64_t>(std::clamp(cfg.loot_open_interval, 0.35f, 2.0f) * 1000.0f);
+                    if (std::chrono::duration_cast<std::chrono::milliseconds>(loop_start - last_open_tap_tp).count() >= ms_need) {
+                        last_open_tap_tp = loop_start;
+                        const int sw_i = g_eng.screen_w.load(std::memory_order_relaxed);
+                        const int sh_i = g_eng.screen_h.load(std::memory_order_relaxed);
+                        g_eng.auto_open_px.store(static_cast<int>(std::clamp(cfg.loot_open_tap_x, 0.10f, 0.95f) * sw_i), std::memory_order_relaxed);
+                        g_eng.auto_open_py.store(static_cast<int>(std::clamp(cfg.loot_open_tap_y, 0.10f, 0.95f) * sh_i), std::memory_order_relaxed);
+                        g_eng.auto_open_trigger.store(true, std::memory_order_release);
+                    }
+                }
+
+                // -----------------------------------------------------------------
+                // D) Monster Magnet (Vacuum nearby monsters in front of weapon)
+                // -----------------------------------------------------------------
+                if (cfg.cbt_mob_magnet && ws.has_local_pos) {
+                    const float mdist = std::clamp(cfg.cbt_mob_magnet_dist, 5.0f, 100.0f);
+                    const Vec3d mdst{
+                        ws.local_pos.x + ws.cam.fwd.x * 320.0,
+                        ws.local_pos.y + ws.cam.fwd.y * 320.0,
+                        ws.local_pos.z + 20.0
+                    };
+                    for (const auto& e : ws.entities) {
+                        if (e.kind != ENT_BOSS && e.kind != ENT_SMALL_MON) continue;
+                        if (e.dist_m > mdist) continue;
+                        uint64_t mrt = 0;
+                        if (cli.Read<uint64_t>(e.actor + ro.actor_root_comp, mrt) && IsValidPtr(mrt)) {
+                            WriteSceneLocFull(cli, mrt, ro.scene_rel_loc, ro.lwc_double, mdst, root_slots);
                         }
                     }
                 }
@@ -2119,7 +2414,14 @@ static void ReaderThreadMain() {
         std::this_thread::sleep_until(loop_start + std::chrono::milliseconds(sleep_ms));
     }
 
-    if (cbt_st.has_orig || !cbt_st.mon_cache.empty()) cbt_st.RestoreAll(cli, ro);
+    for (const auto& kv : grab_cache) {
+        uint64_t cur_c = 0;
+        if (cli.Read<uint64_t>(kv.first + ro.uobj_cls, cur_c) &&
+            byte_mem::Client::UntagUserPtr(cur_c) == kv.second.cls) {
+            WriteSceneLocFull(cli, kv.second.root, ro.scene_rel_loc, ro.lwc_double, kv.second.pos, root_slots);
+        }
+    }
+    if (cbt_st.has_orig || cbt_st.dirty_part_patch || !cbt_st.mon_cache.empty()) cbt_st.RestoreAll(cli, ro);
 }
 
 // =========================================================================
@@ -2765,7 +3067,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         // Right version badge
         {
-            const char* ver = "STUDIO · 1.6";
+            const char* ver = "STUDIO · 1.7";
             const ImVec2 bsz = CalcFontSz(ver, 11.8f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 16.0f * S, topMidY - bsz.y * 0.5f), 11.8f * S, muted, ver, true);
         }
@@ -2823,8 +3125,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 ImGui::SetCursorScreenPos(ImVec2(bp.x + (pw3 + pg) * 2.0f, bp.y));
                 if (DrawActionPill("##m_p3", "All OFF", pw3, ph, S, trackBg, ink, border, dark, op, g_eng.scroll_l)) {
                     cfg.esp_enabled = cfg.radar_enabled = cfg.loot_treasures = cfg.loot_flora = cfg.loot_endemic = cfg.loot_world = false;
+                    cfg.loot_auto_grab = cfg.loot_auto_open = cfg.tp_enabled = false;
                     cfg.cbt_dmg_mult = cfg.cbt_inst_part_break = cfg.cbt_mob_one_hp = cfg.cbt_crit_100 = cfg.cbt_weakspot = cfg.cbt_hp_mult = cfg.cbt_invincible = cfg.cbt_def_mult = false;
-                    cfg.cbt_inf_stamina = cfg.cbt_inf_gauge = cfg.cbt_hunter_speed = cfg.cbt_mon_slow = cfg.cbt_zero_mon_atk = cfg.cbt_zero_weight = false;
+                    cfg.cbt_inf_stamina = cfg.cbt_inf_gauge = cfg.cbt_hunter_speed = cfg.cbt_mon_slow = cfg.cbt_zero_mon_atk = cfg.cbt_zero_weight = cfg.cbt_mob_magnet = cfg.cbt_boss_exhaust = false;
                     SetToast("All OFF (Vanilla)");
                 }
             } else if (cfg.active_page == 1) {
@@ -2842,10 +3145,15 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##mv_ct", "Top Counter Pill", "Boss / Small / Loot", &cfg.esp_count, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_bo", "Hide Small Mobs", "Keep OFF for all mobs", &cfg.esp_boss_only, lw, S, cfg, g_eng.scroll_l, false);
             } else if (cfg.active_page == 2) {
-                DrawUiText(ld, p0, 15.5f * S, ink, "Gathering & Treasure ESP", true);
+                DrawUiText(ld, p0, 15.5f * S, ink, "Loot, Grab, Open & TP", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
+                DrawFlatToggleRow("##ml_ag", "Auto Grab (Vacuum)", "Pull loot to hunter", &cfg.loot_auto_grab, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##ml_ao", "Auto Open / Gather", "Auto-tap Interact btn", &cfg.loot_auto_open, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##ml_tp", "Auto-TP (ON / OFF)", "Lock Mob or Farm Loot", &cfg.tp_enabled, lw, S, cfg, g_eng.scroll_l);
+                static const char* kTpM[3] = { "Lock Mob", "Farm Chest", "Farm Loot" };
+                DrawPillSeg("##ml_tm", &cfg.tp_mode, kTpM, 3, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_tr", "Treasures & Chests", "Gold tier chests", &cfg.loot_treasures, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##ml_fl", "Herbs / Honey / Nodes", "Flora & Gather Nodes", &cfg.loot_flora, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##ml_fl", "Herbs / Honey / Wheat", "Flora & Gather Nodes", &cfg.loot_flora, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_en", "Endemic & FlashFlies", "Toads, bugs & flies", &cfg.loot_endemic, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##ml_wd", "Traps & Fishing", "Vine traps & spots", &cfg.loot_world, lw, S, cfg, g_eng.scroll_l, false);
             } else if (cfg.active_page == 3) {
@@ -2864,7 +3172,9 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##mc_sp", "Hunter Speed", "TimeDilation boost", &cfg.cbt_hunter_speed, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_ms", "Monster Slow", "Move & Atk slow", &cfg.cbt_mon_slow, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mc_za", "Zero Monster Attack", "0-Dmg tank mode", &cfg.cbt_zero_mon_atk, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mc_wt", "Zero Bag Weight", "Unlimited carry", &cfg.cbt_zero_weight, lw, S, cfg, g_eng.scroll_l, false);
+                DrawFlatToggleRow("##mc_wt", "Zero Bag Weight", "Unlimited carry", &cfg.cbt_zero_weight, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_mg", "Mob Magnet (Vacuum)", "Pull mobs to weapon", &cfg.cbt_mob_magnet, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mc_ex", "Boss Exhaust & No-Rage", "Lock Stam=0 & Rage=0", &cfg.cbt_boss_exhaust, lw, S, cfg, g_eng.scroll_l, false);
             } else if (cfg.active_page == 4) {
                 DrawUiText(ld, p0, 15.5f * S, ink, "2D Tactical Radar", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
@@ -2926,6 +3236,15 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 if (DrawActionPill("##mh_tpt", "TP Treasure", hw, bh, S, trackBg, ink, border, dark, op, g_eng.scroll_r)) {
                     g_eng.tp_target_req.store(2, std::memory_order_release); g_eng.cfg_dirty.store(true);
                 }
+                ImGui::SetCursorScreenPos(ImVec2(a2.x, a2.y + bh + 10 * S));
+                const ImVec2 a3 = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##mh_tps", "Save Pos", hw, bh, S, trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.tp_target_req.store(4, std::memory_order_release); g_eng.cfg_dirty.store(true);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(a3.x + hw + cg, a3.y));
+                if (DrawActionPill("##mh_tpr", "Return Pos", hw, bh, S, trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.tp_target_req.store(5, std::memory_order_release); g_eng.cfg_dirty.store(true);
+                }
             } else if (cfg.active_page == 1) {
                 DrawUiText(rd, p0, 15.5f * S, ink, "Box Style & Range", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
@@ -2937,9 +3256,24 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 static const char* kLn[3] = { "Top", "Center", "Bottom" };
                 DrawPillSeg("##mv_la", &cfg.esp_line_target, kLn, 3, rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 2) {
-                DrawUiText(rd, p0, 15.5f * S, ink, "Loot Tuning", true);
+                DrawUiText(rd, p0, 15.5f * S, ink, "Grab, Open & TP Tuning", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
-                DrawGlassSlider("##ml_md", "Max Loot Distance", &cfg.loot_max_dist, 15.0f, 200.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##ml_gd", "Grab Distance", &cfg.loot_grab_dist, 5.0f, 150.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##ml_oi", "Auto Open Delay", &cfg.loot_open_interval, 0.35f, 2.0f, "%.2f s", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##ml_ox", "Open Btn X (Aim Ring)", &cfg.loot_open_tap_x, 0.10f, 0.95f, "%.2f", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##ml_oy", "Open Btn Y (Aim Ring)", &cfg.loot_open_tap_y, 0.10f, 0.95f, "%.2f", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##ml_th", "TP Height Offset", &cfg.tp_height, 0.0f, 500.0f, "%.0f cm", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##ml_td", "TP Farm Hop Delay", &cfg.tp_hop_delay, 0.8f, 6.0f, "%.1f s", rw, S, cfg, g_eng.scroll_r);
+                const ImVec2 lb_p = ImGui::GetCursorScreenPos();
+                if (DrawActionPill("##ml_nx", "Next Target", hw, 36.0f * S, S, trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.tp_target_req.store(3, std::memory_order_release); g_eng.cfg_dirty.store(true);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(lb_p.x + hw + cg, lb_p.y));
+                if (DrawActionPill("##ml_rv", "Reset Visited", hw, 36.0f * S, S, trackBg, ink, border, dark, op, g_eng.scroll_r)) {
+                    g_eng.tp_target_req.store(6, std::memory_order_release); g_eng.cfg_dirty.store(true);
+                }
+                ImGui::SetCursorScreenPos(ImVec2(lb_p.x, lb_p.y + 44.0f * S));
+                DrawGlassSlider("##ml_md", "Max Loot ESP Dist", &cfg.loot_max_dist, 15.0f, 200.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##ml_mc", "Max Loot Labels", &cfg.loot_max_shown, 4.0f, 48.0f, "%.0f items", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##ml_ts", "Loot Text Size", &cfg.loot_text_size, 11.0f, 20.0f, "%.1f px", rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 3) {
@@ -2952,6 +3286,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawGlassSlider("##mc_df", "Defense Multiplier", &cfg.cbt_def_scale, 1.0f, 20.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_hs", "Hunter Speed (Safe)", &cfg.cbt_hunter_speed_val, 1.0f, 1.8f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_ms", "Monster Slow (Safe)", &cfg.cbt_mon_slow_val, 0.20f, 1.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##mc_md", "Mob Magnet Dist", &cfg.cbt_mob_magnet_dist, 5.0f, 100.0f, "%.0f m", rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 4) {
                 DrawUiText(rd, p0, 15.5f * S, ink, "Radar Sizing", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
@@ -3010,6 +3345,15 @@ static void RenderStudioUi(const WorldSnapshot& ws, float sw, float sh) {
     RenderRadar2D(ws, cfg, sw, sh);
     RenderControlCenter(ws, cfg, sw, sh, S);
     DrawDynamicIsland(cfg, sw, sh, S);
+    if (cfg.menu_open && cfg.active_page == 2 && cfg.loot_auto_open) {
+        ImDrawList* fdl = ImGui::GetForegroundDrawList();
+        const ImVec2 tp(std::clamp(cfg.loot_open_tap_x, 0.10f, 0.95f) * sw,
+                        std::clamp(cfg.loot_open_tap_y, 0.10f, 0.95f) * sh);
+        fdl->AddCircle(tp, 22.0f * S, IM_COL32(64, 232, 255, 240), 24, 2.5f * S);
+        fdl->AddLine(ImVec2(tp.x - 14.0f * S, tp.y), ImVec2(tp.x + 14.0f * S, tp.y), IM_COL32(64, 232, 255, 240), 2.0f * S);
+        fdl->AddLine(ImVec2(tp.x, tp.y - 14.0f * S), ImVec2(tp.x, tp.y + 14.0f * S), IM_COL32(64, 232, 255, 240), 2.0f * S);
+        DrawUiText(fdl, ImVec2(tp.x - 24.0f * S, tp.y + 26.0f * S), 13.0f * S, IM_COL32(64, 232, 255, 255), "[OPEN]", true);
+    }
     if (cfg.show_touch_dot) {
         std::lock_guard<std::mutex> lk(g_eng.touch_mtx);
         if (g_eng.touch_active)
@@ -3211,6 +3555,7 @@ JNIEXPORT jint JNICALL Java_DisplayCompositorHost_nativeStart(
     g_eng.running.store(true);
     g_eng.touch_thread  = std::thread(TouchThreadMain);
     g_eng.reader_thread = std::thread(ReaderThreadMain);
+    g_eng.tap_thread    = std::thread(AutoOpenTapThreadMain);
     g_eng.render_thread = std::thread(RenderThreadMain);
     return 0;
 }
@@ -3230,6 +3575,7 @@ JNIEXPORT void JNICALL Java_DisplayCompositorHost_nativeStop(JNIEnv*, jclass) {
     if (g_eng.render_thread.joinable()) g_eng.render_thread.join();
     if (g_eng.reader_thread.joinable()) g_eng.reader_thread.join();
     if (g_eng.touch_thread.joinable())  g_eng.touch_thread.join();
+    if (g_eng.tap_thread.joinable())    g_eng.tap_thread.join();
     int rem = g_eng.shared_drv_fd.exchange(-1, std::memory_order_acq_rel);
     if (rem >= 0) ::close(rem);
     g_eng.seal_hook_req.store(false);
