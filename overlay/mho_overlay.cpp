@@ -51,7 +51,7 @@ namespace {
 
 static constexpr double kPiD = 3.14159265358979323846;
 static constexpr double kDeg2RadD = kPiD / 180.0;
-static constexpr int    kConfigVersion = 102;
+static constexpr int    kConfigVersion = 103;
 
 // Layer-4 stack-decoded paths (zero plaintext in .rodata)
 static inline std::string PathRuntimeOffsets() { return DC_STR("/data/local/tmp/.dc_m_off.dat"); }
@@ -323,9 +323,9 @@ struct OverlayConfig {
     bool  cbt_inf_stamina = false;
     bool  cbt_inf_gauge = false;
     bool  cbt_hunter_speed = false;
-    float cbt_hunter_speed_val = 1.50f;// 1.0x..3.0x
+    float cbt_hunter_speed_val = 1.35f;// 1.0x..1.8x (crash-safe UE5.5 cap)
     bool  cbt_mon_slow = false;
-    float cbt_mon_slow_val = 0.25f;    // 0.05x..1.0x
+    float cbt_mon_slow_val = 0.35f;    // 0.20x..1.0x (safe floor avoids /0 freeze)
     bool  cbt_zero_mon_atk = false;
     bool  cbt_zero_weight = false;
 
@@ -950,6 +950,9 @@ static std::string FormatMhoLabel(const std::string& cls, bool is_monster) {
         if (lo.find("honey") != std::string::npos) return "Honey";
         if (lo.find("herb") != std::string::npos) return "Herb";
         if (lo.find("chili") != std::string::npos) return "Chili";
+        if (lo.find("uchikeshi") != std::string::npos) return "Nulberry";
+        if (lo.find("antidote") != std::string::npos) return "Antidote Herb";
+        if (lo.find("fruit") != std::string::npos || lo.find("seed") != std::string::npos) return "Fruit/Seed";
         if (lo.find("flashfly") != std::string::npos) return "Flashfly";
         if (lo.find("runyingchong") != std::string::npos) return "Scout Bug";
         if (lo.find("mabiwasiwa") != std::string::npos) return "Paratoad";
@@ -1005,7 +1008,9 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
     }
     if (lo.find("herb") != std::string::npos || lo.find("honey") != std::string::npos ||
         lo.find("chili") != std::string::npos || lo.find("mushroom") != std::string::npos ||
-        lo.find("berry") != std::string::npos || lo.find("ore") != std::string::npos ||
+        lo.find("berry") != std::string::npos || lo.find("fruit") != std::string::npos ||
+        lo.find("seed") != std::string::npos || lo.find("ore") != std::string::npos ||
+        lo.find("crystal") != std::string::npos || lo.find("mineral") != std::string::npos ||
         lo.find("bonepile") != std::string::npos || lo.find("targetcollectionactor") != std::string::npos) {
         ci.is_loot = true; ci.loot_kind = ENT_FLORA;
         ci.label = (lo.find("targetcollectionactor") != std::string::npos) ? "Gather Node" : FormatMhoLabel(nm, false);
@@ -1063,6 +1068,7 @@ static CachedClassInfo ClassifyMhoClass(const byte_mem::Client& cli, CachedFName
 // Combat Lab — Heap-Only Attribute Manager (Full Vanilla Snapshot & Restore)
 // =========================================================================
 struct MonsterVanilla {
+    uint64_t cls_ptr = 0;
     uint64_t attr_comp = 0;
     uint64_t break_comp = 0;
     uint64_t adl_comp = 0;
@@ -1114,6 +1120,7 @@ struct CombatLabState {
     bool dirty_speed = false;
 
     float last_written_atk = 0.0f;
+    float last_written_spd = 1.0f;
     std::string diag = "IDLE";
     std::unordered_map<uint64_t, MonsterVanilla> mon_cache;
     std::chrono::steady_clock::time_point last_tick{};
@@ -1174,6 +1181,10 @@ struct CombatLabState {
         }
         for (auto& kv : mon_cache) {
             auto& mv = kv.second;
+            // Verify actor wasn't GC'd / recycled before writing vanilla values back!
+            uint64_t cur_cls = 0;
+            if (!cli.Read<uint64_t>(kv.first + ro.uobj_cls, cur_cls) ||
+                byte_mem::Client::UntagUserPtr(cur_cls) != mv.cls_ptr) continue;
             if (mv.dirty_weak) {
                 if (mv.has_phys && IsValidPtr(mv.attr_comp))
                     cli.WriteRaw(mv.attr_comp + ro.attr_coll_off + ro.idx_phys_dmg_ratio * 4ULL, &mv.orig_phys, 4);
@@ -1446,13 +1457,19 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
         cli.WriteRaw(abase + ro.idx_hbg_bullet * 4ULL, &hbg8, 4);
     }
 
-    // 6. Hunter Speed (CustomTimeDilation)
+    // 6. Hunter Speed (CustomTimeDilation — crash-safe 1.0x..1.8x cap, change-only write)
     if (cfg.cbt_hunter_speed) {
-        const float sp = std::clamp(cfg.cbt_hunter_speed_val, 1.0f, 3.0f);
-        cli.WriteRaw(local_pawn + ro.actor_time_dilation, &sp, 4);
+        const float sp = std::clamp(cfg.cbt_hunter_speed_val, 1.0f, 1.8f);
+        float cur_td = 1.0f;
+        if (!st.dirty_speed || std::fabs(sp - st.last_written_spd) > 0.005f ||
+            (cli.Read<float>(local_pawn + ro.actor_time_dilation, cur_td) && std::fabs(cur_td - sp) > 0.02f)) {
+            cli.WriteRaw(local_pawn + ro.actor_time_dilation, &sp, 4);
+            st.last_written_spd = sp;
+        }
         st.dirty_speed = true;
     } else if (st.dirty_speed) {
         cli.WriteRaw(local_pawn + ro.actor_time_dilation, &st.orig_time_dil, 4);
+        st.last_written_spd = st.orig_time_dil;
         st.dirty_speed = false;
     }
 
@@ -1464,9 +1481,20 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
 
     // 8. Monster Weakspot / Fast Part-Break, Monster Slow & Zero Monster Attack
     if (cfg.cbt_weakspot || cfg.cbt_mon_slow || cfg.cbt_zero_mon_atk || cfg.cbt_mob_one_hp) {
+        // Prune despawned/GC'd monsters from cache so we never touch freed heap memory
+        for (auto it = st.mon_cache.begin(); it != st.mon_cache.end(); ) {
+            if (std::find(monster_ptrs.begin(), monster_ptrs.end(), it->first) == monster_ptrs.end())
+                it = st.mon_cache.erase(it);
+            else ++it;
+        }
         for (uint64_t mp : monster_ptrs) {
             if (!IsValidPtr(mp)) continue;
+            uint64_t mcls = 0;
+            if (!cli.Read<uint64_t>(mp + ro.uobj_cls, mcls) || !IsValidPtr(mcls)) continue;
+            mcls = byte_mem::Client::UntagUserPtr(mcls);
             auto& mv = st.mon_cache[mp];
+            if (mv.cls_ptr == 0) mv.cls_ptr = mcls;
+            else if (mv.cls_ptr != mcls) { mv = MonsterVanilla{}; mv.cls_ptr = mcls; }
             if (cfg.cbt_weakspot) {
                 if (!mv.has_phys) {
                     uint64_t ma = 0;
@@ -1506,18 +1534,18 @@ static void StepCombatLab(const byte_mem::Client& cli, const RuntimeMhoOffsets& 
                     if (cli.Read<uint64_t>(mp + ro.mon_adl_comp, adl) && IsValidPtr(adl)) {
                         mv.adl_comp = byte_mem::Client::UntagUserPtr(adl);
                         if (cli.Read<double>(mv.adl_comp + ro.adl_move_mult, mv.orig_move) &&
-                            std::isfinite(mv.orig_move) && mv.orig_move > 0.01) {
+                            std::isfinite(mv.orig_move) && mv.orig_move >= 0.1 && mv.orig_move <= 5.0) {
                             mv.has_move = true;
                         }
                     }
                 }
-                if (!mv.has_atks) {
+                if (!mv.has_atks && mv.has_move) {
                     if (cli.Read<double>(mp + ro.mon_atk_speed, mv.orig_atks) &&
-                        std::isfinite(mv.orig_atks) && mv.orig_atks > 0.01) {
+                        std::isfinite(mv.orig_atks) && mv.orig_atks >= 0.1 && mv.orig_atks <= 5.0) {
                         mv.has_atks = true;
                     }
                 }
-                const double sl = static_cast<double>(std::clamp(cfg.cbt_mon_slow_val, 0.05f, 1.0f));
+                const double sl = static_cast<double>(std::clamp(cfg.cbt_mon_slow_val, 0.20f, 1.0f));
                 if (mv.has_move) {
                     const double nm = mv.orig_move * sl;
                     cli.WriteRaw(mv.adl_comp + ro.adl_move_mult, &nm, 8);
@@ -1626,7 +1654,7 @@ static void DumpDiagLog(const WorldSnapshot& ws, const RuntimeMhoOffsets& ro) {
     auto write_to = [&](const std::string& path) -> bool {
         FILE* f = std::fopen(path.c_str(), "wb");
         if (!f) return false;
-        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.5) ===\n");
+        std::fprintf(f, "=== Runtime Diag (UE5.5 v1.6) ===\n");
         std::fprintf(f, "PID=%d Map=%s INI=%d GW=%s Cam=%d FOV=%.1f Cbt=%s\n",
                      ws.pid, ws.map_name.c_str(), ro.loaded_ini ? 1 : 0, ws.gw_diag.c_str(),
                      ws.cam.valid ? 1 : 0, ws.cam.fov, ws.cbt_diag.c_str());
@@ -2064,7 +2092,7 @@ static void ReaderThreadMain() {
                             }
                         }
                         if (best) {
-                            const double dst[3] = { best->pos.x + 220.0, best->pos.y, best->pos.z + 180.0 };
+                            const double dst[3] = { best->pos.x, best->pos.y, best->pos.z + 120.0 };
                             cli.WriteRaw(byte_mem::Client::UntagUserPtr(lroot) + ro.scene_rel_loc, dst, sizeof(dst));
                             SetToast("TP -> " + best->label);
                         } else {
@@ -2737,7 +2765,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
 
         // Right version badge
         {
-            const char* ver = "STUDIO · 1.5";
+            const char* ver = "STUDIO · 1.6";
             const ImVec2 bsz = CalcFontSz(ver, 11.8f * S, true);
             DrawUiText(d, ImVec2(end.x - bsz.x - 16.0f * S, topMidY - bsz.y * 0.5f), 11.8f * S, muted, ver, true);
         }
@@ -2784,13 +2812,13 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 const float pg = 8.0f * S, pw3 = (lw - pg * 2.0f) / 3.0f, ph = 38.0f * S;
                 const ImVec2 bp = ImGui::GetCursorScreenPos();
                 if (DrawActionPill("##m_p1", "Hunt Only", pw3, ph, S, WithAlphaU32(acc, op), IM_COL32(255,255,255,255), 0, dark, op, g_eng.scroll_l)) {
-                    cfg.esp_enabled = true; cfg.radar_enabled = true; cfg.loot_treasures = cfg.loot_flora = cfg.loot_endemic = cfg.loot_world = false;
-                    SetToast("Preset: Hunt Only");
+                    cfg.esp_enabled = true; cfg.esp_boss_only = false; cfg.radar_enabled = true; cfg.loot_treasures = cfg.loot_flora = cfg.loot_endemic = cfg.loot_world = false;
+                    SetToast("Preset: Hunt Only (All Mobs)");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(bp.x + pw3 + pg, bp.y));
                 if (DrawActionPill("##m_p2", "Hunt + Loot", pw3, ph, S, trackBg, ink, border, dark, op, g_eng.scroll_l)) {
-                    cfg.esp_enabled = true; cfg.radar_enabled = true; cfg.loot_treasures = true; cfg.loot_flora = true; cfg.loot_endemic = true;
-                    SetToast("Preset: Hunt + Loot");
+                    cfg.esp_enabled = true; cfg.esp_boss_only = false; cfg.radar_enabled = true; cfg.loot_treasures = true; cfg.loot_flora = true; cfg.loot_endemic = true;
+                    SetToast("Preset: Hunt + Loot (All Mobs)");
                 }
                 ImGui::SetCursorScreenPos(ImVec2(bp.x + (pw3 + pg) * 2.0f, bp.y));
                 if (DrawActionPill("##m_p3", "All OFF", pw3, ph, S, trackBg, ink, border, dark, op, g_eng.scroll_l)) {
@@ -2802,8 +2830,7 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
             } else if (cfg.active_page == 1) {
                 DrawUiText(ld, p0, 15.5f * S, ink, "Monster ESP (Read-Only)", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
-                DrawFlatToggleRow("##mv_en", "Enable Monster ESP", "Master switch", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mv_bo", "Bosses Only", "Hide small monsters", &cfg.esp_boss_only, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mv_en", "Enable Monster ESP", "All bosses & small mobs", &cfg.esp_enabled, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_bx", "Monster Box", "Corner / Full / 3D", &cfg.esp_box, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_hp", "Live HP Bar", "Exact Health / MaxHP", &cfg.esp_hp_bar, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_rg", "Rage Meter", "Boss enrage bar", &cfg.esp_rage_bar, lw, S, cfg, g_eng.scroll_l);
@@ -2812,7 +2839,8 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawFlatToggleRow("##mv_ds", "Distance", "Meters (m)", &cfg.esp_distance, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_ln", "Snaplines", "Target guide line", &cfg.esp_line, lw, S, cfg, g_eng.scroll_l);
                 DrawFlatToggleRow("##mv_al", "Offscreen Boss Arrows", "Directional alert", &cfg.esp_alert, lw, S, cfg, g_eng.scroll_l);
-                DrawFlatToggleRow("##mv_ct", "Top Counter Pill", "Boss / Small / Loot", &cfg.esp_count, lw, S, cfg, g_eng.scroll_l, false);
+                DrawFlatToggleRow("##mv_ct", "Top Counter Pill", "Boss / Small / Loot", &cfg.esp_count, lw, S, cfg, g_eng.scroll_l);
+                DrawFlatToggleRow("##mv_bo", "Hide Small Mobs", "Keep OFF for all mobs", &cfg.esp_boss_only, lw, S, cfg, g_eng.scroll_l, false);
             } else if (cfg.active_page == 2) {
                 DrawUiText(ld, p0, 15.5f * S, ink, "Gathering & Treasure ESP", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
@@ -2922,8 +2950,8 @@ static void RenderControlCenter(const WorldSnapshot& ws, OverlayConfig& cfg, flo
                 DrawGlassSlider("##mc_hp", "HP Multiplier", &cfg.cbt_hp_scale, 1.0f, 1000.0f, "%.0fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_ws", "Weakspot Ratio", &cfg.cbt_weakspot_scale, 1.0f, 10.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
                 DrawGlassSlider("##mc_df", "Defense Multiplier", &cfg.cbt_def_scale, 1.0f, 20.0f, "%.1fx", rw, S, cfg, g_eng.scroll_r);
-                DrawGlassSlider("##mc_hs", "Hunter Speed (DPS)", &cfg.cbt_hunter_speed_val, 1.0f, 3.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
-                DrawGlassSlider("##mc_ms", "Monster Slow Factor", &cfg.cbt_mon_slow_val, 0.05f, 1.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##mc_hs", "Hunter Speed (Safe)", &cfg.cbt_hunter_speed_val, 1.0f, 1.8f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
+                DrawGlassSlider("##mc_ms", "Monster Slow (Safe)", &cfg.cbt_mon_slow_val, 0.20f, 1.0f, "%.2fx", rw, S, cfg, g_eng.scroll_r);
             } else if (cfg.active_page == 4) {
                 DrawUiText(rd, p0, 15.5f * S, ink, "Radar Sizing", true);
                 ImGui::SetCursorScreenPos(ImVec2(p0.x, p0.y + 26.0f * S));
