@@ -303,17 +303,54 @@ static bool ParseProcessMaps(int32_t pid, std::vector<MemRegion>& all) {
     return !all.empty();
 }
 
-static bool InitTimiMetaFromMaps(const std::vector<MemRegion>& all, TimiMetaCtx& ctx, ReportLog& log) {
+static void LoadMetaBytesFallback(const byte_mem::Client& cli, TimiMetaCtx& ctx) {
+    if (!ctx.meta_file.empty() || ctx.meta_base == 0 || ctx.meta_size == 0) return;
+    if (!ctx.meta_path.empty()) {
+        std::ifstream mf(ctx.meta_path, std::ios::binary | std::ios::ate);
+        if (mf.is_open()) {
+            const std::streamsize fsz = mf.tellg();
+            if (fsz > 0 && static_cast<uint64_t>(fsz) <= (256ULL << 20)) {
+                mf.seekg(0, std::ios::beg);
+                ctx.meta_file.resize(static_cast<size_t>(fsz));
+                if (!mf.read(reinterpret_cast<char*>(ctx.meta_file.data()), fsz)) {
+                    ctx.meta_file.clear();
+                }
+            }
+        }
+    }
+    // Live RAM fallback (handles memfd / anonymous / decrypted-in-RAM metadata!)
+    if (ctx.meta_file.empty() && ctx.meta_size <= (160ULL << 20)) {
+        const int32_t pid = cli.TargetPid();
+        if (pid > 0) {
+            ctx.meta_file.assign(static_cast<size_t>(ctx.meta_size), 0U);
+            constexpr size_t kBlk = 1U << 20;
+            size_t ok_bytes = 0;
+            for (uint64_t off = 0; off < ctx.meta_size; off += kBlk) {
+                const size_t chunk = static_cast<size_t>(std::min<uint64_t>(kBlk, ctx.meta_size - off));
+                struct iovec li{ ctx.meta_file.data() + off, chunk };
+                struct iovec ri{ reinterpret_cast<void*>(static_cast<uintptr_t>(ctx.meta_base + off)), chunk };
+                const ssize_t n = ::process_vm_readv(static_cast<pid_t>(pid), &li, 1, &ri, 1, 0);
+                if (n > 0) ok_bytes += static_cast<size_t>(n);
+            }
+            if (ok_bytes < (1U << 20)) ctx.meta_file.clear();
+        }
+    }
+}
+
+static bool InitTimiMetaFromMaps(const byte_mem::Client& cli, const std::vector<MemRegion>& all,
+                                 uint64_t unity_base, TimiMetaCtx& ctx, ReportLog& log) {
     ctx = TimiMetaCtx{};
+    // Pass 1: Look for global-metadata in /proc/pid/maps (allowing up to 1MB guard gap before it)
     for (size_t i = 0; i < all.size(); ++i) {
-        if (all[i].path.find("global-metadata.dat") == std::string::npos) continue;
+        if (ToLower(all[i].path).find("global-metadata") == std::string::npos) continue;
         if (all[i].perms.empty() || all[i].perms[0] != 'r') continue;
         ctx.meta_base = all[i].start;
         ctx.meta_size = all[i].end - all[i].start;
         ctx.meta_path = all[i].path;
-        for (int j = static_cast<int>(i) - 1; j >= 0 && j >= static_cast<int>(i) - 4; --j) {
+        for (int j = static_cast<int>(i) - 1; j >= 0 && j >= static_cast<int>(i) - 8; --j) {
             const auto& prev = all[static_cast<size_t>(j)];
-            if (prev.end == ctx.meta_base && prev.perms.size() >= 2 &&
+            const uint64_t gap = (ctx.meta_base >= prev.end) ? (ctx.meta_base - prev.end) : UINT64_MAX;
+            if (gap <= (1ULL << 20) && prev.perms.size() >= 2 &&
                 prev.perms[0] == 'r' && prev.perms[1] == 'w' &&
                 (prev.end - prev.start) >= (16ULL << 20)) {
                 ctx.arena_base = prev.start;
@@ -321,25 +358,75 @@ static bool InitTimiMetaFromMaps(const std::vector<MemRegion>& all, TimiMetaCtx&
                 break;
             }
         }
-        break;
+        if (ctx.arena_base != 0) break;
     }
-    if (ctx.meta_base == 0 || ctx.arena_base == 0) return false;
-    ctx.valid = true;
 
-    std::ifstream mf(ctx.meta_path, std::ios::binary | std::ios::ate);
-    if (mf.is_open()) {
-        const std::streamsize fsz = mf.tellg();
-        if (fsz > 0 && static_cast<uint64_t>(fsz) <= (256ULL << 20)) {
-            mf.seekg(0, std::ios::beg);
-            ctx.meta_file.resize(static_cast<size_t>(fsz));
-            if (!mf.read(reinterpret_cast<char*>(ctx.meta_file.data()), fsz)) {
-                ctx.meta_file.clear();
+    // Pass 2: Self-bootstrap exact Arena & Meta directly from verified TypeInfo slots (0xE9D4480 / 0xE9D6370)!
+    //         Works even if global-metadata.dat is anonymous, memfd, renamed, or separated by guard pages!
+    if ((ctx.arena_base == 0 || ctx.meta_base == 0) && unity_base != 0) {
+        const uint64_t seed_slots[2] = { codm::kRvaMatchGameTypeInfoSlot, codm::kRvaLocalPawnTypeInfoSlot };
+        for (uint64_t srva : seed_slots) {
+            uint64_t p1 = 0, p2 = 0;
+            if (!ReadPagedVal<uint64_t>(cli, unity_base + srva, p1) || !IsLikelyPtr(p1)) continue;
+            p1 = Untag(p1);
+            uint64_t cand_cls[2] = { 0, p1 };
+            if (ReadPagedVal<uint64_t>(cli, p1, p2) && IsLikelyPtr(p2)) cand_cls[0] = Untag(p2);
+            for (uint64_t kp : cand_cls) {
+                if (!IsLikelyPtr(kp)) continue;
+                uint32_t u[8]{};
+                if (!ReadPagedBytes(cli, kp, u, sizeof(u))) continue;
+                if (u[5] == 0U || u[5] != u[6] || u[5] > (256U << 20)) continue;
+                const uint64_t abase = kp - static_cast<uint64_t>(u[5]);
+                for (size_t ri = 0; ri < all.size(); ++ri) {
+                    const auto& mr = all[ri];
+                    if (kp >= mr.start && kp < mr.end && abase >= mr.start && (mr.end - mr.start) >= (16ULL << 20)) {
+                        ctx.arena_base = abase;
+                        ctx.arena_size = mr.end - abase;
+                        const uint32_t noff = u[3] & 0x7FFFFFFFU;
+                        if (ctx.meta_base == 0 && (u[3] & 0x80000000U) != 0U && noff > 0U) {
+                            for (size_t mi = 0; mi < all.size(); ++mi) {
+                                const auto& mm = all[mi];
+                                if (mm.perms.empty() || mm.perms[0] != 'r') continue;
+                                const uint64_t msz = mm.end - mm.start;
+                                if (msz <= noff + 8ULL || msz < (8ULL << 20) || msz > (256ULL << 20)) continue;
+                                char nbuf[64]{};
+                                if (!ReadPagedBytes(cli, mm.start + noff, nbuf, sizeof(nbuf))) continue;
+                                nbuf[63] = '\0';
+                                std::string nm;
+                                if (ParseCStringFromBuf(nbuf, 63, nm) && nm.size() >= 4U && IsValidIdentStr(nm, false, true)) {
+                                    const std::string ln = ToLower(nm);
+                                    if (ln.find("game") != std::string::npos || ln.find("local") != std::string::npos ||
+                                        ln.find("pawn") != std::string::npos || ln.find("player") != std::string::npos ||
+                                        ln.find("match") != std::string::npos) {
+                                        ctx.meta_base = mm.start;
+                                        ctx.meta_size = msz;
+                                        ctx.meta_path = mm.path;
+                                        log.Printf("[TIMI] Self-bootstrapped from slot 0x%llx -> cls='%s' arena=0x%llx meta=0x%llx (%s)\n",
+                                                   static_cast<unsigned long long>(srva), nm.c_str(),
+                                                   static_cast<unsigned long long>(ctx.arena_base),
+                                                   static_cast<unsigned long long>(ctx.meta_base),
+                                                   mm.path.empty() ? "[anon]" : mm.path.c_str());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+                if (ctx.arena_base != 0 && ctx.meta_base != 0) break;
             }
+            if (ctx.arena_base != 0 && ctx.meta_base != 0) break;
         }
     }
+
+    if (ctx.meta_base == 0 || ctx.arena_base == 0) return false;
+    ctx.valid = true;
+    LoadMetaBytesFallback(cli, ctx);
+
     uint32_t magic = 0;
     if (ctx.meta_file.size() >= 4) std::memcpy(&magic, ctx.meta_file.data(), 4);
-    log.Printf("[TIMI] Arena=0x%llx (size=0x%llx) | Meta=0x%llx (size=0x%llx, local_file=%zuB, magic=0x%08X)\n",
+    log.Printf("[TIMI] Arena=0x%llx (size=0x%llx) | Meta=0x%llx (size=0x%llx, loaded=%zuB, magic=0x%08X)\n",
                static_cast<unsigned long long>(ctx.arena_base),
                static_cast<unsigned long long>(ctx.arena_size),
                static_cast<unsigned long long>(ctx.meta_base),
@@ -1704,7 +1791,7 @@ int main(int argc, char** argv) {
     }
 
     TimiMetaCtx tm{};
-    InitTimiMetaFromMaps(all_maps, tm, log);
+    InitTimiMetaFromMaps(cli, all_maps, unity_base, tm, log);
 
     CodmOffsetTable out{};
     out.target_pkg = chosen_pkg.empty() ? "com.garena.game.codm" : chosen_pkg;
@@ -2761,7 +2848,7 @@ int main(int argc, char** argv) {
         }
         if (sf) {
             std::fprintf(sf, "========================================================================\n");
-            std::fprintf(sf, " CODM True Silent Aim Recon v1.0 (100%% Read-Only, Page-Safe)\n");
+            std::fprintf(sf, " CODM True Silent Aim Recon v1.1 (100%% Read-Only, Page-Safe)\n");
             std::fprintf(sf, "========================================================================\n");
             std::fprintf(sf, "PID=%d | HasTextPatch=%d | UnityBase=0x%llx | Span=0x%llx\n",
                          pid, cli.HasTextPatch() ? 1 : 0,
@@ -2772,10 +2859,10 @@ int main(int argc, char** argv) {
                          tm.valid ? 1 : 0, tm.meta_file.size(),
                          lay.method_name_off, lay.method_name_is_ptr32 ? 1 : 0);
 
-            auto dump_insns = [&](const char* label, uint64_t rva, int nwords = 16) {
+            auto dump_insns = [&](const char* label, uint64_t rva, int nwords = 16, bool stop_on_ret = true) {
                 if (rva == 0 || rva >= unity_span) return;
-                uint32_t w[24]{};
-                const int cnt = std::clamp(nwords, 4, 24);
+                uint32_t w[48]{};
+                const int cnt = std::clamp(nwords, 4, 48);
                 if (!ReadPagedBytes(cli, unity_base + rva, w, static_cast<uint32_t>(cnt * 4))) {
                     std::fprintf(sf, "  [CODE] %-44s @ 0x%08llX: <read_err>\n",
                                  label, static_cast<unsigned long long>(rva));
@@ -2785,7 +2872,7 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < cnt; ++i) {
                     if ((i & 7) == 0) std::fprintf(sf, "\n    ");
                     std::fprintf(sf, "%08X ", w[i]);
-                    if (w[i] == 0xD65F03C0U && i >= 2) break;
+                    if (stop_on_ret && w[i] == 0xD65F03C0U && i >= 2) break;
                 }
                 std::fprintf(sf, "\n");
                 // Follow direct tail-call B imm26 if first instruction is a thunk branch
@@ -2808,11 +2895,43 @@ int main(int argc, char** argv) {
                 }
             };
 
+            if (!tm.valid || pos_pawn == 0) {
+                std::fprintf(sf, "\n--- 0) Bootstrap Diagnostics (Seed Slots & Large Maps) ---\n");
+                uint64_t mg1 = 0, mg2 = 0, lp1 = 0, lp2 = 0;
+                ReadPagedVal<uint64_t>(cli, unity_base + codm::kRvaMatchGameTypeInfoSlot, mg1);
+                if (IsLikelyPtr(mg1)) ReadPagedVal<uint64_t>(cli, Untag(mg1), mg2);
+                ReadPagedVal<uint64_t>(cli, unity_base + codm::kRvaLocalPawnTypeInfoSlot, lp1);
+                if (IsLikelyPtr(lp1)) ReadPagedVal<uint64_t>(cli, Untag(lp1), lp2);
+                std::fprintf(sf, "  Seed MatchGame(0xE9D4480): p1=0x%llx p2=0x%llx\n",
+                             static_cast<unsigned long long>(Untag(mg1)), static_cast<unsigned long long>(Untag(mg2)));
+                std::fprintf(sf, "  Seed LocalPawn(0xE9D6370): p1=0x%llx p2=0x%llx\n",
+                             static_cast<unsigned long long>(Untag(lp1)), static_cast<unsigned long long>(Untag(lp2)));
+                if (IsLikelyPtr(mg2)) {
+                    uint32_t u[8]{};
+                    if (ReadPagedBytes(cli, Untag(mg2), u, sizeof(u))) {
+                        std::fprintf(sf, "  mg2 hdr: %08X %08X %08X %08X | %08X %08X %08X %08X\n",
+                                     u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7]);
+                    }
+                }
+                int lm = 0;
+                for (const auto& r : all_maps) {
+                    const uint64_t rsz = r.end - r.start;
+                    const bool hit = (ToLower(r.path).find("meta") != std::string::npos) ||
+                                     (rsz >= (16ULL << 20) && r.perms.size() >= 2 && r.perms[0] == 'r');
+                    if (hit && lm++ < 25) {
+                        std::fprintf(sf, "  LARGEMAP %s 0x%llx-0x%llx (sz=0x%llX) %s\n",
+                                     r.perms.c_str(), static_cast<unsigned long long>(r.start),
+                                     static_cast<unsigned long long>(r.end), static_cast<unsigned long long>(rsz),
+                                     r.path.empty() ? "[anon]" : r.path.c_str());
+                    }
+                }
+            }
+
             std::fprintf(sf, "\n--- 1) Core Pawn & Aim Assist Prologues ---\n");
-            dump_insns("Pawn::GetCurrentWeapon", out.rva_pawn_cur_weapon.val, 24);
-            dump_insns("Pawn::set_AimRotation",  out.rva_pawn_set_aim_rot.val, 24);
-            dump_insns("Pawn::IsAiming",         out.rva_pawn_is_aiming.val, 16);
-            dump_insns("Pawn::get_IsFiring",     out.rva_pawn_is_firing.val, 16);
+            dump_insns("Pawn::GetCurrentWeapon", out.rva_pawn_cur_weapon.val, 40, false);
+            dump_insns("Pawn::set_AimRotation",  out.rva_pawn_set_aim_rot.val, 32, false);
+            dump_insns("Pawn::IsAiming",         out.rva_pawn_is_aiming.val, 24, false);
+            dump_insns("Pawn::get_IsFiring",     out.rva_pawn_is_firing.val, 32, false);
             dump_insns("Weapon::IsFiringImpl",   out.rva_weapon_firing_impl.val, 24);
             dump_insns("GetAssitAimSpeed",       out.rva_get_assit_speed.val, 16);
 
@@ -2969,10 +3088,11 @@ int main(int argc, char** argv) {
                                      static_cast<unsigned long long>(p_vaddr),
                                      static_cast<unsigned long long>(p_filesz),
                                      static_cast<unsigned long long>(p_memsz));
-                        if (is_x && p_memsz >= 16384ULL) {
+                        if (is_x && p_memsz >= 4096ULL) {
                             const uint64_t seg_end = (p_vaddr + p_memsz + 0xFFFULL) & ~0xFFFULL;
-                            const uint64_t scan_va = unity_base + (seg_end - 16384ULL);
-                            std::vector<uint8_t> tail(16384U, 0xFFU);
+                            const uint64_t win = std::min<uint64_t>(16384ULL, seg_end - (p_vaddr & ~0xFFFULL));
+                            const uint64_t scan_va = unity_base + (seg_end - win);
+                            std::vector<uint8_t> tail(static_cast<size_t>(win), 0xFFU);
                             if (ReadPagedBytes(cli, scan_va, tail.data(), static_cast<uint32_t>(tail.size()))) {
                                 size_t zrun = 0;
                                 for (int bi = static_cast<int>(tail.size()) - 1; bi >= 0; --bi) {
@@ -2983,7 +3103,32 @@ int main(int argc, char** argv) {
                                     std::fprintf(sf, "    -> ZERO_TEXT_CAVE rva=0x%08llX (%zu zero bytes)\n",
                                                  static_cast<unsigned long long>(cave_rva), zrun);
                                 } else {
-                                    std::fprintf(sf, "    -> tail zero bytes=%zu (scanning for >=256B internal NOP/zero cave...)\n", zrun);
+                                    std::fprintf(sf, "    -> tail zero bytes=%zu\n", zrun);
+                                }
+                            }
+                            // Also scan inside PT_LOAD[2] near 0x05000000..0x0D000000 for >=256B zero/NOP cave within +-128MB!
+                            if (p_memsz > (64ULL << 20)) {
+                                int caves_found = 0;
+                                const uint64_t probes[] = { 0x05000000ULL, 0x06000000ULL, 0x07000000ULL, 0x08000000ULL, 0x09000000ULL, 0x0D000000ULL };
+                                std::vector<uint32_t> cbuf(65536U, 0U);
+                                for (uint64_t base_rva : probes) {
+                                    if (caves_found >= 4 || base_rva + 262144ULL > p_vaddr + p_memsz) continue;
+                                    if (!ReadPagedBytes(cli, unity_base + base_rva, cbuf.data(), static_cast<uint32_t>(cbuf.size() * 4U))) continue;
+                                    size_t run = 0;
+                                    for (size_t wi = 0; wi < cbuf.size(); ++wi) {
+                                        if (cbuf[wi] == 0x00000000U || cbuf[wi] == 0xD503201FU) {
+                                            ++run;
+                                            if (run == 64U) {
+                                                const uint64_t crva = base_rva + (wi + 1U - run) * 4ULL;
+                                                std::fprintf(sf, "    -> INTERNAL_TEXT_CAVE rva=0x%08llX (>=256B zero/NOP)\n",
+                                                             static_cast<unsigned long long>(crva));
+                                                ++caves_found;
+                                                break;
+                                            }
+                                        } else {
+                                            run = 0;
+                                        }
+                                    }
                                 }
                             }
                         }
