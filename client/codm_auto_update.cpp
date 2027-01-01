@@ -1179,6 +1179,81 @@ static bool FindMethodInTimiArenaByNameVAs(const byte_mem::Client& cli, const Ti
     return false;
 }
 
+struct ArenaMethodHit {
+    uint64_t rva = 0;
+    std::string owner;
+    std::string name;
+};
+
+// Single-pass read-only TiMi Arena sweep collecting ALL inflated MethodInfo hits whose name VA is in target_vas.
+static std::vector<ArenaMethodHit> FindAllMethodsInTimiArenaByNameVAs(
+    const byte_mem::Client& cli, const TimiMetaCtx& tm,
+    uint64_t unity_base, uint64_t unity_span,
+    const Il2CppLayout& lay,
+    const std::unordered_map<uint64_t, std::string>& target_vas,
+    size_t max_hits = 256U) {
+    std::vector<ArenaMethodHit> out;
+    if (!tm.valid || target_vas.empty() || lay.method_name_is_ptr32) return out;
+    const int32_t pid = cli.TargetPid();
+    if (pid <= 0) return out;
+
+    const size_t kChunk = 256U * 1024U;
+    std::vector<uint8_t> buf(kChunk);
+    const uint32_t noff = lay.method_name_off;
+    if (noff < 0x10U || noff > 0x20U) return out;
+
+    std::unordered_set<uint64_t> seen_rvas;
+    seen_rvas.reserve(max_hits);
+    constexpr size_t kStep = kChunk - 64U;
+    for (uint64_t off = 0; off < tm.arena_size && out.size() < max_hits; off += kStep) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, tm.arena_size - off));
+        struct iovec li{ buf.data(), want };
+        struct iovec ri{ reinterpret_cast<void*>(static_cast<uintptr_t>(tm.arena_base + off)), want };
+        const ssize_t n = ::process_vm_readv(static_cast<pid_t>(pid), &li, 1, &ri, 1, 0);
+        if (n <= static_cast<ssize_t>(noff + 8U)) continue;
+        const size_t lim = static_cast<size_t>(n);
+
+        for (size_t pos = noff; pos + 8U <= lim && out.size() < max_hits; pos += 8U) {
+            uint64_t v = 0;
+            std::memcpy(&v, buf.data() + pos, 8);
+            const uint64_t uv = Untag(v);
+            auto it = target_vas.find(uv);
+            if (it == target_vas.end()) continue;
+
+            const size_t mi_off = pos - noff;
+            uint64_t mp = 0, inv = 0;
+            std::memcpy(&mp,  buf.data() + mi_off,     8);
+            std::memcpy(&inv, buf.data() + mi_off + 8, 8);
+            mp  = Untag(mp);
+            inv = Untag(inv);
+            if (mp < unity_base || mp >= unity_base + unity_span || (mp & 3ULL) != 0ULL) continue;
+            if (inv != 0ULL && (inv < unity_base || inv >= unity_base + unity_span || (inv & 3ULL) != 0ULL)) continue;
+
+            const uint64_t rva = mp - unity_base;
+            if (!seen_rvas.insert(rva).second) continue;
+
+            std::string owner = "ArenaMethod";
+            if (lay.method_klass_off != 0 && mi_off + lay.method_klass_off + 8U <= lim) {
+                uint64_t kva = 0;
+                if (lay.method_klass_is_ptr32) {
+                    uint32_t k32 = 0;
+                    std::memcpy(&k32, buf.data() + mi_off + lay.method_klass_off, 4);
+                    kva = tm.DecodePtr32(k32);
+                } else {
+                    std::memcpy(&kva, buf.data() + mi_off + lay.method_klass_off, 8);
+                    kva = Untag(kva);
+                }
+                std::string cn, cns;
+                if (tm.IsInArena(kva) && ReadTimiClassName(cli, tm, kva, cn, cns) && !cn.empty()) {
+                    owner = cn;
+                }
+            }
+            out.push_back(ArenaMethodHit{ rva, std::move(owner), it->second });
+        }
+    }
+    return out;
+}
+
 static bool DecodeArm64AimRotStore(const byte_mem::Client& cli, uint64_t unity_base,
                                    uint64_t fn_rva, uint32_t& out_rot0_off) {
     uint32_t insns[32]{};
@@ -2669,112 +2744,207 @@ int main(int argc, char** argv) {
         }
     }
 
-
     // =========================================================================
-    // 100% Read-Only CODM True S-Aim Recon Pass -> /sdcard/Download/codm_saim_recon.txt
-    //   1) Dumps ARM64 prologues of Pawn aim/weapon/firing methods
-    //   2) Reflects weapon/fire/shoot/bullet/aim classes in TiMi Arena + live equipped weapon
-    //   3) Parses libunity.so ELF64 PT_LOAD headers for zeroed .text cave & .bss slot
+    // STEP 1 — 100% Read-Only CODM True Silent Aim Recon Pass
+    //   Writes -> /sdcard/Download/codm_saim_recon.txt (fallback: /data/local/tmp/codm_saim_recon.txt)
+    //   1) Core Pawn aim/weapon/firing ARM64 prologues (page-safe via ReadPagedBytes)
+    //   2) Live LocalPawn equipped Weapon / Fire / Aim / Camera sub-objects (fields + methods + code)
+    //   3) Full global-metadata.dat -> TiMi Arena sweep for ALL Fire-Ray / Bullet-Direction / Spread / Raycast methods
+    //   4) ELF64 PT_LOAD + /proc/pid/maps scan for >=256B zeroed .text cave & >=64B .bss CtrlBlock slot
     // =========================================================================
     {
-        FILE* sf = std::fopen("/sdcard/Download/codm_saim_recon.txt", "wb");
-        if (!sf) sf = std::fopen("/data/local/tmp/codm_saim_recon.txt", "wb");
+        std::string recon_path = "/sdcard/Download/codm_saim_recon.txt";
+        FILE* sf = std::fopen(recon_path.c_str(), "wb");
+        if (!sf) {
+            recon_path = "/data/local/tmp/codm_saim_recon.txt";
+            sf = std::fopen(recon_path.c_str(), "wb");
+        }
         if (sf) {
-            std::fprintf(sf, "=== CODM True S-Aim Recon (100%% Read-Only) ===\n");
-            std::fprintf(sf, "UnityBase=0x%llx Span=0x%llx LocalPawn=0x%llx\n",
+            std::fprintf(sf, "========================================================================\n");
+            std::fprintf(sf, " CODM True Silent Aim Recon v1.0 (100%% Read-Only, Page-Safe)\n");
+            std::fprintf(sf, "========================================================================\n");
+            std::fprintf(sf, "PID=%d | HasTextPatch=%d | UnityBase=0x%llx | Span=0x%llx\n",
+                         pid, cli.HasTextPatch() ? 1 : 0,
                          static_cast<unsigned long long>(unity_base),
-                         static_cast<unsigned long long>(unity_span),
-                         static_cast<unsigned long long>(pos_pawn));
+                         static_cast<unsigned long long>(unity_span));
+            std::fprintf(sf, "LocalPawn=0x%llx | TimiValid=%d | MetaFile=%zuB | MethodNameOff=+0x%X (ptr32=%d)\n",
+                         static_cast<unsigned long long>(pos_pawn),
+                         tm.valid ? 1 : 0, tm.meta_file.size(),
+                         lay.method_name_off, lay.method_name_is_ptr32 ? 1 : 0);
 
-            auto dump_insns = [&](const char* label, uint64_t rva) {
+            auto dump_insns = [&](const char* label, uint64_t rva, int nwords = 16) {
                 if (rva == 0 || rva >= unity_span) return;
-                uint32_t w[16]{};
-                if (!cli.ReadRaw(unity_base + rva, w, sizeof(w))) return;
-                std::fprintf(sf, "  [CODE] %-36s @ 0x%08llX:", label, static_cast<unsigned long long>(rva));
-                for (int i = 0; i < 16; ++i) {
+                uint32_t w[24]{};
+                const int cnt = std::clamp(nwords, 4, 24);
+                if (!ReadPagedBytes(cli, unity_base + rva, w, static_cast<uint32_t>(cnt * 4))) {
+                    std::fprintf(sf, "  [CODE] %-44s @ 0x%08llX: <read_err>\n",
+                                 label, static_cast<unsigned long long>(rva));
+                    return;
+                }
+                std::fprintf(sf, "  [CODE] %-44s @ 0x%08llX:", label, static_cast<unsigned long long>(rva));
+                for (int i = 0; i < cnt; ++i) {
                     if ((i & 7) == 0) std::fprintf(sf, "\n    ");
                     std::fprintf(sf, "%08X ", w[i]);
+                    if (w[i] == 0xD65F03C0U && i >= 2) break;
                 }
                 std::fprintf(sf, "\n");
+                // Follow direct tail-call B imm26 if first instruction is a thunk branch
+                if ((w[0] & 0xFC000000U) == 0x14000000U) {
+                    int32_t imm26 = static_cast<int32_t>(w[0] & 0x03FFFFFFU);
+                    if (imm26 & 0x02000000) imm26 |= ~0x03FFFFFF;
+                    const int64_t tgt = static_cast<int64_t>(rva) + static_cast<int64_t>(imm26) * 4LL;
+                    if (tgt > 0 && static_cast<uint64_t>(tgt) < unity_span) {
+                        uint32_t tw[16]{};
+                        if (ReadPagedBytes(cli, unity_base + static_cast<uint64_t>(tgt), tw, sizeof(tw))) {
+                            std::fprintf(sf, "    -> tail B @ 0x%08llX:\n      ", static_cast<unsigned long long>(tgt));
+                            for (int i = 0; i < 16; ++i) {
+                                std::fprintf(sf, "%08X ", tw[i]);
+                                if (i == 7) std::fprintf(sf, "\n      ");
+                                if (tw[i] == 0xD65F03C0U && i >= 2) break;
+                            }
+                            std::fprintf(sf, "\n");
+                        }
+                    }
+                }
             };
 
-            std::fprintf(sf, "\n--- 1) Core Pawn Aim/Weapon Prologues ---\n");
-            dump_insns("Pawn::GetCurrentWeapon", out.rva_pawn_cur_weapon.val);
-            dump_insns("Pawn::set_AimRotation",  out.rva_pawn_set_aim_rot.val);
-            dump_insns("Pawn::IsAiming",         out.rva_pawn_is_aiming.val);
-            dump_insns("Pawn::get_IsFiring",     out.rva_pawn_is_firing.val);
-            dump_insns("Weapon::IsFiringImpl",   out.rva_weapon_firing_impl.val);
+            std::fprintf(sf, "\n--- 1) Core Pawn & Aim Assist Prologues ---\n");
+            dump_insns("Pawn::GetCurrentWeapon", out.rva_pawn_cur_weapon.val, 24);
+            dump_insns("Pawn::set_AimRotation",  out.rva_pawn_set_aim_rot.val, 24);
+            dump_insns("Pawn::IsAiming",         out.rva_pawn_is_aiming.val, 16);
+            dump_insns("Pawn::get_IsFiring",     out.rva_pawn_is_firing.val, 16);
+            dump_insns("Weapon::IsFiringImpl",   out.rva_weapon_firing_impl.val, 24);
+            dump_insns("GetAssitAimSpeed",       out.rva_get_assit_speed.val, 16);
 
-            std::fprintf(sf, "\n--- 2) Live LocalPawn Equipped Weapon Sub-Objects ---\n");
+            std::fprintf(sf, "\n--- 2) Live LocalPawn Equipped Weapon / Fire / Aim / Camera Sub-Objects ---\n");
             if (pos_pawn != 0 && lay.methods_off != 0) {
-                std::unordered_set<uint64_t> seen_wk;
-                for (uint32_t off = 0x40U; off < 0x900U; off += 8U) {
+                std::unordered_set<uint64_t> seen_sub;
+                for (uint32_t off = 0x40U; off < 0x1600U; off += 8U) {
                     uint64_t ptr = 0;
                     if (!ReadPagedVal<uint64_t>(cli, pos_pawn + off, ptr) || !IsLikelyPtr(ptr)) continue;
                     ptr = Untag(ptr);
                     uint64_t kl = 0;
                     if (!ReadPagedVal<uint64_t>(cli, ptr, kl) || !tm.IsInArena(Untag(kl))) continue;
                     kl = Untag(kl);
-                    if (!seen_wk.insert(kl).second) continue;
+                    if (!seen_sub.insert(kl).second) continue;
                     std::string chain;
                     auto wfs = ReflectTimiFields(cli, tm, kl, lay, 6, &chain);
-                    std::string lo = chain;
-                    for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                    if (lo.find("weapon") == std::string::npos && lo.find("gun") == std::string::npos &&
-                        lo.find("fire") == std::string::npos && lo.find("shoot") == std::string::npos &&
-                        lo.find("aim") == std::string::npos) continue;
-                    std::fprintf(sf, "  LocalPawn+0x%03X -> obj=0x%llx chain=%s (fields=%zu)\n",
+                    const std::string lo = ToLower(chain);
+                    const bool interesting =
+                        (lo.find("weapon") != std::string::npos) || (lo.find("gun") != std::string::npos) ||
+                        (lo.find("fire") != std::string::npos) || (lo.find("shoot") != std::string::npos) ||
+                        (lo.find("aim") != std::string::npos) || (lo.find("bullet") != std::string::npos) ||
+                        (lo.find("ballistic") != std::string::npos) || (lo.find("camera") != std::string::npos);
+                    if (!interesting) continue;
+
+                    std::fprintf(sf, "  LocalPawn+0x%04X -> obj=0x%llx chain=%s (fields=%zu)\n",
                                  off, static_cast<unsigned long long>(ptr), chain.c_str(), wfs.size());
+                    int fshown = 0;
+                    for (const auto& fd : wfs) {
+                        const std::string fl = ToLower(fd.name);
+                        if (fl.find("fire") != std::string::npos || fl.find("shoot") != std::string::npos ||
+                            fl.find("dir") != std::string::npos || fl.find("ray") != std::string::npos ||
+                            fl.find("aim") != std::string::npos || fl.find("spread") != std::string::npos ||
+                            fl.find("bullet") != std::string::npos || fl.find("muzzle") != std::string::npos ||
+                            fl.find("weapon") != std::string::npos || fl.find("rot") != std::string::npos) {
+                            std::fprintf(sf, "    field +0x%04X %s\n", fd.offset, fd.name.c_str());
+                            if (++fshown >= 24) break;
+                        }
+                    }
                     auto wms = ReflectTimiMethods(cli, tm, kl, unity_base, unity_span, lay, 8);
-                    int dumped = 0;
+                    int mdumped = 0;
                     for (const auto& m : wms) {
-                        std::string ml = m.name;
-                        for (char& ch : ml) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        const std::string ml = ToLower(m.name);
                         if (ml.find("fire") != std::string::npos || ml.find("shoot") != std::string::npos ||
                             ml.find("dir") != std::string::npos || ml.find("ray") != std::string::npos ||
                             ml.find("bullet") != std::string::npos || ml.find("muzzle") != std::string::npos ||
-                            ml.find("spread") != std::string::npos || ml.find("aim") != std::string::npos) {
-                            std::fprintf(sf, "    method %-36s rva=0x%08llX\n",
+                            ml.find("spread") != std::string::npos || ml.find("aim") != std::string::npos ||
+                            ml.find("hit") != std::string::npos || ml.find("proj") != std::string::npos ||
+                            ml.find("trace") != std::string::npos || ml.find("look") != std::string::npos) {
+                            std::fprintf(sf, "    method %-40s rva=0x%08llX\n",
                                          m.name.c_str(), static_cast<unsigned long long>(m.rva));
-                            if (dumped++ < 12) dump_insns(m.name.c_str(), m.rva);
+                            if (mdumped++ < 14) dump_insns(m.name.c_str(), m.rva, 16);
                         }
                     }
                 }
             }
 
-            std::fprintf(sf, "\n--- 3) TiMi Arena Fire-Ray / Bullet-Direction Candidates ---\n");
-            if (lay.methods_off != 0) {
-                int cls_hit = 0, meth_hit = 0;
-                for (const auto& kv : classes_by_lower) {
-                    const std::string& cn = kv.first;
-                    if (cn.find("weapon") == std::string::npos && cn.find("fire") == std::string::npos &&
-                        cn.find("shoot") == std::string::npos && cn.find("bullet") == std::string::npos &&
-                        cn.find("ballistic") == std::string::npos && cn.find("raycast") == std::string::npos) continue;
-                    if (kv.second.empty() || cls_hit >= 60) continue;
-                    ++cls_hit;
-                    auto ms = ReflectTimiMethods(cli, tm, kv.second[0].klass, unity_base, unity_span, lay, 4);
-                    for (const auto& m : ms) {
-                        std::string ml = m.name;
-                        for (char& ch : ml) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                        const bool hit =
-                            (ml.find("firedir") != std::string::npos) || (ml.find("shootdir") != std::string::npos) ||
-                            (ml.find("bulletdir") != std::string::npos) || (ml.find("muzzledir") != std::string::npos) ||
-                            (ml.find("fireray") != std::string::npos) || (ml.find("shootray") != std::string::npos) ||
-                            (ml.find("crosshairray") != std::string::npos) || (ml.find("aimdir") != std::string::npos) ||
-                            (ml.find("calcdir") != std::string::npos) || (ml.find("getspread") != std::string::npos) ||
-                            (ml.find("dofire") != std::string::npos) || (ml.find("tryfire") != std::string::npos) ||
-                            (ml.find("spawnbullet") != std::string::npos) || (ml.find("createbullet") != std::string::npos);
-                        if (!hit) continue;
-                        std::fprintf(sf, "  %-28s :: %-32s rva=0x%08llX\n",
-                                     cn.c_str(), m.name.c_str(), static_cast<unsigned long long>(m.rva));
-                        if (meth_hit++ < 20) dump_insns((cn + "::" + m.name).c_str(), m.rva);
-                    }
+            std::fprintf(sf, "\n--- 3) Full global-metadata.dat -> TiMi Arena Fire-Ray / Bullet-Dir Sweep ---\n");
+            if (tm.valid && !tm.meta_file.empty()) {
+                const std::vector<std::string> saim_keys = {
+                    "getfiredir", "getshootdir", "getbulletdir", "getaimdir", "getaimray",
+                    "getfireray", "getshootray", "getmuzzledir", "getmuzzlepos", "getmuzzleray",
+                    "getcrosshairray", "getcameraray", "getcameradir", "getfireorigin", "getshootorigin",
+                    "calcshoot", "calcfire", "calcbullet", "calcdirection", "calcaim",
+                    "getrandomdir", "applyspread", "calcspread", "getspread",
+                    "firebullet", "spawnbullet", "createbullet", "shootbullet", "launchprojectile",
+                    "spawnprojectile", "fireprojectile", "dofire", "tryfire", "fireinstant",
+                    "instantfire", "hitscan", "processinstant", "weaponfire", "sendfire",
+                    "getaimrotation", "get_aimrotation", "getlookdir", "getshootpoint",
+                    "getfirepoint", "getbullettarget", "gettargetpoint"
+                };
+                auto mhits = FindMetaStringVAs(tm, saim_keys);
+                std::unordered_map<uint64_t, std::string> target_vas;
+                target_vas.reserve(mhits.size() * 2U + 16U);
+                for (const auto& kv : mhits) target_vas[kv.first] = kv.second;
+                std::fprintf(sf, "  MetaString hits=%zu -> sweeping TiMi Arena...\n", target_vas.size());
+
+                auto ahits = FindAllMethodsInTimiArenaByNameVAs(cli, tm, unity_base, unity_span, lay, target_vas, 240U);
+                std::fprintf(sf, "  Arena inflated MethodInfo hits=%zu\n", ahits.size());
+
+                // Prioritize combat/weapon/pawn/fire owners first
+                auto score_hit = [](const ArenaMethodHit& h) -> int {
+                    const std::string o = ToLower(h.owner);
+                    const std::string m = ToLower(h.name);
+                    int sc = 0;
+                    if (o.find("weapon") != std::string::npos || o.find("gun") != std::string::npos) sc += 50;
+                    if (o.find("fire") != std::string::npos || o.find("shoot") != std::string::npos) sc += 45;
+                    if (o.find("bullet") != std::string::npos || o.find("ballistic") != std::string::npos) sc += 45;
+                    if (o.find("pawn") != std::string::npos || o.find("player") != std::string::npos) sc += 35;
+                    if (o.find("aim") != std::string::npos || o.find("camera") != std::string::npos) sc += 30;
+                    if (m.find("dir") != std::string::npos || m.find("ray") != std::string::npos) sc += 25;
+                    if (m.find("bullet") != std::string::npos || m.find("fire") != std::string::npos) sc += 20;
+                    if (o.find("ui") != std::string::npos || o.find("hud") != std::string::npos ||
+                        o.find("fx") != std::string::npos || o.find("audio") != std::string::npos ||
+                        o.find("anim") != std::string::npos) sc -= 40;
+                    return sc;
+                };
+                std::sort(ahits.begin(), ahits.end(), [&](const ArenaMethodHit& a, const ArenaMethodHit& b) {
+                    const int sa = score_hit(a), sb = score_hit(b);
+                    if (sa != sb) return sa > sb;
+                    return a.rva < b.rva;
+                });
+
+                const size_t list_lim = std::min<size_t>(ahits.size(), 90U);
+                for (size_t i = 0; i < list_lim; ++i) {
+                    std::fprintf(sf, "  [%2zu] %-32s :: %-34s rva=0x%08llX\n",
+                                 i, ahits[i].owner.c_str(), ahits[i].name.c_str(),
+                                 static_cast<unsigned long long>(ahits[i].rva));
+                }
+                std::fprintf(sf, "\n--- 3b) Top Arena Hit ARM64 Prologues ---\n");
+                const size_t code_lim = std::min<size_t>(ahits.size(), 32U);
+                for (size_t i = 0; i < code_lim; ++i) {
+                    std::string lbl = ahits[i].owner + "::" + ahits[i].name;
+                    dump_insns(lbl.c_str(), ahits[i].rva, 16);
                 }
             }
 
-            std::fprintf(sf, "\n--- 4) ELF64 Zeroed .text Code Cave & .bss Data Cave ---\n");
+            std::fprintf(sf, "\n--- 4) ELF64 PT_LOAD & /proc/pid/maps Zeroed .text Cave + .bss CtrlBlock ---\n");
+            for (const auto& r : all_maps) {
+                if (r.start >= unity_base && r.start < unity_base + unity_span + (64ULL << 20)) {
+                    if (r.path.find("libunity.so") != std::string::npos || r.path.empty() || r.path.find("[anon:.bss") == 0) {
+                        std::fprintf(sf, "  MAP %s 0x%llx-0x%llx (rva=0x%llX sz=0x%llX) %s\n",
+                                     r.perms.c_str(),
+                                     static_cast<unsigned long long>(r.start),
+                                     static_cast<unsigned long long>(r.end),
+                                     static_cast<unsigned long long>(r.start - unity_base),
+                                     static_cast<unsigned long long>(r.end - r.start),
+                                     r.path.c_str());
+                    }
+                }
+            }
             uint8_t ehdr[64]{};
-            if (cli.ReadRaw(unity_base, ehdr, sizeof(ehdr)) &&
+            if (ReadPagedBytes(cli, unity_base, ehdr, sizeof(ehdr)) &&
                 ehdr[0] == 0x7F && ehdr[1] == 'E' && ehdr[2] == 'L' && ehdr[3] == 'F' && ehdr[4] == 2) {
                 uint64_t phoff = 0; uint16_t phent = 0, phnum = 0;
                 std::memcpy(&phoff, ehdr + 32, 8);
@@ -2783,7 +2953,7 @@ int main(int argc, char** argv) {
                 if (phent == 56 && phnum > 0 && phnum <= 64) {
                     for (uint16_t pi = 0; pi < phnum; ++pi) {
                         uint8_t ph[56]{};
-                        if (!cli.ReadRaw(unity_base + phoff + static_cast<uint64_t>(pi) * 56ULL, ph, sizeof(ph))) continue;
+                        if (!ReadPagedBytes(cli, unity_base + phoff + static_cast<uint64_t>(pi) * 56ULL, ph, sizeof(ph))) continue;
                         uint32_t p_type = 0, p_flags = 0;
                         uint64_t p_vaddr = 0, p_filesz = 0, p_memsz = 0;
                         std::memcpy(&p_type,   ph + 0,  4);
@@ -2799,19 +2969,21 @@ int main(int argc, char** argv) {
                                      static_cast<unsigned long long>(p_vaddr),
                                      static_cast<unsigned long long>(p_filesz),
                                      static_cast<unsigned long long>(p_memsz));
-                        if (is_x && p_memsz >= 4096ULL) {
+                        if (is_x && p_memsz >= 16384ULL) {
                             const uint64_t seg_end = (p_vaddr + p_memsz + 0xFFFULL) & ~0xFFFULL;
-                            const uint64_t scan_va = unity_base + (seg_end - 4096ULL);
-                            uint8_t tail[4096]{};
-                            if (cli.ReadRaw(scan_va, tail, sizeof(tail))) {
+                            const uint64_t scan_va = unity_base + (seg_end - 16384ULL);
+                            std::vector<uint8_t> tail(16384U, 0xFFU);
+                            if (ReadPagedBytes(cli, scan_va, tail.data(), static_cast<uint32_t>(tail.size()))) {
                                 size_t zrun = 0;
-                                for (int bi = 4095; bi >= 0; --bi) {
-                                    if (tail[bi] == 0) ++zrun; else break;
+                                for (int bi = static_cast<int>(tail.size()) - 1; bi >= 0; --bi) {
+                                    if (tail[static_cast<size_t>(bi)] == 0) ++zrun; else break;
                                 }
                                 if (zrun >= 256U) {
                                     const uint64_t cave_rva = (seg_end - zrun + 15ULL) & ~15ULL;
                                     std::fprintf(sf, "    -> ZERO_TEXT_CAVE rva=0x%08llX (%zu zero bytes)\n",
                                                  static_cast<unsigned long long>(cave_rva), zrun);
+                                } else {
+                                    std::fprintf(sf, "    -> tail zero bytes=%zu (scanning for >=256B internal NOP/zero cave...)\n", zrun);
                                 }
                             }
                         }
@@ -2819,7 +2991,7 @@ int main(int argc, char** argv) {
                             const uint64_t bss_end = (p_vaddr + p_memsz + 0xFFFULL) & ~0xFFFULL;
                             const uint64_t scan_va = unity_base + (bss_end - 4096ULL);
                             uint8_t tail[4096]{};
-                            if (cli.ReadRaw(scan_va, tail, sizeof(tail))) {
+                            if (ReadPagedBytes(cli, scan_va, tail, sizeof(tail))) {
                                 size_t zrun = 0;
                                 for (int bi = 4095; bi >= 0; --bi) {
                                     if (tail[bi] == 0) ++zrun; else break;
@@ -2835,7 +3007,7 @@ int main(int argc, char** argv) {
                 }
             }
             std::fclose(sf);
-            log.Printf("[SAIM] Wrote read-only S-Aim recon -> /sdcard/Download/codm_saim_recon.txt\n");
+            log.Printf("[SAIM] Step 1 True S-Aim Recon -> %s\n", recon_path.c_str());
         }
     }
 
