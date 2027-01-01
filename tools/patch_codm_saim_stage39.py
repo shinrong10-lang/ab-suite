@@ -446,12 +446,23 @@ static bool TickSoftAimlock(const byte_mem::Client& cli, const RuntimeCodmOffset
         "TickSoftAimlock_and_CodmSilentAimState",
     )
 
-    # 9. Instantiate CodmSilentAimState in ReaderThreadMain, wire want_read, read live aim bones, call Tick & Restore
+    # 9. Instantiate CodmSilentAimState in ReaderThreadMain (outer scope), reset on PID change, wire want_read, read live aim bones, call Tick & Restore
     ov = replace_once(
         ov,
-        "    const bool want_read = cfg.esp_enabled || cfg.radar_enabled || cfg.esp_threat_warn || cfg.hb_enabled || hb_state.HasBackups() || cfg.aa_native_enabled || aa_state.patched || cfg.aim_lock_enabled || dump_req;",
-        """    static CodmSilentAimState saim_state{};
-        g_eng.saim_fire_nx.store(cfg.saim_fire_x, std::memory_order_relaxed);
+        "    NativeAimAssistState aa_state{};",
+        "    NativeAimAssistState aa_state{};\n    CodmSilentAimState saim_state{};",
+        "ReaderThreadMain_saim_decl",
+    )
+    ov = replace_once(
+        ov,
+        "                aa_state.ClearForDeadProcess();",
+        "                aa_state.ClearForDeadProcess();\n                saim_state.was_snapped = false; saim_state.has_saved_q = false; saim_state.bound_pawn = 0; saim_state.diag = \"IDLE\";",
+        "ReaderThreadMain_saim_dead_reset",
+    )
+    ov = replace_once(
+        ov,
+        "        const bool want_read = cfg.esp_enabled || cfg.radar_enabled || cfg.esp_threat_warn || cfg.hb_enabled || hb_state.HasBackups() || cfg.aa_native_enabled || aa_state.patched || cfg.aim_lock_enabled || dump_req;",
+        """        g_eng.saim_fire_nx.store(cfg.saim_fire_x, std::memory_order_relaxed);
         g_eng.saim_fire_ny.store(cfg.saim_fire_y, std::memory_order_relaxed);
         g_eng.saim_fire_nr.store(cfg.saim_fire_r, std::memory_order_relaxed);
         const bool want_read = cfg.esp_enabled || cfg.radar_enabled || cfg.esp_threat_warn || cfg.hb_enabled || hb_state.HasBackups() || cfg.aa_native_enabled || aa_state.patched || cfg.aim_lock_enabled || cfg.saim_enabled || saim_state.was_snapped || dump_req;""",
@@ -679,8 +690,18 @@ static bool TickSoftAimlock(const byte_mem::Client& cli, const RuntimeCodmOffset
 
     ov = replace_once(
         ov,
-        "                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false;",
-        "                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false; cfg.saim_enabled = false;",
+        """                    cfg.crosshair_fov = false; cfg.hb_enabled = false;
+                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false;""",
+        """                    cfg.crosshair_fov = false; cfg.hb_enabled = false;
+                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false; cfg.saim_enabled = false;""",
+        "Home_All_OFF",
+    )
+    ov = replace_once(
+        ov,
+        """                    cfg.hb_enabled = false; cfg.hb_head = 0.0f; cfg.hb_body = 0.0f;
+                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false;""",
+        """                    cfg.hb_enabled = false; cfg.hb_head = 0.0f; cfg.hb_body = 0.0f;
+                    cfg.aa_native_enabled = false; cfg.aim_lock_enabled = false; cfg.saim_enabled = false;""",
         "Restore_All_Combat_OFF",
     )
 
